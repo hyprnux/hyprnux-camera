@@ -204,10 +204,12 @@ impl NoEffect {
             }
             NoEffect::ReductionLight => {
                 "ignored under treatment light: the light path and the economy profile run \
-                 the automatic one; above 1080p the full treatment applies it"
+                 the automatic one; the full treatment (above 1080p, or a stream that is not \
+                 NV12) applies it"
             }
             NoEffect::LightIgnores => {
-                "ignored under treatment light; above 1080p the full treatment applies it"
+                "ignored under treatment light; the full treatment (above 1080p, or a stream \
+                 that is not NV12) applies it"
             }
             NoEffect::NoPattern => "this sensor has no pattern to correct",
             NoEffect::ExposureNotAuto => "no effect unless exposure is auto",
@@ -557,11 +559,12 @@ impl Key {
     /// whether the sensor has a pattern correction field. `None` when the
     /// key acts, and when no rule says otherwise.
     ///
-    /// The rules hold up to 1080p. Above it, under `treatment = "light"`,
-    /// the full treatment runs with all the settings: the keys the rules
-    /// call ignored under `light` (`reduction`, `temporal-strength`,
-    /// `denoise`, `sharpness`, `vibrance`, `site-pattern`) act there, while
-    /// `detail`, which the full treatment never reads, is ignored there too
+    /// The rules hold for the light path and the economy profile. Under
+    /// `treatment = "light"`, the full treatment (above 1080p, or a stream
+    /// that is not NV12) runs with all the settings: the keys the rules call
+    /// ignored under `light` (`reduction`, `temporal-strength`, `denoise`,
+    /// `sharpness`, `vibrance`, `site-pattern`) act there, while `detail`,
+    /// which the full treatment never reads, is ignored there too
     pub fn no_effect(self, settings: &CameraSettings, quad_field: bool) -> Option<NoEffect> {
         let light = settings.treatment == Treatment::Light;
         let auto = matches!(settings.exposure, ExposureMode::Auto);

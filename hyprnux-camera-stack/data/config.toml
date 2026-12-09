@@ -21,7 +21,8 @@
 
 # Processing: "light" uses the least power; "balanced" removes more noise,
 # still at low power. Settings marked "balanced only" below change nothing
-# with "light".
+# with "light", except on a stream above 1080p or in another format than
+# NV12, which gets "balanced".
 treatment = "balanced"
 
 # Detail, with "light" only: "smooth" (less noise), "natural", "sharp"

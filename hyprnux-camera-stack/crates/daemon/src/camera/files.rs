@@ -667,8 +667,8 @@ mod tests {
         assert_eq!(
             not_applied_yet(&light, true),
             "settings read but not applied yet: reduction footprint (ignored under treatment \
-             light: the light path and the economy profile run the automatic one; above \
-             1080p the full treatment applies it)"
+             light: the light path and the economy profile run the automatic one; the full \
+             treatment (above 1080p, or a stream that is not NV12) applies it)"
         );
         // Under the full pipeline it applies.
         assert_eq!(
@@ -728,7 +728,8 @@ mod tests {
     }
 
     const LIGHT_IGNORES: &str =
-        "ignored under treatment light; above 1080p the full treatment applies it";
+        "ignored under treatment light; the full treatment (above 1080p, or a stream that is not \
+         NV12) applies it";
 
     fn manual() -> ExposureMode {
         ExposureMode::Manual {

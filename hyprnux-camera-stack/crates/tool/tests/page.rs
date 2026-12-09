@@ -488,28 +488,21 @@ fn every_choice_is_the_readers() {
     }
 }
 
-/// Decision 10: a control shows only where it acts. The full pipeline's
-/// own (`treatment = "balanced"`): the frame controls the light path has
-/// no stage for, `reduction`, and `site-pattern` (the quad field); the
-/// light path's own: `detail`. `temporal` acts on both (T on the light
-/// path, S6 on the full pipeline), its strength on the full pipeline only.
+/// Decision 10: a control shows only where it acts. The full pipeline's own
+/// (the frame controls the light path has no stage for, `reduction`, and
+/// `site-pattern`, the quad field) show under both treatments: under
+/// `treatment = "light"` the full treatment serves a stream that is not NV12
+/// and a stream above 1080p, and the page does not know the stream. The
+/// light path's own, `detail`, shows under `light` only. `temporal` acts on
+/// both paths (T on the light path, S6 on the full pipeline), its strength
+/// where `temporal` is on.
 #[test]
 fn a_control_shows_only_where_it_acts() {
     let page = page();
-    let balanced = json!({ "key": "treatment", "eq": "balanced" });
     let mut expected: BTreeMap<&str, Json> = BTreeMap::new();
-    for key in [
-        "sharpness",
-        "vibrance",
-        "denoise",
-        "reduction",
-        "site-pattern",
-    ] {
-        expected.insert(key, balanced.clone());
-    }
     expected.insert(
         "temporal-strength",
-        json!({ "all": [balanced, { "key": "temporal", "eq": true }] }),
+        json!({ "key": "temporal", "eq": true }),
     );
     expected.insert("detail", json!({ "key": "treatment", "eq": "light" }));
     expected.insert("kelvin", json!({ "key": "white-balance", "eq": "manual" }));
@@ -1167,11 +1160,10 @@ fn keys_set(layer: &config::Layer) -> Vec<Key> {
 /// file). "Acts" comes from the sensor crate, not from the page's own
 /// conditions, so that the test is not the page read twice.
 ///
-/// The limit: the rules hold up to 1080p. Above it, under Light, the full
-/// treatment runs with every setting and four keys (`temporal-strength`,
-/// `denoise`, `sharpness`, `vibrance`, and `reduction` and `site-pattern`
-/// with them) act while the page hides them: this test
-/// does not see that.
+/// The page shows `reduction`, `site-pattern` and the other keys the rules
+/// call ignored under Light everywhere, since the full treatment applies them
+/// to a stream that is not NV12 or is above 1080p: this test does not look at
+/// a control that is shown where its key has no effect.
 #[test]
 fn every_key_a_shipped_preset_sets_shows_where_it_acts() {
     let page = page();

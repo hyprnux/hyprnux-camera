@@ -164,7 +164,6 @@
           "key": "sharpness",
           "label": "$camera.sharpness.label",
           "info": "$camera.sharpness.info",
-          "condition": { "key": "treatment", "eq": "balanced" },
           "min": 0,
           "max": 4,
           "step": 0.1,
@@ -218,7 +217,6 @@
           "key": "vibrance",
           "label": "$camera.vibrance.label",
           "info": "$camera.vibrance.info",
-          "condition": { "key": "treatment", "eq": "balanced" },
           "min": -1,
           "max": 2,
           "step": 0.05,
@@ -482,12 +480,7 @@
           "key": "temporal-strength",
           "label": "$camera.temporalStrength.label",
           "info": "$camera.temporalStrength.info",
-          "condition": {
-            "all": [
-              { "key": "treatment", "eq": "balanced" },
-              { "key": "temporal", "eq": true }
-            ]
-          },
+          "condition": { "key": "temporal", "eq": true },
           "min": 0.25,
           "max": 2,
           "step": 0.05,
@@ -504,7 +497,6 @@
           "key": "denoise",
           "label": "$camera.denoise.label",
           "info": "$camera.denoise.info",
-          "condition": { "key": "treatment", "eq": "balanced" },
           "min": 0,
           "max": 2,
           "step": 0.05,
@@ -522,7 +514,6 @@
           "label": "$camera.reduction.label",
           "description": "$camera.reduction.description",
           "info": "$camera.reduction.info",
-          "condition": { "key": "treatment", "eq": "balanced" },
           "default": "auto",
           "options": [
             { "label": "$camera.reduction.options.auto", "value": "auto" },
@@ -703,6 +694,7 @@
           "type": "segmented",
           "key": "detail",
           "label": "$camera.detail.label",
+          "description": "$camera.detail.description",
           "info": "$camera.detail.info",
           "condition": { "key": "treatment", "eq": "light" },
           "default": "auto",
@@ -719,7 +711,6 @@
           "label": "$camera.sitePattern.label",
           "description": "$camera.sitePattern.description",
           "info": "$camera.sitePattern.info",
-          "condition": { "key": "treatment", "eq": "balanced" },
           "enabledWhen": { "key": "state-quad", "in": ["yes", "unknown"] },
           "disabledReason": "$camera.sitePattern.disabledReason",
           "default": true

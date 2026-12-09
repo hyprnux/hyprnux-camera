@@ -262,8 +262,8 @@
     },
     "treatment": {
       "label": "Processing",
-      "description": "Above 1080p, always Balanced.",
-      "info": "Light uses the least power. Balanced removes more noise, still at low power.",
+      "description": "Balanced above 1080p or depending on the app.",
+      "info": "Light uses the least power. Balanced removes more noise, still at low power. Under Light, some applications get Balanced.",
       "options": {
         "balanced": "Balanced",
         "light": "Light"
@@ -271,6 +271,7 @@
     },
     "detail": {
       "label": "Detail",
+      "description": "In the dark, Sharp turns Natural, then Smooth.",
       "info": "Smooth: less noise. Sharp: sharper edges, more noise.",
       "options": {
         "auto": "Auto",

@@ -412,18 +412,20 @@ gamma, colours, the colour matrices, hue, temperature, tint, the white
 balance, protect bright areas, even out light, the digital gain, the mains
 frequency, noise over time and `detail`. It has no stage for sharpness,
 vibrance, smoothing, the strength over time, pixel averaging or the
-sensor-pattern correction: those act under `"balanced"` only, and the page
-hides them. At 1920x1080, on a sensor whose file declares a site pattern,
-the light path reduces each 4x4 block of the sensor with equal weights per
-colour, which averages that pattern out without a stage of its own. The
-light path serves 1280x720 and 1920x1080 in NV12; any
-other NV12 stream, or a per-sensor black level other than 64, runs the
-economy profile, with a journal line: the full processing with the light
-path's stages (noise over time, one `detail` step, no vibrance, the
-automatic reduction, the sensor pattern always corrected). Above 1080p (the
-sensor's full image, 3852x2176, and its reduction to 3840x2160), and for a
-stream in another format than NV12, the balanced processing always runs,
-with every setting, and the page says so under the choice.
+sensor-pattern correction: those act under `"balanced"`, and under `"light"`
+on the streams the balanced processing serves (above 1080p, or in another
+format than NV12; see below), and the page always shows them. At 1920x1080,
+on a sensor whose file declares a site pattern, the light path reduces each
+4x4 block of the sensor with equal weights per colour, which averages that
+pattern out without a stage of its own. The light path serves 1280x720 and
+1920x1080 in NV12; any other NV12 stream, or a per-sensor black level other
+than 64, runs the economy profile, with a journal line: the full processing
+with the light path's stages (noise over time, one `detail` step, no
+vibrance, the automatic reduction, the sensor pattern always corrected).
+Above 1080p (the sensor's full image, 3852x2176, and its reduction to
+3840x2160), and for a stream in another format than NV12, the balanced
+processing always runs, with every setting; under the choice the page says
+"Balanced above 1080p or depending on the app."
 
 The gain moves the smoothing. Under `"light"` (the light path and the
 economy profile) it raises `detail`, never lowers it: `"sharp"` becomes

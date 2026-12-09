@@ -262,8 +262,8 @@
     },
     "treatment": {
       "label": "Traitement",
-      "description": "Au-delà de 1080p, toujours Équilibré.",
-      "info": "Léger consomme le moins. Équilibré retire plus de bruit, toujours à faible consommation.",
+      "description": "Équilibré au-delà de 1080p ou selon l’application.",
+      "info": "Léger consomme le moins. Équilibré retire plus de bruit, toujours à faible consommation. Sous Léger, certaines applications reçoivent Équilibré.",
       "options": {
         "balanced": "Équilibré",
         "light": "Léger"
@@ -271,6 +271,7 @@
     },
     "detail": {
       "label": "Détail",
+      "description": "Dans le noir, Net passe à Naturel puis à Lisse.",
       "info": "Lisse : moins de bruit. Net : bords plus nets, plus de bruit.",
       "options": {
         "auto": "Auto",
