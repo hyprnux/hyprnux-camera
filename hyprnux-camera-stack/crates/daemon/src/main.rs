@@ -10,6 +10,8 @@
 //!     [--fake-sensor PRESET[,PRESET] | --fake-graph FILE]
 //!     [--sys-root DIR] [--served-file FILE]
 //!                                  (fake:<scenario> in a fake-camera build only)
+//!     [--inject-device-loss FRAME[:submit|completion]]...
+//!                                  (fake:<scenario> in a fault-injection build only)
 //! ```
 //!
 //! `--fake-pitch` pads the fake camera's packed lines to BYTES per line, as
@@ -18,6 +20,12 @@
 //! IPU6's CSI2 receivers in place of the OV08X40 behind the CVS.
 //! `--fake-graph` gives the fake a machine's graph as `media-ctl -p`
 //! printed it (FILE is read once, nothing else is opened).
+//!
+//! `--inject-device-loss` loses the GPU device on purpose, just before the
+//! submission of the frame FRAME (the buffer sequence), at the `submit` or at
+//! the `completion` (the default): the stream must recover from it. It
+//! repeats, in order. A build with the `fault-injection` feature only has it,
+//! and it works with `--pipeline fake:<scenario>` only.
 //!
 //! `--sys-root` gives a fake pipeline the tree its bound drivers are looked
 //! up in, in place of `/sys` (without it a fake pipeline has no driver
@@ -88,6 +96,9 @@ struct Options {
     save_raw: Option<RawSaveOptions>,
     #[cfg(feature = "fake-camera")]
     slow_gpu: Option<camera::slow::SlowGpu>,
+    /// `--inject-device-loss`: the device losses to inject, in the order given.
+    #[cfg(feature = "fault-injection")]
+    inject_device_loss: Vec<camera::inject::Loss>,
     /// `--fake-pitch`: the fake camera's packed line pitch.
     #[cfg(feature = "fake-camera")]
     fake_pitch: Option<u32>,
@@ -135,6 +146,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
     let mut fake_graph = None;
     #[cfg(feature = "fake-camera")]
     let (mut sys_root, mut served_file) = (None, None);
+    #[cfg(feature = "fault-injection")]
+    let mut inject_device_loss = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--measure-cpu" => {
@@ -170,6 +183,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
                 slow_gpu = Some(camera::slow::SlowGpu::parse(&value).ok_or_else(|| {
                     Usage(format!(
                         "--slow-gpu {value:?}: MS or MS,FIRST_MS, whole milliseconds up to 60000"
+                    ))
+                })?)
+            }
+            #[cfg(feature = "fault-injection")]
+            "--inject-device-loss" => {
+                inject_device_loss.push(camera::inject::Loss::parse(&value).ok_or_else(|| {
+                    Usage(format!(
+                        "--inject-device-loss {value:?}: FRAME or FRAME:submit or FRAME:completion"
                     ))
                 })?)
             }
@@ -212,6 +233,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
             )));
         }
     }
+    #[cfg(feature = "fault-injection")]
+    if !inject_device_loss.is_empty() && !matches!(pipeline, PipelineChoice::Fake(_)) {
+        return Err(Usage(
+            "--inject-device-loss works with --pipeline fake:<scenario> only".into(),
+        ));
+    }
     #[cfg(feature = "fake-camera")]
     if fake_graph.is_some() && !sensors.is_empty() {
         return Err(Usage(
@@ -230,6 +257,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
         save_raw: save_raw.finish().map_err(Usage)?,
         #[cfg(feature = "fake-camera")]
         slow_gpu,
+        #[cfg(feature = "fault-injection")]
+        inject_device_loss,
         #[cfg(feature = "fake-camera")]
         fake_pitch,
         #[cfg(feature = "fake-camera")]
@@ -307,6 +336,8 @@ fn run(options: Options) -> Result<()> {
         save_raw: options.save_raw.clone(),
         #[cfg(feature = "fake-camera")]
         slow_gpu: options.slow_gpu,
+        #[cfg(feature = "fault-injection")]
+        inject_device_loss: options.inject_device_loss.clone(),
         sys_root: sys_root(&options),
         served_file: served_file(&options),
     };

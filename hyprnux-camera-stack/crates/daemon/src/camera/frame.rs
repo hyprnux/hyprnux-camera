@@ -12,6 +12,12 @@
 //!   runs waits beside the running one; at the first frame boundary (no
 //!   frame on the GPU, the last one's statistics read) it takes over and
 //!   the old pass is released ([`FramePath::swap_pending`]).
+//! - **A lost device** (a submission or a completion that answers
+//!   [`FrameError::DeviceLost`]): the frame on the GPU is lost, the frames
+//!   waiting for it are dropped, every capture buffer and output slot goes
+//!   back ([`FramePath::give_up`]); the path that runs on the device the
+//!   stream reopens takes over its numbering ([`FramePath::carry`],
+//!   [`FramePath::resume`]).
 //!
 //! A frame that comes while one is still on the GPU waits for that one's
 //! completion, holding its capture buffer: one frame on the GPU at a time,
@@ -37,10 +43,13 @@
 //! CPU reference once the stream is down ([`judge`], N14).
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::os::fd::AsFd;
 
 use hyprnux_camera_stack_capture::kernel::{BufferBytes, Done, Interest, Kernel};
 use hyprnux_camera_stack_capture::stream::{Outcome, Outcomes, Stream};
+#[cfg(feature = "fault-injection")]
+use hyprnux_camera_stack_gpu::ComputeDevice;
 use hyprnux_camera_stack_gpu::{ImportedBuffer, InFlight, OwnedBytes};
 use hyprnux_camera_stack_isp::abi::s5;
 use hyprnux_camera_stack_isp::cpu::{
@@ -55,8 +64,10 @@ use hyprnux_camera_stack_proto::{FrameFlags, FrameReady};
 use hyprnux_camera_stack_route::{follow_gain, Floor, Followed, IspShape};
 use hyprnux_camera_stack_uapi::{monotonic_ns, store_fence, DmaBuf, MappedMemfd};
 
+#[cfg(feature = "fault-injection")]
+use super::inject::Loss;
 use super::lanes::{fill_staging, CaptureLane, OutputRing};
-use super::light::{Ended, Engine};
+use super::light::{Ended, Engine, PassError};
 use super::look::LookState;
 use super::loops::Tuning;
 use super::noise::{FrameNoise, NoiseFollow};
@@ -159,6 +170,72 @@ pub enum Submitted {
     Held,
 }
 
+/// Why the frame path failed.
+#[derive(Debug)]
+pub enum FrameError {
+    /// The GPU device is lost. `sequence` is the buffer sequence of the frame
+    /// it struck. The stream recovers ([`FramePath::give_up`]).
+    DeviceLost { sequence: u32, why: String },
+    /// Anything else: the stream stops with the text.
+    Failed(String),
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeviceLost { why, .. } | Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<String> for FrameError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl From<&str> for FrameError {
+    fn from(why: &str) -> Self {
+        Self::Failed(why.to_owned())
+    }
+}
+
+/// What a path hands to the one that takes over from it when the device is
+/// lost and the stream goes on ([`FramePath::carry`]): the numbering, the
+/// skips the relay was not told of yet, the dropped frames the clock has not
+/// landed, and what the stream keeps for its end. The passes and the
+/// device's memory are not in it: the new path builds its own. The checked
+/// frame (`--check-exact`) is not either: it is taken again from the first
+/// frame of the path that takes over.
+pub struct Carry {
+    frame_index: u32,
+    pending_skips: u32,
+    dropped: VecDeque<u64>,
+    drop_noted_ns: Option<u64>,
+    raw_save: Option<RawSaver>,
+    follow: NoiseFollow,
+    /// The injected losses not struck yet.
+    #[cfg(feature = "fault-injection")]
+    injections: VecDeque<Loss>,
+}
+
+impl Carry {
+    /// What the stream's report reads when no path takes over: the frames
+    /// kept for `--save-raw`, the noise fit's follow.
+    pub fn into_report(self) -> (Option<RawSaver>, NoiseFollow) {
+        (self.raw_save, self.follow)
+    }
+}
+
+/// The injected device losses of a path ([`FramePath::inject`]).
+#[cfg(feature = "fault-injection")]
+struct Injection<'d> {
+    device: &'d ComputeDevice<'d>,
+    /// In frame order: each is armed just before the submission of the first
+    /// frame at or after its own.
+    pending: VecDeque<Loss>,
+}
+
 /// A finished frame for the relay.
 pub struct Completed {
     pub ready: FrameReady,
@@ -240,6 +317,9 @@ pub struct FramePath<'p, 'd> {
     /// The slow-GPU knob's hold (tests and fake pipelines only).
     #[cfg(feature = "fake-camera")]
     slow: Option<super::slow::Delay>,
+    /// The device losses to inject (tests and fake pipelines only).
+    #[cfg(feature = "fault-injection")]
+    injection: Option<Injection<'d>>,
     /// The quad field: its grid replaces `shared.grid`.
     quad: Option<QuadPath>,
     /// Each frame's noise fit, at the gain the loops give it.
@@ -290,6 +370,8 @@ impl<'p, 'd> FramePath<'p, 'd> {
             drop_noted_ns: None,
             #[cfg(feature = "fake-camera")]
             slow: None,
+            #[cfg(feature = "fault-injection")]
+            injection: None,
             quad: built.quad,
             noise: built.noise,
             runs: built.runs,
@@ -407,22 +489,12 @@ impl<'p, 'd> FramePath<'p, 'd> {
         self.raw_save = Some(saver);
     }
 
-    /// The frames kept for `--save-raw`, to write once the stream is down.
-    pub fn take_raw_save(&mut self) -> Option<RawSaver> {
-        self.raw_save.take()
-    }
-
     /// The exposure and gain landed for `frame` (W2).
     pub fn landed(&mut self, frame: &Completed, exposure_ns: u64, gain_milli: u32) {
         self.follow.record(&frame.noise, frame.digital, gain_milli);
         if let Some(saver) = &mut self.raw_save {
             saver.landed(frame.sequence, exposure_ns, gain_milli);
         }
-    }
-
-    /// Whether each frame's noise fit was at the gain that landed.
-    pub fn noise_follow(&self) -> NoiseFollow {
-        self.follow
     }
 
     /// Every GPU pass of this path takes at least the knob's time
@@ -442,6 +514,42 @@ impl<'p, 'd> FramePath<'p, 'd> {
         };
         let sync = flight.gpu.as_ref().and_then(InFlight::sync_file);
         delay.gate(kernel, GPU, sync)
+    }
+
+    /// The device losses to inject on `device`, which the path runs on
+    /// ([`super::inject`]): each is armed just before the submission of the
+    /// first frame at or after its own.
+    #[cfg(feature = "fault-injection")]
+    pub fn inject(&mut self, device: &'d ComputeDevice<'d>, losses: VecDeque<Loss>) {
+        self.injection = Some(Injection {
+            device,
+            pending: losses,
+        });
+    }
+
+    /// Just before the submission of the frame at `sequence`: the next
+    /// injected loss is armed on the device once its frame has come.
+    #[cfg(feature = "fault-injection")]
+    fn arm_injection(&mut self, sequence: u32) -> Result<(), String> {
+        let Some(injection) = self.injection.as_mut() else {
+            return Ok(());
+        };
+        let Some(&loss) = injection.pending.front() else {
+            return Ok(());
+        };
+        if u64::from(sequence) < loss.frame {
+            return Ok(());
+        }
+        injection.pending.pop_front();
+        injection
+            .device
+            .inject_device_loss(loss.point)
+            .map_err(|e| format!("arming the injected device loss: {e}"))?;
+        note!(
+            "fault injection (fake pipeline): a device loss armed at the {:?} of frame {sequence}",
+            loss.point
+        );
+        Ok(())
     }
 
     /// Before STREAMON: each ISP ring slot runs on the GPU, the runs going
@@ -582,7 +690,7 @@ impl<'p, 'd> FramePath<'p, 'd> {
         done: Done,
         staging: Option<&mut MappedMemfd>,
         counters: &mut Counters,
-    ) -> Result<Submitted, String> {
+    ) -> Result<Submitted, FrameError> {
         if self.flight.is_some() {
             // Late on the GPU: this frame waits. Past the depth, or when the
             // kernel would keep too few buffers for the sensor, the oldest
@@ -645,7 +753,7 @@ impl<'p, 'd> FramePath<'p, 'd> {
                 let cpu = staging.ok_or("no staging buffer")?;
                 let copied = fill_staging(cpu, frame_bytes, |at| mapping.load_u64(at));
                 if copied + 8 <= frame_bytes {
-                    return Err(format!("L1 copied {copied} of {frame_bytes} bytes"));
+                    return Err(format!("L1 copied {copied} of {frame_bytes} bytes").into());
                 }
                 if let Some(saver) = self.raw_save.as_mut().filter(|_| save) {
                     saver.keep(frame_bytes, |at| mapping.load_u64(at), &done, frame_index);
@@ -726,10 +834,22 @@ impl<'p, 'd> FramePath<'p, 'd> {
         if let Some(delay) = &mut self.slow {
             delay.submitted();
         }
-        let gpu = self
-            .pass
-            .submit(pass_slot)
-            .map_err(|e| format!("submit: {e}"))?;
+        #[cfg(feature = "fault-injection")]
+        self.arm_injection(done.sequence)?;
+        let gpu = match self.pass.submit(pass_slot) {
+            Ok(gpu) => gpu,
+            // The frame is lost with the device: its output slot goes back,
+            // its capture buffer is queued again (on L1 it already is).
+            Err(error) if error.is_device_lost() => {
+                ring.untake(output);
+                self.lose(kernel, capture, held, done, counters)?;
+                return Err(FrameError::DeviceLost {
+                    sequence: done.sequence,
+                    why: format!("submit: {error}"),
+                });
+            }
+            Err(error) => return Err(format!("submit: {error}").into()),
+        };
         let waiting = match gpu.sync_file() {
             Some(sync) => {
                 let interest = Interest {
@@ -782,7 +902,7 @@ impl<'p, 'd> FramePath<'p, 'd> {
         ring: &mut OutputRing,
         staging: Option<&mut MappedMemfd>,
         counters: &mut Counters,
-    ) -> Result<Option<Submitted>, String> {
+    ) -> Result<Option<Submitted>, FrameError> {
         if self.flight.is_some() {
             return Ok(None);
         }
@@ -821,12 +941,39 @@ impl<'p, 'd> FramePath<'p, 'd> {
         slot: usize,
         done: Done,
     ) -> Result<(), String> {
+        self.note_dropped(done.timestamp_ns);
+        self.release(kernel, capture, slot)
+    }
+
+    /// A frame that did not reach the relay: an output skipped, its
+    /// timestamp kept for the clock.
+    fn note_dropped(&mut self, timestamp_ns: u64) {
         self.pending_skips = self.pending_skips.saturating_add(1);
         if self.dropped.len() == DROPS_KEPT {
             self.dropped.pop_front();
         }
-        self.dropped.push_back(done.timestamp_ns);
-        self.release(kernel, capture, slot)
+        self.dropped.push_back(timestamp_ns);
+    }
+
+    /// A frame the lost device took, or never took: counted with the frames
+    /// the GPU was too late for, its timestamp kept for the clock, its
+    /// capture buffer (`None`: queued again already, on L1) queued again.
+    pub fn lose<K: Kernel>(
+        &mut self,
+        kernel: &mut K,
+        capture: &mut Stream<K>,
+        buffer: Option<usize>,
+        done: Done,
+        counters: &mut Counters,
+    ) -> Result<(), String> {
+        counters.skipped_in_flight += 1;
+        match buffer {
+            Some(slot) => self.drop_frame(kernel, capture, slot, done),
+            None => {
+                self.note_dropped(done.timestamp_ns);
+                Ok(())
+            }
+        }
     }
 
     /// A waiting frame dropped because the GPU is behind: counted, and
@@ -905,7 +1052,7 @@ impl<'p, 'd> FramePath<'p, 'd> {
         ring: &mut OutputRing,
         counters: &mut Counters,
         period_ns: u64,
-    ) -> Result<Option<Completed>, String> {
+    ) -> Result<Option<Completed>, FrameError> {
         let Some(mut flight) = self.flight.take() else {
             return Ok(None);
         };
@@ -914,10 +1061,10 @@ impl<'p, 'd> FramePath<'p, 'd> {
                 let _ = kernel.deregister(sync.as_fd(), GPU);
                 counters.calls.epoll_ctl += 1;
             }
-            let completion = self
-                .pass
-                .complete(gpu)
-                .map_err(|e| format!("GPU completion: {e}"))?;
+            let completion = match self.pass.complete(gpu) {
+                Ok(completion) => completion,
+                Err(error) => return Err(self.failed(flight, "GPU completion", &error)),
+            };
             counters.calls.sync_reads += 1;
             if let Some(ns) = completion.gpu_time_ns {
                 // Past the period on average, the GPU cannot catch up: the
@@ -947,10 +1094,13 @@ impl<'p, 'd> FramePath<'p, 'd> {
                 Ended::Rerun if runs == 0 => {
                     runs += 1;
                     counters.reruns += 1;
-                    let gpu = self.pass.submit(slot).map_err(|e| format!("rerun: {e}"))?;
-                    self.pass
-                        .complete(gpu)
-                        .map_err(|e| format!("rerun completion: {e}"))?;
+                    let gpu = match self.pass.submit(slot) {
+                        Ok(gpu) => gpu,
+                        Err(error) => return Err(self.failed(flight, "rerun", &error)),
+                    };
+                    if let Err(error) = self.pass.complete(gpu) {
+                        return Err(self.failed(flight, "rerun completion", &error));
+                    }
                 }
                 Ended::Rerun => return Err("a second rerun of one frame".into()),
             }
@@ -967,7 +1117,7 @@ impl<'p, 'd> FramePath<'p, 'd> {
         }
         let output = flight.output;
         let Some(target) = ring.slots.get(output) else {
-            return Err(format!("output slot {output} vanished"));
+            return Err(format!("output slot {output} vanished").into());
         };
         if let Some(snapshot) = &mut self.snapshot {
             if snapshot.output.is_empty() && snapshot.sequence == flight.done.sequence {
@@ -1004,6 +1154,21 @@ impl<'p, 'd> FramePath<'p, 'd> {
             noise: flight.noise,
             stats_on,
         }))
+    }
+
+    /// A submission or a completion of `flight`'s frame failed (`what` says
+    /// which). With the device lost, the frame stays in flight with no GPU
+    /// work, for [`FramePath::give_up`] to give its buffers back; any other
+    /// error stops the stream.
+    fn failed(&mut self, flight: Flight, what: &str, error: &PassError) -> FrameError {
+        let why = format!("{what}: {error}");
+        if error.is_device_lost() {
+            let sequence = flight.done.sequence;
+            self.flight = Some(flight);
+            FrameError::DeviceLost { sequence, why }
+        } else {
+            FrameError::Failed(why)
+        }
     }
 
     /// The FrameReady went out.
@@ -1045,6 +1210,76 @@ impl<'p, 'd> FramePath<'p, 'd> {
             let _ = self.release(kernel, capture, buffer);
         }
         self.snapshot.take().filter(|s| !s.output.is_empty())
+    }
+
+    /// The device is lost and the stream goes on. The frame on the GPU went
+    /// with the device and the frames waiting for it are dropped: each one's
+    /// output slot is back in `ring` (`None`: the relay's buffers are gone
+    /// already) and its capture buffer queued again, the capture itself is
+    /// left running. The GPU work in flight is not waited for. The passes
+    /// are dropped with this path, before the device; what the path that
+    /// takes over needs is [`FramePath::carry`].
+    pub fn give_up<K: Kernel>(
+        &mut self,
+        kernel: &mut K,
+        capture: &mut Stream<K>,
+        ring: Option<&mut OutputRing>,
+        counters: &mut Counters,
+    ) {
+        #[cfg(feature = "fake-camera")]
+        if let Some(delay) = &mut self.slow {
+            let _ = delay.stop(kernel, GPU);
+        }
+        if let Some(mut flight) = self.flight.take() {
+            if let Some(gpu) = flight.gpu.take() {
+                if let Some(sync) = gpu.sync_file() {
+                    let _ = kernel.deregister(sync.as_fd(), GPU);
+                }
+            }
+            if let Some(ring) = ring {
+                ring.untake(flight.output);
+            }
+            let _ = self.lose(kernel, capture, flight.capture, flight.done, counters);
+        }
+        while let Some((buffer, done)) = self.waiting.pop_front() {
+            let _ = self.lose(kernel, capture, Some(buffer), done, counters);
+        }
+    }
+
+    /// What the stream keeps of this path once it is down, for the path that
+    /// takes over from it ([`FramePath::resume`]) or for the stream's report.
+    pub fn carry(&mut self) -> Carry {
+        Carry {
+            frame_index: self.frame_index,
+            pending_skips: self.pending_skips,
+            dropped: std::mem::take(&mut self.dropped),
+            drop_noted_ns: self.drop_noted_ns,
+            raw_save: self.raw_save.take(),
+            follow: self.follow,
+            #[cfg(feature = "fault-injection")]
+            injections: self
+                .injection
+                .take()
+                .map(|injection| injection.pending)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// This path goes on from the one the lost device took down: the
+    /// numbering, the skips not reported yet, the dropped frames the clock
+    /// has not landed, and what the stream keeps for its end. Its first
+    /// FrameReady carries DISCONTINUITY, as the stream's first does.
+    pub fn resume(&mut self, carry: Carry) {
+        self.frame_index = carry.frame_index;
+        self.pending_skips = carry.pending_skips;
+        self.dropped = carry.dropped;
+        self.drop_noted_ns = carry.drop_noted_ns;
+        self.raw_save = carry.raw_save;
+        self.follow = carry.follow;
+        #[cfg(feature = "fault-injection")]
+        if let Some(injection) = self.injection.as_mut() {
+            injection.pending = carry.injections;
+        }
     }
 }
 

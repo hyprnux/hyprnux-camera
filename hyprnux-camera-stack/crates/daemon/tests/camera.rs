@@ -37,6 +37,13 @@
 //!   bound in the tree `--sys-root` names. A camera that appears is told
 //!   (CameraChanged, Added) to the relay and to a control client.
 //!
+//! With the `fault-injection` feature as well (`--inject-device-loss`): a GPU
+//! device lost at frame 100 (at the completion or at the submission, at
+//! 3852x2176, and under `treatment = "light"` at 1920x1080) is recreated
+//! under the same stream: no stop, at most one gap in the sequences, one
+//! recovery line in the journal; two losses less than 300 frames apart stop
+//! the stream with `StreamStopped(Error)` and its journal line.
+//!
 //! Without the feature: N15, `--pipeline fake:steady` exits 64.
 //!
 //! Sockets go under `HYPRNUX_CAMERA_TEST_RUN_DIR` (else Cargo's per-target
@@ -137,6 +144,8 @@ mod fake {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use hyprnux_camera_stack_proto::testing::FakeRelay;
+    #[cfg(feature = "fault-injection")]
+    use hyprnux_camera_stack_proto::StopReason;
     use hyprnux_camera_stack_proto::{
         AddBuffers, BufferCount, CameraChange, CameraId, Connection, Fraction, FrameRateRange,
         FrameReady, LayoutKind, MemoryKind, Message, OpenStream, PixelFormat, Role, Size,
@@ -842,6 +851,197 @@ mod fake {
             eprintln!("{n3}");
         }
         assert!(pass);
+    }
+
+    /// One stream at `w`x`h` with the relay's `options` on a daemon told to
+    /// lose its GPU device (`--inject-device-loss LOSS`, `point` the name of
+    /// the point in the daemon's line) at frame 100, run for 220 FrameReady.
+    /// The device is lost and recreated under the same stream: the relay
+    /// sees no stop, the sequences have at most one gap, the stream is not
+    /// opened again (one start line, the same size), the recovery has its one
+    /// journal line, and the stream ends by the relay's Stop.
+    #[cfg(feature = "fault-injection")]
+    fn survives_a_device_loss(
+        name: &str,
+        (loss, point): (&str, &str),
+        (w, h): (u16, u16),
+        options: &str,
+    ) {
+        const COUNT: usize = 220;
+        let device = udmabuf_device();
+        let daemon = start(name, &["--inject-device-loss", loss]);
+        let mut relay = connect(&daemon);
+        let mut request = open(w, h);
+        if !options.is_empty() {
+            request.options = StreamOptions::new(options.into()).unwrap();
+        }
+        let opened = relay.open_stream(request).unwrap();
+        let size = opened.layout.size();
+        assert_eq!((size.width(), size.height()), (w, h));
+        let _ring = Ring::load(&mut relay, opened, &device);
+        relay.start().unwrap();
+        let mut frames: Vec<FrameReady> = Vec::new();
+        while frames.len() < COUNT {
+            let frame = match relay.next_event().unwrap() {
+                Message::FrameReady(frame) => frame,
+                Message::CameraChanged(_) => continue,
+                other => panic!(
+                    "the stream ended after {} FrameReady: {:?}",
+                    frames.len(),
+                    other.kind()
+                ),
+            };
+            relay.release(frame.slot).unwrap();
+            frames.push(frame);
+        }
+        relay.stop().unwrap();
+        relay.close().unwrap();
+
+        let size_text = format!("{w}x{h}");
+        let lines = lines_until(&daemon, &["camera loops ", size_text.as_str()]);
+        let down = daemon.expect_line(&["camera stream down"]);
+        let gaps: Vec<(u64, u64)> = frames
+            .windows(2)
+            .filter(|pair| pair[1].sequence != pair[0].sequence + 1)
+            .map(|pair| (pair[0].sequence, pair[1].sequence))
+            .collect();
+        let armed: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("a device loss armed at"))
+            .collect();
+        let recovered: Vec<&String> = lines
+            .iter()
+            .filter(|line| {
+                line.contains("device lost at frame")
+                    && line.contains("recreated")
+                    && !line.contains("describe stream:")
+            })
+            .collect();
+        let started: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("camera stream started on"))
+            .collect();
+        eprintln!(
+            "DEVICE-LOSS {name} {w}x{h} --inject-device-loss {loss}: {} FrameReady, sequences {}..{}, gaps {gaps:?}; {recovered:?}; {down}",
+            frames.len(),
+            frames[0].sequence,
+            frames.last().unwrap().sequence
+        );
+        assert!(gaps.len() <= 1, "more than one gap: {gaps:?}");
+        assert!(
+            frames.last().unwrap().sequence >= 200,
+            "the stream stopped short"
+        );
+        assert!(
+            armed.len() == 1 && armed[0].contains(point),
+            "the injection armed {armed:?}"
+        );
+        assert_eq!(recovered.len(), 1, "the recovery lines: {recovered:?}");
+        assert!(
+            started.len() == 1 && started[0].contains(&format!("{w}x{h}")),
+            "the stream started again or at another size: {started:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains("stopped by the daemon")),
+            "the daemon stopped the stream: {lines:?}"
+        );
+        assert!(down.contains("Stop {"), "{down}");
+    }
+
+    /// A GPU device lost at the completion of frame 100 of a 3852x2176
+    /// stream (the wait for the pass answers VK_ERROR_DEVICE_LOST) is
+    /// recreated and the stream goes on: no stop, one gap in the sequences.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_device_lost_at_the_completion_never_stops_the_stream() {
+        let Some(_gpu) = intel_only() else {
+            return;
+        };
+        survives_a_device_loss("s6-lc", ("100", "Completion"), (3852, 2176), "");
+    }
+
+    /// The same, the submission itself answering VK_ERROR_DEVICE_LOST.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_device_lost_at_the_submission_never_stops_the_stream() {
+        let Some(_gpu) = intel_only() else {
+            return;
+        };
+        survives_a_device_loss("s6-ls", ("100:submit", "Submit"), (3852, 2176), "");
+    }
+
+    /// The same under `treatment = "light"` at 1920x1080 (the light path's
+    /// pass: its lost device is recreated and its pass built again).
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_device_lost_on_the_light_path_never_stops_the_stream() {
+        let Some(_gpu) = intel_only() else {
+            return;
+        };
+        survives_a_device_loss(
+            "s6-ll",
+            ("100", "Completion"),
+            (1920, 1080),
+            "treatment = \"light\"\n",
+        );
+    }
+
+    /// Two device losses less than 300 frames apart (at frames 100 and 150)
+    /// are the bound: the first is recovered, the second stops the stream
+    /// with `StreamStopped(Error)` and its journal line (the stack has no
+    /// CPU lane to move it to).
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn two_device_losses_less_than_300_frames_apart_stop_the_stream_with_an_error() {
+        let Some(_gpu) = intel_only() else {
+            return;
+        };
+        let device = udmabuf_device();
+        let daemon = start(
+            "s6-l2",
+            &[
+                "--inject-device-loss",
+                "100",
+                "--inject-device-loss",
+                "150:submit",
+            ],
+        );
+        let mut relay = connect(&daemon);
+        let opened = relay.open_stream(open(1920, 1080)).unwrap();
+        let _ring = Ring::load(&mut relay, opened, &device);
+        relay.start().unwrap();
+        let mut frames = 0usize;
+        let reason = loop {
+            match relay.next_event().unwrap() {
+                Message::FrameReady(frame) => {
+                    relay.release(frame.slot).unwrap();
+                    frames += 1;
+                }
+                Message::CameraChanged(_) => {}
+                Message::StreamStopped(reason) => break reason,
+                other => panic!("expected FrameReady, got {:?}", other.kind()),
+            }
+        };
+        let lines = lines_until(&daemon, &["stopped by the daemon"]);
+        let recovered = lines
+            .iter()
+            .filter(|line| {
+                line.contains("device lost at frame")
+                    && line.contains("recreated")
+                    && !line.contains("describe stream:")
+            })
+            .count();
+        let stop = lines.last().unwrap();
+        eprintln!("DEVICE-LOSS-BOUND {frames} FrameReady, {reason:?}; {stop}");
+        assert!(matches!(reason, StopReason::Error), "{reason:?}");
+        assert!(frames > 100, "the first loss was not recovered");
+        assert_eq!(recovered, 1, "{lines:?}");
+        assert!(
+            stop.contains("(Error)") && stop.contains("the second loss within 300 frames"),
+            "{stop}"
+        );
     }
 
     /// N1 at the three sizes, N6 printed for each, N5 on a second daemon

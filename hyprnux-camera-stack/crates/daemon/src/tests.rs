@@ -736,6 +736,94 @@ fn a_build_without_the_fake_has_no_slow_gpu_knob() {
     }
 }
 
+/// A command line with `--inject-device-loss VALUE` on `pipeline`.
+fn inject_args(pipeline: &str, value: &str) -> impl Iterator<Item = String> {
+    [
+        "--pipeline",
+        pipeline,
+        "--socket",
+        "/run/inject-test.sock",
+        "--inject-device-loss",
+        value,
+    ]
+    .map(String::from)
+    .into_iter()
+}
+
+/// The device-loss injection is for the fake pipelines: refused with the
+/// camera and the virtual pipeline; a value that is not a frame and a point
+/// is refused whatever the pipeline.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn the_device_loss_injection_is_refused_outside_fake_pipelines() {
+    for pipeline in ["ipu6", "virtual"] {
+        match crate::parse(inject_args(pipeline, "100")) {
+            Err(crate::Usage(line)) => assert_eq!(
+                line,
+                "--inject-device-loss works with --pipeline fake:<scenario> only"
+            ),
+            Ok(_) => panic!("--inject-device-loss accepted with {pipeline}"),
+        }
+    }
+    for wrong in ["", "x", "100:later", "-1", "4294967296"] {
+        match crate::parse(inject_args("ipu6", wrong)) {
+            Err(crate::Usage(line)) => assert!(line.contains("FRAME:submit"), "{line}"),
+            Ok(_) => panic!("--inject-device-loss {wrong:?} accepted"),
+        }
+    }
+}
+
+/// The option repeats: the losses come in the order given, each with its
+/// point (the completion when none is said).
+#[cfg(all(feature = "fake-camera", feature = "fault-injection"))]
+#[test]
+fn the_device_loss_injection_repeats_in_the_order_given() {
+    use crate::camera::inject::Loss;
+    use hyprnux_camera_stack_gpu::LossPoint;
+
+    let args = [
+        "--pipeline",
+        "fake:steady",
+        "--socket",
+        "/run/inject-test.sock",
+        "--inject-device-loss",
+        "100",
+        "--inject-device-loss",
+        "250:submit",
+    ]
+    .map(String::from)
+    .into_iter();
+    let losses = crate::parse(args).map(|o| o.inject_device_loss);
+    let expected = [
+        Loss {
+            frame: 100,
+            point: LossPoint::Completion,
+        },
+        Loss {
+            frame: 250,
+            point: LossPoint::Submit,
+        },
+    ];
+    assert!(
+        matches!(&losses, Ok(l) if l == &expected),
+        "{:?}",
+        losses.as_ref().err()
+    );
+}
+
+/// A build without `fault-injection` (the package's) has no such option:
+/// `--inject-device-loss` is an unknown argument, exit 64.
+#[cfg(not(feature = "fault-injection"))]
+#[test]
+fn a_build_without_fault_injection_has_no_device_loss_option() {
+    for pipeline in ["ipu6", "virtual"] {
+        match crate::parse(inject_args(pipeline, "100")) {
+            Err(crate::Usage(line)) => assert!(line.contains("unknown argument"), "{line}"),
+            Ok(_) => panic!("--inject-device-loss accepted with {pipeline}"),
+        }
+    }
+}
+
 /// A command line on `pipeline`, the socket in `/run/served-test/`, then
 /// `extra` flags.
 fn served_args(pipeline: &str, extra: &[&str]) -> impl Iterator<Item = String> {

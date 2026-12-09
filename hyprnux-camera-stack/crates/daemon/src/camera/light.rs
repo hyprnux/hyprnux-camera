@@ -53,13 +53,17 @@
 //! full pipeline only. The kernels take black at 64 DN: a sensor file's
 //! other black level leaves the stream to the full pipeline, with its note.
 
-use hyprnux_camera_stack_floor::{DefectMap as FloorDefects, Extras, FloorPass, Geometry};
+use std::fmt;
+
+use hyprnux_camera_stack_floor::{
+    DefectMap as FloorDefects, Extras, FloorError, FloorPass, Geometry,
+};
 use hyprnux_camera_stack_gpu::{
     ComputeDevice, ImportedBuffer, InFlight, Kernel, KernelCompletion, OwnedBytes, PassLayout,
 };
 use hyprnux_camera_stack_isp::{
-    DefectMap, Finish, FrameParams, GainGrid, GpuDefects, IspPass, NoiseAtGain, StatsSlot,
-    ToneCurve, Transfer,
+    DefectMap, Finish, FrameParams, GainGrid, GpuDefects, IspPass, IspPassError, NoiseAtGain,
+    SensorPassError, StatsSlot, ToneCurve, Transfer,
 };
 use hyprnux_camera_stack_route::LightPlan;
 
@@ -150,7 +154,7 @@ impl<'p, 'd> LightPass<'p, 'd> {
             .map_err(|e| e.to_string())
     }
 
-    fn submit(&mut self, slot: usize) -> Result<InFlight, String> {
+    fn submit(&mut self, slot: usize) -> Result<InFlight, PassError> {
         let frame = self
             .prepared
             .get(slot)
@@ -163,9 +167,9 @@ impl<'p, 'd> LightPass<'p, 'd> {
             let first = *self.first.get_or_insert(frame.frame_index);
             self.plan.index(frame.frame_index.wrapping_sub(first))
         };
-        self.pass
-            .submit_variant(slot, index, frame.frame_index, frame.timestamp_ns)
-            .map_err(|e| e.to_string())
+        Ok(self
+            .pass
+            .submit_variant(slot, index, frame.frame_index, frame.timestamp_ns)?)
     }
 
     fn write_defect_map(&mut self, map: &DefectMap) -> Result<(), String> {
@@ -174,6 +178,66 @@ impl<'p, 'd> LightPass<'p, 'd> {
         self.pass
             .write_defects(&words, pixels)
             .map_err(|e| e.to_string())
+    }
+}
+
+/// Why a submission or a completion on an engine failed: what it said, and
+/// whether the GPU device is lost (the stream recovers from that one, the
+/// others stop it).
+#[derive(Debug)]
+pub struct PassError {
+    why: String,
+    lost: bool,
+}
+
+impl PassError {
+    /// The device was lost, whichever call reported it.
+    pub fn is_device_lost(&self) -> bool {
+        self.lost
+    }
+}
+
+impl fmt::Display for PassError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl From<String> for PassError {
+    fn from(why: String) -> Self {
+        Self { why, lost: false }
+    }
+}
+
+impl From<&str> for PassError {
+    fn from(why: &str) -> Self {
+        Self::from(why.to_owned())
+    }
+}
+
+// The passes' errors keep a GPU error inside a `transparent` variant, which
+// hides it from `source()`: the variants are matched here.
+impl From<IspPassError> for PassError {
+    fn from(error: IspPassError) -> Self {
+        let lost = matches!(
+            &error,
+            IspPassError::Gpu(gpu) | IspPassError::Sensor(SensorPassError::Gpu(gpu))
+                if gpu.is_device_lost()
+        );
+        Self {
+            why: error.to_string(),
+            lost,
+        }
+    }
+}
+
+impl From<FloorError> for PassError {
+    fn from(error: FloorError) -> Self {
+        let lost = matches!(&error, FloorError::Gpu(gpu) if gpu.is_device_lost());
+        Self {
+            why: error.to_string(),
+            lost,
+        }
     }
 }
 
@@ -297,17 +361,17 @@ impl<'p, 'd> Engine<'p, 'd> {
         }
     }
 
-    pub fn submit(&mut self, slot: usize) -> Result<InFlight, String> {
+    pub fn submit(&mut self, slot: usize) -> Result<InFlight, PassError> {
         match self {
-            Engine::Full(pass) => pass.submit(slot).map_err(|e| e.to_string()),
+            Engine::Full(pass) => Ok(pass.submit(slot)?),
             Engine::Light(light) => light.submit(slot),
         }
     }
 
-    pub fn complete(&mut self, in_flight: InFlight) -> Result<KernelCompletion, String> {
+    pub fn complete(&mut self, in_flight: InFlight) -> Result<KernelCompletion, PassError> {
         match self {
-            Engine::Full(pass) => pass.complete(in_flight).map_err(|e| e.to_string()),
-            Engine::Light(light) => light.pass.complete(in_flight).map_err(|e| e.to_string()),
+            Engine::Full(pass) => Ok(pass.complete(in_flight)?),
+            Engine::Light(light) => Ok(light.pass.complete(in_flight)?),
         }
     }
 

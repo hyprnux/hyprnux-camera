@@ -26,16 +26,30 @@
 //! - **Stop, Close, the relay gone**: in the same wake, STREAMOFF, the GPU
 //!   work finished, the imports dropped, REQBUFS(0), the device destroyed,
 //!   the graph lock released; then the reply.
+//! - **A lost GPU device**: the stream goes on. The frame on the GPU is
+//!   lost, the pipelines, the imports and the device are dropped (in that
+//!   order), the device is opened again by the rule of the start, the same
+//!   buffers are imported again, the pass is built again and the loop goes
+//!   on at the next frame; the relay sees one missing sequence number, no
+//!   stop. The capture, its STREAMON, the 3A state, the counters and the
+//!   frame numbering are the stream's, not the device's. A second loss
+//!   within [`L2_LOSS_WINDOW_FRAMES`] frames of the last, or a device that
+//!   cannot be opened again, stops the stream with `StreamStopped(Error)`:
+//!   the stack has no CPU lane to move it to.
 //!
 //! Each start is a call of [`CameraDaemon::stream_session`], whose locals
-//! (the Vulkan instance and device, the imports, the ISP pass, the capture
-//! stream) live exactly as long as the stream: they borrow one another, and
-//! returning from the call drops them in order.
+//! (the graph lock, the capture stream, the relay's buffers) live exactly as
+//! long as the stream. What lives and dies with a GPU device (its Vulkan
+//! instance and device, the imports, the ISP pass) is one epoch of the
+//! stream, a call of [`CameraDaemon::epoch`]: the values of an epoch borrow
+//! one another, and returning from the call drops them in order.
 
 mod defects;
 mod describe;
 pub(crate) mod files;
 mod frame;
+#[cfg(feature = "fault-injection")]
+pub mod inject;
 pub mod lanes;
 mod light;
 mod line_time;
@@ -62,14 +76,17 @@ use anyhow::Result;
 use hyprnux_camera_stack_aaa::colour::ColourTuning;
 use hyprnux_camera_stack_capture::controls::{DriverLimits, CID_DIGITAL_GAIN};
 use hyprnux_camera_stack_capture::graph::{self, Want};
-use hyprnux_camera_stack_capture::kernel::{Interest, Kernel, Locked, Ready, Topology};
+use hyprnux_camera_stack_capture::kernel::{Done, Interest, Kernel, Locked, Ready, Topology};
 use hyprnux_camera_stack_capture::stream::{Lane, Outcome, Outcomes, Stream, StreamConfig};
 use hyprnux_camera_stack_capture::Trace;
 use hyprnux_camera_stack_gpu::{
-    ComputeDevice, ImportKind, ImportMemoryType, ImportedBuffer, LedgerSnapshot, OwnedBytes,
-    RenderMinor, VulkanInstance, VENDOR_INTEL,
+    ComputeDevice, ImportKind, ImportMemoryType, ImportedBuffer, LaneSwitch, LedgerSnapshot,
+    OutputSequence, OwnedBytes, Recovery, RenderMinor, VulkanInstance, L2_LOSS_WINDOW_FRAMES,
+    VENDOR_INTEL,
 };
-use hyprnux_camera_stack_isp::{GainGrid, HistogramBins, Packing, SensorConfig};
+use hyprnux_camera_stack_isp::{
+    DefectMap, GainGrid, HistogramBins, Packing, RawLayout, SensorConfig,
+};
 use hyprnux_camera_stack_proto::{
     check, grant, negotiate_minor, CameraChanged, CameraInfo, CameraList, Connection, Envelope,
     Features, Grant, Hello, Layout, LayoutKind, Listener, Message, MessageKind, OpenStream,
@@ -84,14 +101,14 @@ use hyprnux_camera_stack_sensor::probe::Probed;
 use hyprnux_camera_stack_sensor::served_state::{Defaults, Reason};
 use hyprnux_camera_stack_sensor::settings::Reduction;
 use hyprnux_camera_stack_sensor::units::{Size as SensorSize, Timestamp};
-use hyprnux_camera_stack_uapi::{monotonic_ns, DmaBuf, FolderWatch, MappedMemfd};
+use hyprnux_camera_stack_uapi::{monotonic_ns, DeviceMapping, DmaBuf, FolderWatch, MappedMemfd};
 
 use crate::client::{Client, Leave, Watch};
 use crate::pipeline::{CameraKernel, DataFiles};
 use crate::stream::{frame_period, refuse, Refusal};
 
 use self::defects::Defects;
-use self::frame::{FramePath, Shared, Submitted};
+use self::frame::{FrameError, FramePath, Shared, Submitted};
 use self::lanes::{CaptureLane, LanePolicy, OutputRing};
 use self::loops::{CameraLoops, Missing, Proof};
 use self::served::Served;
@@ -141,6 +158,10 @@ pub struct CameraOptions {
     /// `--slow-gpu` ([`slow`]): fake pipelines in `fake-camera` builds only.
     #[cfg(feature = "fake-camera")]
     pub slow_gpu: Option<slow::SlowGpu>,
+    /// `--inject-device-loss` ([`inject`]), in the order given: fake
+    /// pipelines in `fault-injection` builds only.
+    #[cfg(feature = "fault-injection")]
+    pub inject_device_loss: Vec<inject::Loss>,
     /// The root the bound drivers are looked up under, `/sys`.
     /// `None`: no tree, so no driver is bound (a fake pipeline given
     /// no `--sys-root`: it never reads the machine's own `/sys`).
@@ -175,6 +196,49 @@ struct Live {
     not_applied: String,
     /// The live rebuilds' cost ([`rebuild`]).
     switches: rebuild::Switches,
+    /// The device losses of the stream and what each one decided.
+    switch: LaneSwitch,
+    /// The capture sequence of the last FrameReady sent.
+    last_sent: Option<u32>,
+    /// A device loss was recovered and no FrameReady has gone since: the
+    /// next one shows what the loss cost ([`Live::sent`]).
+    lost: bool,
+    /// What the path of the last epoch hands to the next one, or to the
+    /// stream's report.
+    carry: Option<frame::Carry>,
+    /// What the last epoch leaves for the stream's report.
+    left: Option<Left>,
+}
+
+/// What an epoch leaves for the stream's report: its device's ledger and its
+/// pass's figures, read once the stream is down.
+struct Left {
+    ledger: LedgerSnapshot,
+    /// What the GPU owned after the warm-up.
+    warm_ledger: LedgerSnapshot,
+    /// The input ring's bytes, the relay's buffers imported and their bytes.
+    ring_bytes: (u64, usize, u64),
+    owned: OwnedBytes,
+    light: bool,
+    quad_line: Option<String>,
+    /// The GPU allocations the live rebuilds of this epoch made.
+    rebuilt: u64,
+    /// The allocations beyond the running pass's: after the warm-up, then at
+    /// the end.
+    residuals: (u64, u64),
+    /// After the stream the GPU owns what it owned before the first pass.
+    idle_again: bool,
+    /// The checked frame (`--check-exact`) of this epoch.
+    judge: Option<Judge>,
+}
+
+/// N14's checked frame with what it is judged against: the plan, the grid and
+/// the defect map of the epoch that ran it.
+struct Judge {
+    snapshot: frame::Snapshot,
+    planned: rebuild::Planned,
+    grid: GainGrid,
+    map: DefectMap,
 }
 
 impl Live {
@@ -191,6 +255,29 @@ impl Live {
             .flatten()
             .find(|(at, _)| *at == sequence)
             .map(|(_, truth)| *truth)
+    }
+
+    /// The FrameReady of the capture buffer `sequence` went out. The first
+    /// one after a recovered device loss shows the loss in the sequence
+    /// numbers the relay was sent: the frame the device took and the frames
+    /// given up with it are the gap.
+    fn sent(&mut self, sequence: u32) {
+        if std::mem::take(&mut self.lost) {
+            if let Some(last) = self.last_sent {
+                // The output sequence from the last frame before the loss:
+                // the numbers before it are not the loss's.
+                let mut output = OutputSequence::new();
+                let _ = output.publish(u64::from(last));
+                if let Ok(Some(gap)) = output.publish(u64::from(sequence)) {
+                    note!(
+                        "camera stream {}: the frames resume at sequence {sequence}, {} not sent after the loss",
+                        self.number,
+                        gap.missing
+                    );
+                }
+            }
+        }
+        self.last_sent = Some(sequence);
     }
 }
 
@@ -239,6 +326,64 @@ fn start_refused(reason: RefuseReason, why: impl ToString) -> StartRefused {
         reason,
         why: why.to_string(),
         retry_l1: false,
+    }
+}
+
+/// How an epoch of a stream ended ([`CameraDaemon::epoch`]).
+// The capture is moved into an epoch and back out, never copied: the size of
+// the variant that carries it back costs nothing.
+#[allow(clippy::large_enum_variant)]
+enum Down<K: Kernel> {
+    /// The stream is over, its capture closed.
+    Over(End),
+    /// The GPU device was lost at the frame of buffer sequence `sequence`
+    /// (`why`). The frames on it are given up, the capture streams on and
+    /// comes back for the next epoch.
+    Lost {
+        sequence: u32,
+        why: String,
+        capture: Stream<K>,
+    },
+}
+
+/// The GPU device was lost at the frame of buffer sequence `sequence`: what
+/// the frame loop returns when the stream is to recover.
+struct Lost {
+    sequence: u32,
+    why: String,
+}
+
+/// What every epoch of a stream shares, fixed by its start.
+struct Fixed {
+    owner: usize,
+    start_id: RequestId,
+    size: Size,
+    format: PixelFormat,
+    lane: CaptureLane,
+    /// The capture buffers.
+    buffers: u32,
+    raw: RawLayout,
+    layout: Layout,
+    /// The relay's frame period, and the capture's.
+    period_ns: u64,
+    capture_period: u64,
+    output_lane: &'static str,
+}
+
+/// An epoch that did not reach its frame loop: the stream's start refused
+/// when it is the first epoch, the end of the stream when it recreates a
+/// lost device (the capture is closed either way).
+fn unstarted<K: Kernel>(recovered: bool, refused: StartRefused) -> Result<Down<K>, StartRefused> {
+    if recovered {
+        Ok(Down::Over(End::Daemon(
+            StopReason::Error,
+            format!(
+                "the GPU device was lost and the stream could not go on: {}",
+                refused.why
+            ),
+        )))
+    } else {
+        Err(refused)
     }
 }
 
@@ -1234,12 +1379,7 @@ where
         // The Vulkan device, on the Intel GPU only.
         let minor = intel_render_minor().map_err(internal)?;
         let instance = VulkanInstance::new().map_err(|e| internal(e.to_string()))?;
-        let device = ComputeDevice::open(&instance, minor).map_err(|e| internal(e.to_string()))?;
-        if device.facts().adapter.vendor_id != VENDOR_INTEL {
-            return Err(internal(format!(
-                "render node {minor:?} is not an Intel GPU"
-            )));
-        }
+        let device = open_device(&instance, minor).map_err(internal)?;
         self.description.fact(
             "lanes",
             format_args!(
@@ -1494,22 +1634,8 @@ where
         camera_loops.driver_limits(&sensor_file, capture.driver_limits(), digital);
         // The warm batch may have given up an unread control already.
         note_given_up(&mut capture);
-        let capture_imports = match lane {
-            CaptureLane::L0a => match import_exports(&device, &capture, buffers) {
-                Ok(imports) => imports,
-                Err(why) => {
-                    close_capture(&mut self.kernel, capture);
-                    return Err(StartRefused {
-                        reason: RefuseReason::Internal,
-                        why: format!("L0a imports: {why}"),
-                        retry_l1: true,
-                    });
-                }
-            },
-            CaptureLane::L1 => Vec::new(),
-        };
 
-        // L1: one staging buffer the GPU imported once.
+        // L1: one staging buffer, imported by the GPU once per epoch.
         let (mut staging_cpu, staging_dev) = match lane {
             CaptureLane::L1 => {
                 let (cpu, dev) = or_close!(lanes::staging(raw.frame_bytes()));
@@ -1517,14 +1643,8 @@ where
             }
             CaptureLane::L0a => (None, None),
         };
-        let staging_import = match &staging_dev {
-            Some(dev) => Some(or_close!(device
-                .import_host_mapping(dev, ImportMemoryType::Lowest)
-                .map_err(|e| format!("L1 staging import: {e}")))),
-            None => None,
-        };
 
-        // The relay's buffers, imported once.
+        // The relay's buffers, mapped once and imported once per epoch.
         let Some(ring) = self.stream.as_ref().and_then(|s| s.ring.as_ref()) else {
             close_capture(&mut self.kernel, capture);
             return Err(internal("no buffers".into()));
@@ -1535,34 +1655,334 @@ where
             format_args!("capture {}, output {output_lane}", lane.name()),
         );
         let output_mappings = or_close!(lanes::output_mappings(ring));
-        let output_imports = or_close!(lanes::import_outputs(&device, ring, &output_mappings));
 
-        // The ISP pass, its outputs the relay's buffers: built from the
-        // stream's structure ([`rebuild`]), as a live rebuild builds it.
-        let grid =
-            or_close!(GainGrid::identity(1, raw.width(), raw.height()).map_err(|e| e.to_string()));
+        // The ISP pass, its outputs the relay's buffers, is built from the
+        // stream's structure ([`rebuild`]) in each epoch, as a live rebuild
+        // builds it; the defect map is the stream's.
         let defects = Defects::load(
             self.options.state_dir.as_deref(),
             sensor_file.name().as_str(),
             raw.width(),
             raw.height(),
         );
-        let map = defects.map().clone();
-        let sensor = SensorConfig::default();
+        let mut counters = Counters::default();
+        let mut window = Window::new(self.options.measure_cpu);
+        let target_share = camera_loops.target_share();
+        let proof = self
+            .kernel
+            .sim_calls()
+            .map(|_| Proof::new(&sensor_file, self.kernel.step_frames(), target_share));
+        let mut live = Live {
+            loops: camera_loops,
+            defects,
+            proof,
+            truths: [None; TRUTHS],
+            next_truth: 0,
+            number: self.stream.as_ref().map_or(0, |stream| stream.number),
+            base,
+            mode: mode.clone(),
+            in_force,
+            not_applied,
+            switches: rebuild::Switches::default(),
+            switch: LaneSwitch::new(),
+            last_sent: None,
+            lost: false,
+            carry: None,
+            left: None,
+        };
+        let fixed = Fixed {
+            owner,
+            start_id,
+            size,
+            format,
+            lane,
+            buffers,
+            raw,
+            layout,
+            period_ns,
+            capture_period,
+            output_lane,
+        };
+
+        // The first epoch, on the device opened above. It starts the capture
+        // and answers the relay's Start; each device lost since is the end
+        // of an epoch, and the stream goes on in the next.
+        let first = self.epoch(
+            &fixed,
+            capture,
+            &device,
+            (output_mappings.as_slice(), &staging_dev),
+            &mut staging_cpu,
+            (&mut counters, &mut window, &mut live),
+            Some(structure),
+        );
+        drop(device);
+        drop(instance);
+        let mut down = first?;
+        let end = loop {
+            let (sequence, why, capture) = match down {
+                Down::Over(end) => break end,
+                Down::Lost {
+                    sequence,
+                    why,
+                    capture,
+                } => (sequence, why, capture),
+            };
+            // The lost device and what it held are gone: the epoch dropped
+            // the pipelines, then the imports. The lane switch says whether
+            // the stream goes on.
+            let stop = match live.switch.device_lost(u64::from(sequence)) {
+                Ok(Recovery::RecreateDevice) => None,
+                Ok(Recovery::MoveToL2) => Some(format!(
+                    "the GPU device was lost at frame {sequence}, the second loss within \
+                     {L2_LOSS_WINDOW_FRAMES} frames ({why}); the stack has no CPU lane to move \
+                     the stream to"
+                )),
+                Err(error) => Some(format!(
+                    "the GPU device was lost at frame {sequence} ({why}): {error}"
+                )),
+            };
+            if let Some(why) = stop {
+                close_capture(&mut self.kernel, capture);
+                down = Down::Over(End::Daemon(StopReason::Error, why));
+                continue;
+            }
+            // The device is opened again by the rule of the start.
+            let instance = VulkanInstance::new().map_err(|e| e.to_string());
+            let reopened = match &instance {
+                Ok(instance) => intel_render_minor().and_then(|minor| open_device(instance, minor)),
+                Err(why) => Err(why.clone()),
+            };
+            let device = match reopened {
+                Ok(device) => device,
+                Err(why) => {
+                    live.switch.no_adapter_passed();
+                    close_capture(&mut self.kernel, capture);
+                    down = Down::Over(End::Daemon(
+                        StopReason::Error,
+                        format!(
+                            "the GPU device was lost at frame {sequence} and no device passes \
+                             the adapter rule again ({why}); the stack has no CPU lane to move \
+                             the stream to"
+                        ),
+                    ));
+                    continue;
+                }
+            };
+            let recovered = format!(
+                "device lost at frame {sequence} ({why}): recreated (loss {})",
+                live.switch.losses().len()
+            );
+            note!("camera stream {}: {recovered}", live.number);
+            self.description.fact("stream", format_args!("{recovered}"));
+            live.lost = true;
+            down = match self.epoch(
+                &fixed,
+                capture,
+                &device,
+                (output_mappings.as_slice(), &staging_dev),
+                &mut staging_cpu,
+                (&mut counters, &mut window, &mut live),
+                None,
+            ) {
+                Ok(down) => down,
+                Err(refused) => Down::Over(End::Daemon(StopReason::Error, refused.why)),
+            };
+        };
+        drop(lock);
+        drop(media);
+
+        let Some(left) = live.left.take() else {
+            return Ok(end);
+        };
+        let (raw_frames, noise_follow) = live
+            .carry
+            .take()
+            .map(frame::Carry::into_report)
+            .unwrap_or_default();
+        let pipeline = self.kernel.pipeline_name();
+        let pipeline_line = format!("{pipeline} {}x{} {:?}", size.width(), size.height(), format);
+        self.description
+            .fact("lanes", format_args!("GPU ledger {:?}", left.ledger));
+        self.description.fact(
+            "frames",
+            format_args!(
+                "{} published, {} outputs skipped",
+                counters.published,
+                counters.skipped()
+            ),
+        );
+        self.description
+            .fact("controls", format_args!("{:?}", live.loops.counters()));
+        stats::report(&pipeline_line, &counters, &window, &left.ledger, lane);
+        // G5's allocations are the steady ones: a live rebuild's are its
+        // own, on the rebuilds' line.
+        note!(
+            "{}",
+            g5_line(
+                &pipeline_line,
+                (size.width(), size.height()),
+                if left.light {
+                    "light path"
+                } else {
+                    "full pipeline"
+                },
+                left.owned,
+                left.ring_bytes,
+                allocations_since(&left.ledger, &left.warm_ledger).saturating_sub(left.rebuilt)
+            )
+        );
+        let switches = live.switches;
+        if switches.rebuilds + switches.failed > 0 {
+            let line = switches.line(&pipeline_line, left.ring_bytes.0, left.residuals);
+            note!(
+                "{line}; after the stream {}",
+                if left.idle_again {
+                    "the GPU owns what it owned before the first pass"
+                } else {
+                    "the GPU still owns more than before the first pass"
+                }
+            );
+        }
+        self.loops_report(&pipeline_line, &live, counters.published);
+        note!("{}", noise_follow.line(&pipeline_line));
+        if let Some(line) = left.quad_line {
+            self.description.fact("frames", format_args!("{line}"));
+        }
+        if let Some(stream) = &mut self.stream {
+            stream.frames_ready = counters.published;
+            stream.outputs_skipped = counters.skipped();
+        }
+        if let Some(Judge {
+            snapshot,
+            planned,
+            grid,
+            map,
+        }) = left.judge
+        {
+            frame::judge(
+                &pipeline_line,
+                &snapshot,
+                &planned.raw,
+                &planned.shape,
+                snapshot.grid.as_ref().unwrap_or(&grid),
+                &planned.thresholds,
+                &HistogramBins::default(),
+                &map,
+                &SensorConfig::default(),
+            );
+        }
+        if let Some(raw_frames) = raw_frames {
+            raw_frames.write(&raw);
+        }
+        Ok(end)
+    }
+
+    /// One epoch of a stream: what lives and dies with one GPU device. On
+    /// `device` it imports the capture buffers and the relay's buffers (the
+    /// ring, once mapped by the stream), builds the ISP pass, warms it up and
+    /// runs the frame loop. `structure` is the stream's own at its start (the
+    /// first epoch: STREAMON, then Ack to the relay's Start); `None` is an
+    /// epoch that goes on from a lost device (the structure in force, the
+    /// path takes over the numbering of the last one).
+    ///
+    /// The epoch ends when the stream does (STREAMOFF, the GPU work finished,
+    /// the imports dropped, the capture closed: [`Down::Over`]) or when the
+    /// device is lost: the frames on it are given up, the pipelines and the
+    /// imports are dropped, and the capture, still streaming, comes back
+    /// ([`Down::Lost`]) for the caller to drop the device and open another.
+    /// What the stream's report reads is left in `live`.
+    ///
+    /// `Err`: the first epoch's start was refused (the capture is closed).
+    #[allow(clippy::too_many_arguments)]
+    fn epoch<'d>(
+        &mut self,
+        fixed: &Fixed,
+        mut capture: Stream<K>,
+        device: &'d ComputeDevice<'d>,
+        (output_mappings, staging_dev): (&'d [Option<DeviceMapping>], &'d Option<DeviceMapping>),
+        staging_cpu: &mut Option<MappedMemfd>,
+        (counters, window, live): (&mut Counters, &mut Window, &mut Live),
+        structure: Option<rebuild::Structure>,
+    ) -> Result<Down<K>, StartRefused> {
+        let recovered = structure.is_none();
+        let &Fixed {
+            owner,
+            start_id,
+            size,
+            format,
+            lane,
+            buffers,
+            raw,
+            layout,
+            period_ns,
+            capture_period,
+            output_lane,
+        } = fixed;
+        let internal = |why: String| start_refused(RefuseReason::Internal, why);
+        // A start that fails here closes the capture first.
+        macro_rules! or_close {
+            ($result:expr) => {
+                match $result {
+                    Ok(value) => value,
+                    Err(why) => {
+                        close_capture(&mut self.kernel, capture);
+                        return unstarted(recovered, internal(why));
+                    }
+                }
+            };
+        }
+        let rebuilt_before = live.switches.allocations;
+        let capture_imports = match lane {
+            CaptureLane::L0a => match import_exports(device, &capture, buffers) {
+                Ok(imports) => imports,
+                Err(why) => {
+                    close_capture(&mut self.kernel, capture);
+                    return unstarted(
+                        recovered,
+                        StartRefused {
+                            reason: RefuseReason::Internal,
+                            why: format!("L0a imports: {why}"),
+                            retry_l1: true,
+                        },
+                    );
+                }
+            },
+            CaptureLane::L1 => Vec::new(),
+        };
+        let staging_import = match staging_dev {
+            Some(dev) => Some(or_close!(device
+                .import_host_mapping(dev, ImportMemoryType::Lowest)
+                .map_err(|e| format!("L1 staging import: {e}")))),
+            None => None,
+        };
+        let Some(ring) = self.stream.as_ref().and_then(|s| s.ring.as_ref()) else {
+            close_capture(&mut self.kernel, capture);
+            return unstarted(recovered, internal("no buffers".into()));
+        };
+        let output_imports = or_close!(lanes::import_outputs(device, ring, output_mappings));
+
+        let grid =
+            or_close!(GainGrid::identity(1, raw.width(), raw.height()).map_err(|e| e.to_string()));
+        let map = live.defects.map().clone();
         // What the GPU owns before any pass: the level a stream's end
         // comes back to.
         let idle_ledger = device.ledger();
         let builder = rebuild::Builder {
-            device: &device,
+            device,
             raw,
             layout,
             period_ns,
-            shipped: base.clone(),
+            shipped: live.base.clone(),
             staging: staging_import.as_ref(),
             grid: &grid,
             bins: HistogramBins::default(),
             host_state: self.options.check_exact,
         };
+        // A device recreated builds the pass the settings in force ask for.
+        let structure = structure.unwrap_or_else(|| {
+            rebuild::Structure::of(&live.in_force.effective.settings, &live.in_force.sensor)
+        });
         // Each frame's noise fit follows its gain; the dynamic defect
         // thresholds stay a stream table at the highest measured gain. The
         // light path when the processing asks for it and serves the
@@ -1587,9 +2007,6 @@ where
             output_bytes: planned.shape.tables.output.size(),
         };
         let mut path = FramePath::new(built, shared);
-        if let Some(options) = &self.options.save_raw {
-            path.save_raw(raw_save::RawSaver::new(options.clone()));
-        }
         #[cfg(feature = "fake-camera")]
         if let Some(knob) = self.options.slow_gpu {
             match slow::Delay::new(knob) {
@@ -1597,7 +2014,7 @@ where
                 Err(error) => {
                     drop(path);
                     close_capture(&mut self.kernel, capture);
-                    return Err(internal(error));
+                    return unstarted(recovered, internal(error));
                 }
             }
             note!(
@@ -1606,14 +2023,30 @@ where
                 knob.first_ns.unwrap_or(knob.every_ns) / 1_000_000
             );
         }
+        #[cfg(feature = "fault-injection")]
+        path.inject(
+            device,
+            self.options.inject_device_loss.iter().copied().collect(),
+        );
         let warm_ns = match path.warm_up() {
             Ok(times) => times,
             Err(error) => {
                 drop(path);
                 close_capture(&mut self.kernel, capture);
-                return Err(internal(error));
+                return unstarted(recovered, internal(error));
             }
         };
+        // The path takes over the numbering and what the stream keeps from
+        // the epoch before it; the first epoch's keeps the frames of
+        // `--save-raw`.
+        match live.carry.take() {
+            Some(carry) => path.resume(carry),
+            None => {
+                if let Some(options) = &self.options.save_raw {
+                    path.save_raw(raw_save::RawSaver::new(options.clone()));
+                }
+            }
+        }
         let warm_line = format!(
             "GPU warm-up before STREAMON: {} runs, GPU ms {:?}",
             warm_ns.len(),
@@ -1641,84 +2074,136 @@ where
             output_imports.len(),
             output_imports.iter().map(ImportedBuffer::size).sum::<u64>(),
         );
-        if let Err(error) = capture.stream_on(&mut self.kernel) {
-            drop(path);
-            close_capture(&mut self.kernel, capture);
-            return Err(StartRefused {
-                reason: RefuseReason::Internal,
-                why: format!("the capture start on {}: {error}", lane.name()),
-                retry_l1: lane == CaptureLane::L0a,
-            });
-        }
-        let pipeline = self.kernel.pipeline_name();
-        note!(
-            "camera stream started on {pipeline}: {:?} {}x{}, capture {}x{} {} ({} bytes a line), {} capture buffers, lane {}, {}, {}, period {} ns, GPU {}",
-            format,
-            size.width(),
-            size.height(),
-            raw.width(),
-            raw.height(),
-            if raw.packing() == Packing::Csi2Raw10 { "packed" } else { "16-bit" },
-            raw.stride(),
-            buffers,
-            lane.name(),
-            output_lane,
-            engine_name,
-            capture_period,
-            device.facts().adapter.name
-        );
+        // Only the stream's first epoch starts the capture and answers the
+        // relay: the capture of a later one has streamed on all along.
+        if !recovered {
+            if let Err(error) = capture.stream_on(&mut self.kernel) {
+                drop(path);
+                close_capture(&mut self.kernel, capture);
+                return Err(StartRefused {
+                    reason: RefuseReason::Internal,
+                    why: format!("the capture start on {}: {error}", lane.name()),
+                    retry_l1: lane == CaptureLane::L0a,
+                });
+            }
+            let pipeline = self.kernel.pipeline_name();
+            note!(
+                "camera stream started on {pipeline}: {:?} {}x{}, capture {}x{} {} ({} bytes a line), {} capture buffers, lane {}, {}, {}, period {} ns, GPU {}",
+                format,
+                size.width(),
+                size.height(),
+                raw.width(),
+                raw.height(),
+                if raw.packing() == Packing::Csi2Raw10 { "packed" } else { "16-bit" },
+                raw.stride(),
+                buffers,
+                lane.name(),
+                output_lane,
+                engine_name,
+                capture_period,
+                device.facts().adapter.name
+            );
 
-        // Ack, then the relay's socket is read at W1 only.
-        if let Some(stream) = &mut self.stream {
-            stream.streaming = true;
+            // Ack, then the relay's socket is read at W1 only.
+            if let Some(stream) = &mut self.stream {
+                stream.streaming = true;
+            }
+            if let Err(leave) = self.answer(owner, start_id, MessageKind::Start, Ok(Message::Ack)) {
+                self.remove(owner, leave);
+            }
+            self.quiet_owner(owner, true);
         }
-        if let Err(leave) = self.answer(owner, start_id, MessageKind::Start, Ok(Message::Ack)) {
-            self.remove(owner, leave);
-        }
-        self.quiet_owner(owner, true);
 
-        let mut counters = Counters::default();
-        let mut window = Window::new(self.options.measure_cpu);
-        let target_share = camera_loops.target_share();
-        let proof = self
-            .kernel
-            .sim_calls()
-            .map(|_| Proof::new(&sensor_file, self.kernel.step_frames(), target_share));
-        let mut live = Live {
-            loops: camera_loops,
-            defects,
-            proof,
-            truths: [None; TRUTHS],
-            next_truth: 0,
-            number: self.stream.as_ref().map_or(0, |stream| stream.number),
-            base,
-            mode: mode.clone(),
-            in_force,
-            not_applied,
-            switches: rebuild::Switches::default(),
-        };
         // The pipelines of a live rebuild compile on a thread of this
         // scope; one still compiling at the end is waited for (it borrows
         // the device).
-        let end = std::thread::scope(|scope| {
+        let outcome = std::thread::scope(|scope| {
             let mut preparing = None;
-            let end = self.frames(
+            let outcome = self.frames(
                 owner,
                 &mut capture,
                 (&mut path, &builder),
                 staging_cpu.as_mut(),
                 capture_period,
-                &mut counters,
-                &mut window,
-                &mut live,
+                counters,
+                window,
+                live,
                 (scope, &mut preparing),
+                recovered,
             );
             if let Some(preparing) = preparing {
                 let _ = preparing.finish();
             }
-            end
+            outcome
         });
 
+        self.capture_facts(&capture);
+
+        // The stream is over (`Ok`): in the same wake STREAMOFF and the GPU
+        // work finished. The device is lost (`Err`): the frames on it are
+        // given up, the capture goes on streaming, and nothing is waited for.
+        let (over, snapshot) = match outcome {
+            Ok(end) => {
+                let mut out = Outcomes::new();
+                capture.stop(&mut self.kernel, &mut out);
+                (Ok(end), path.finish(&mut self.kernel, &mut capture))
+            }
+            Err(lost) => {
+                let ring = self.stream.as_mut().and_then(|stream| stream.ring.as_mut());
+                path.give_up(&mut self.kernel, &mut capture, ring, counters);
+                (Err(lost), None)
+            }
+        };
+        let carry = path.carry();
+        let quad_line = path.quad_line();
+        let owned = path.owned_bytes();
+        let light = path.is_light();
+        let end_residual = device
+            .ledger()
+            .owned_live
+            .saturating_sub(path.pass_allocations());
+        // The pipelines first, then the imports; the device is the caller's.
+        drop(path);
+        drop(staging_import);
+        drop(output_imports);
+        drop(capture_imports);
+        let ledger = device.ledger();
+        let idle_again = ledger.owned_live == idle_ledger.owned_live;
+        live.carry = Some(carry);
+        live.left = Some(Left {
+            ledger,
+            warm_ledger,
+            ring_bytes,
+            owned,
+            light,
+            quad_line,
+            rebuilt: live.switches.allocations.saturating_sub(rebuilt_before),
+            residuals: (warm_residual, end_residual),
+            idle_again,
+            judge: snapshot.map(|snapshot| Judge {
+                snapshot,
+                planned,
+                grid,
+                map,
+            }),
+        });
+        match over {
+            Ok(end) => {
+                // REQBUFS(0) and the nodes closed, before the device goes.
+                close_capture(&mut self.kernel, capture);
+                Ok(Down::Over(end))
+            }
+            Err(Lost { sequence, why }) => Ok(Down::Lost {
+                sequence,
+                why,
+                capture,
+            }),
+        }
+    }
+
+    /// What the capture saw of the epoch that ends: the starts of frame, the
+    /// timestamps, the queue.
+    fn capture_facts(&mut self, capture: &Stream<K>) {
         let starts = capture.starts();
         self.description.fact(
             "events",
@@ -1733,100 +2218,6 @@ where
             .fact("stamps", format_args!("{:?}", capture.stamps()));
         self.description
             .fact("queue", format_args!("{:?}", capture.counters()));
-
-        // Down, in the same wake: STREAMOFF, the GPU work finished, the
-        // imports dropped, REQBUFS(0), the device destroyed, the lock.
-        let mut out = Outcomes::new();
-        capture.stop(&mut self.kernel, &mut out);
-        let snapshot = path.finish(&mut self.kernel, &mut capture);
-        let raw_frames = path.take_raw_save();
-        let noise_follow = path.noise_follow();
-        let quad_line = path.quad_line();
-        let owned = path.owned_bytes();
-        let light = path.is_light();
-        // The builder's borrows end here: the judge below reads its bins.
-        let bins = builder.bins;
-        let end_residual = device
-            .ledger()
-            .owned_live
-            .saturating_sub(path.pass_allocations());
-        drop(path);
-        drop(staging_import);
-        drop(output_imports);
-        drop(capture_imports);
-        drop(output_mappings);
-        let ledger = device.ledger();
-        let idle_again = ledger.owned_live == idle_ledger.owned_live;
-        close_capture(&mut self.kernel, capture);
-        drop(device);
-        drop(instance);
-        drop(lock);
-        drop(media);
-        let pipeline_line = format!("{pipeline} {}x{} {:?}", size.width(), size.height(), format);
-        self.description
-            .fact("lanes", format_args!("GPU ledger {ledger:?}"));
-        self.description.fact(
-            "frames",
-            format_args!(
-                "{} published, {} outputs skipped",
-                counters.published,
-                counters.skipped()
-            ),
-        );
-        self.description
-            .fact("controls", format_args!("{:?}", live.loops.counters()));
-        stats::report(&pipeline_line, &counters, &window, &ledger, lane);
-        // G5's allocations are the steady ones: a live rebuild's are its
-        // own, on the rebuilds' line.
-        note!(
-            "{}",
-            g5_line(
-                &pipeline_line,
-                (size.width(), size.height()),
-                if light { "light path" } else { "full pipeline" },
-                owned,
-                ring_bytes,
-                allocations_since(&ledger, &warm_ledger).saturating_sub(live.switches.allocations)
-            )
-        );
-        let switches = live.switches;
-        if switches.rebuilds + switches.failed > 0 {
-            let line = switches.line(&pipeline_line, ring_bytes.0, (warm_residual, end_residual));
-            note!(
-                "{line}; after the stream {}",
-                if idle_again {
-                    "the GPU owns what it owned before the first pass"
-                } else {
-                    "the GPU still owns more than before the first pass"
-                }
-            );
-        }
-        self.loops_report(&pipeline_line, &live, counters.published);
-        note!("{}", noise_follow.line(&pipeline_line));
-        if let Some(line) = quad_line {
-            self.description.fact("frames", format_args!("{line}"));
-        }
-        if let Some(stream) = &mut self.stream {
-            stream.frames_ready = counters.published;
-            stream.outputs_skipped = counters.skipped();
-        }
-        if let Some(snapshot) = snapshot {
-            frame::judge(
-                &pipeline_line,
-                &snapshot,
-                &planned.raw,
-                &planned.shape,
-                snapshot.grid.as_ref().unwrap_or(&grid),
-                &planned.thresholds,
-                &bins,
-                &map,
-                &sensor,
-            );
-        }
-        if let Some(raw_frames) = raw_frames {
-            raw_frames.write(&raw);
-        }
-        Ok(end)
     }
 
     /// The streaming loop: W1 (a captured frame: the relay read, the GPU
@@ -1834,6 +2225,13 @@ where
     /// clients, the stall bound. `builder` builds the passes a structure
     /// change asks for while the stream runs ([`rebuild`]), their pipelines
     /// compiled on a thread of `scope` (`preparing`).
+    ///
+    /// `Ok`: the stream's end. `Err`: the GPU device was lost; the frames
+    /// of the wake that were not submitted are given back, the rest is
+    /// [`FramePath::give_up`]'s. `recovered`: the loop goes on after a lost
+    /// device, and the frames that waited in the capture queue meanwhile
+    /// are old: the first wake drops all but the newest, so the loss is one
+    /// gap in the sequence numbers and not several.
     #[allow(clippy::too_many_arguments)]
     fn frames<'s, 'p, 'd: 's>(
         &mut self,
@@ -1846,21 +2244,23 @@ where
         window: &mut Window,
         live: &mut Live,
         (scope, preparing): (&'s Scope<'s, '_>, &mut Option<rebuild::Preparing<'s>>),
-    ) -> End {
+        recovered: bool,
+    ) -> Result<End, Lost> {
         let mut ready = [Ready::default(); 16];
         let mut out = Outcomes::new();
         let mut captured = Vec::with_capacity(8);
+        let mut stale = recovered;
         let mut last_sof = monotonic_ns();
         let stall_ns = STALL_PERIODS * period_ns;
         loop {
             if let Some(end) = self.end.take() {
-                return end;
+                return Ok(end);
             }
             let now = monotonic_ns();
             let bound = (last_sof + stall_ns).saturating_sub(now);
             let count = match self.kernel.wait_timeout(&mut ready, Some(bound)) {
                 Ok(count) => count,
-                Err(error) => return End::Daemon(StopReason::Error, error.to_string()),
+                Err(error) => return Ok(End::Daemon(StopReason::Error, error.to_string())),
             };
             let cpu_mark = window.wake_start();
             self.wakes += 1;
@@ -1876,7 +2276,7 @@ where
                 )
             };
             if count == 0 {
-                return stalled(capture);
+                return Ok(stalled(capture));
             }
             let mut gpu_done = false;
             captured.clear();
@@ -1899,10 +2299,10 @@ where
                                 }
                                 Outcome::BufferError { .. } => counters.buffer_errors += 1,
                                 Outcome::Stopped(reason) => {
-                                    return End::Daemon(
+                                    return Ok(End::Daemon(
                                         StopReason::Error,
                                         format!("the capture stopped: {reason:?}"),
-                                    )
+                                    ))
                                 }
                             }
                         }
@@ -1923,13 +2323,13 @@ where
             // postpone the stall forever. Checked after this wake's events,
             // so a start of frame among them counts.
             if monotonic_ns() >= last_sof + stall_ns {
-                return stalled(capture);
+                return Ok(stalled(capture));
             }
             #[cfg(feature = "fake-camera")]
             let gpu_done = gpu_done
                 && match path.slow_gate(&mut self.kernel) {
                     Ok(done) => done,
-                    Err(why) => return End::Daemon(StopReason::Error, why),
+                    Err(why) => return Ok(End::Daemon(StopReason::Error, why)),
                 };
             if gpu_done {
                 counters.w2 += 1;
@@ -1946,12 +2346,24 @@ where
                             live,
                         )
                     });
-                if let Err(why) = published {
-                    return End::Daemon(StopReason::Error, why);
+                if let Err(error) = published {
+                    return self.fault(capture, path, counters, error, &captured);
                 }
             }
             if !captured.is_empty() {
                 counters.w1 += 1;
+                if std::mem::take(&mut stale) && captured.len() > 1 {
+                    let newest = captured.len() - 1;
+                    for &(slot, done) in &captured[..newest] {
+                        counters.captured += 1;
+                        if let Err(why) =
+                            path.lose(&mut self.kernel, capture, Some(slot), done, counters)
+                        {
+                            return Ok(End::Daemon(StopReason::Error, why));
+                        }
+                    }
+                    captured.drain(..newest);
+                }
                 // The relay's messages (ReleaseBuffer, Stop) at the start of
                 // frame, before the submit.
                 counters.calls.recvs += 1;
@@ -1973,7 +2385,7 @@ where
                 // change of `detail`.
                 rebuild::follow_gain(path, builder, live, (scope, preparing));
                 build_prepared(path, builder, live, (scope, preparing));
-                for &(slot, done) in &captured {
+                for (index, &(slot, done)) in captured.iter().enumerate() {
                     counters.captured += 1;
                     window.captured(&self.kernel, counters);
                     let Some(stream) = self.stream.as_mut() else {
@@ -1996,18 +2408,46 @@ where
                         Ok(Submitted::Waiting | Submitted::Skipped | Submitted::Held) => {}
                         // No sync_file: completed in place.
                         Ok(Submitted::CompleteNow) => {
-                            if let Err(why) =
+                            if let Err(error) =
                                 self.publish(owner, capture, path, counters, window, live)
                             {
-                                return End::Daemon(StopReason::Error, why);
+                                let later = &captured[index + 1..];
+                                return self.fault(capture, path, counters, error, later);
                             }
                         }
-                        Err(why) => return End::Daemon(StopReason::Error, why),
+                        Err(error) => {
+                            let later = &captured[index + 1..];
+                            return self.fault(capture, path, counters, error, later);
+                        }
                     }
                 }
             }
             window.wake_end(cpu_mark);
         }
+    }
+
+    /// What a frame error does to the frame loop. A lost device
+    /// ([`FrameError::DeviceLost`]) is [`Lost`]: the frames of the wake that
+    /// were captured but not submitted (`later`) are given up first, their
+    /// buffers queued again. Any other error is the stream's end.
+    fn fault(
+        &mut self,
+        capture: &mut Stream<K>,
+        path: &mut FramePath<'_, '_>,
+        counters: &mut Counters,
+        error: FrameError,
+        later: &[(usize, Done)],
+    ) -> Result<End, Lost> {
+        let (sequence, why) = match error {
+            FrameError::DeviceLost { sequence, why } => (sequence, why),
+            FrameError::Failed(why) => return Ok(End::Daemon(StopReason::Error, why)),
+        };
+        for &(slot, done) in later {
+            if let Err(why) = path.lose(&mut self.kernel, capture, Some(slot), done, counters) {
+                return Ok(End::Daemon(StopReason::Error, why));
+            }
+        }
+        Err(Lost { sequence, why })
     }
 
     /// Reads the settings again while the stream runs (PARITY C.2, C.3):
@@ -2106,7 +2546,7 @@ where
         counters: &mut Counters,
         window: &mut Window,
         live: &mut Live,
-    ) -> Result<(), String> {
+    ) -> Result<(), FrameError> {
         // The slots the relay released since the last W1. Its socket is
         // read at W1 only otherwise, and a GPU catching up runs W2 after
         // W2: at 3852x2176 frames went with no free slot while the slot
@@ -2155,7 +2595,7 @@ where
         counters: &mut Counters,
         window: &mut Window,
         live: &mut Live,
-    ) -> Result<(), String> {
+    ) -> Result<(), FrameError> {
         let Some(stream) = self.stream.as_mut() else {
             return Ok(());
         };
@@ -2220,6 +2660,7 @@ where
                 stream.frames_ready = counters.published;
                 path.published();
                 window.published(&self.kernel, counters);
+                live.sent(frame.sequence);
             }
             Err(SendError::WouldBlock) => {
                 ring.untake(frame.ring_index);
@@ -2670,6 +3111,16 @@ fn intel_render_minor() -> Result<RenderMinor, String> {
         }
     }
     Err("no Intel render node".into())
+}
+
+/// The device on the Intel render node `minor`: the adapter rule of a
+/// stream's start, applied again when a lost device is recreated.
+fn open_device(instance: &VulkanInstance, minor: RenderMinor) -> Result<ComputeDevice<'_>, String> {
+    let device = ComputeDevice::open(instance, minor).map_err(|e| e.to_string())?;
+    if device.facts().adapter.vendor_id != VENDOR_INTEL {
+        return Err(format!("render node {minor:?} is not an Intel GPU"));
+    }
+    Ok(device)
 }
 
 fn read_only() -> Interest {

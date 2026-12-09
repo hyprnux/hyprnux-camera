@@ -17,6 +17,10 @@ path = "src/main.rs"
 # clock, real GPU) behind the same generic code as `ipu6`. Never enabled by
 # the package: a build without it refuses `--pipeline fake:*` with exit 64.
 fake-camera = ["hyprnux-camera-stack-capture/fake"]
+# `--inject-device-loss FRAME[:submit|completion]`: loses the GPU device on
+# purpose, to prove the recovery. Works with `--pipeline fake:*` only, and is
+# never enabled by the package: a build without it has no such option.
+fault-injection = ["hyprnux-camera-stack-gpu/fault-injection"]
 
 [dependencies]
 # The socket protocol shared with the relay.
