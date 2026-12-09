@@ -1,0 +1,9 @@
+# Build output
+/*/target/
+/*/pkg/
+*.pkg.tar.zst
+*.pkg.tar.xz
+*.sig
+*.tmp
+__pycache__/
+*.pyc
