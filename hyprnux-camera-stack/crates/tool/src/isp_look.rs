@@ -1,4 +1,4 @@
-//! `isp-render`'s look options (design §1.6): brightness, the
+//! `isp-render`'s look options: brightness, the
 //! look keys and the mid-tone lift, for both paths.
 //!
 //! - **Brightness** `b` (EV): a gain of 2^b before the tone, in the

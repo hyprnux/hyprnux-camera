@@ -1,5 +1,5 @@
 //! The statistics of one frame, as the 3A reads them: the contract with the
-//! image processing. It is the S4 slot of the ISP (design §3, Statistics)
+//! image processing. It is the S4 slot of the ISP
 //! in plain fields, so the daemon fills it by copying the slot's words:
 //!
 //! - every value is sensor-referred, before the gain grid, in 1/16 of a

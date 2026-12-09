@@ -290,7 +290,7 @@ mod tests {
         .unwrap()
     }
 
-    /// The streams of the design's scope (the OV08X40, CSI-2 RAW10 or
+    /// The streams in scope (the OV08X40, CSI-2 RAW10 or
     /// unpacked 16-bit, at its three sizes, primary or secondary, any
     /// output format, temporal on or off, the default configuration
     /// otherwise with the YAML's map; and a 2x2 Bayer sensor of either

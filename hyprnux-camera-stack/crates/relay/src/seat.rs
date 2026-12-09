@@ -1,4 +1,4 @@
-//! Seat following (design §5): logind never signals User.State, so the
+//! Seat following: logind never signals User.State, so the
 //! relay watches the seat's Seat.ActiveSession, which emits
 //! PropertiesChanged, and reads that session's User on each change. Its
 //! node exists only while its uid owns the seat's active session. Reads

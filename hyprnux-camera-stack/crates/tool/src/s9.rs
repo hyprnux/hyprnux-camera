@@ -1,6 +1,6 @@
-//! The S9 bench: device loss, first half (design, stage 1, S9: "an injected
+//! The S9 bench: device loss, first half (an injected
 //! DEVICE_LOST recreates the device; a second one moves to L2 with the
-//! stream kept; <= 1 output sequence gap per injection").
+//! stream kept; <= 1 output sequence gap per injection).
 //!
 //! A real device loss cannot be caused safely (a hung shader resets the GPU
 //! under the desktop), so the loss is injected: the GPU crate's

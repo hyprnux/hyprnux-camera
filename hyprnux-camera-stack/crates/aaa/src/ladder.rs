@@ -1,5 +1,5 @@
-//! The split ladder (design §4, "Split ladder" and "Flicker-locked
-//! steps"): an exposure E as the controls that give it.
+//! The split ladder (with flicker-locked steps): an exposure E as the
+//! controls that give it.
 //!
 //! E is in lines at unity gain, digital gain included: exposure lines ×
 //! analogue gain × GPU digital gain. Raising E:

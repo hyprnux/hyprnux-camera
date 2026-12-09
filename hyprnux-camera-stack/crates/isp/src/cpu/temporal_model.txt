@@ -1,4 +1,4 @@
-# S6 age rule vectors from the design's Python model (s6_age_model.py: exact
+# S6 age rule vectors from the Python model (s6_age_model.py: exact
 # Zc, Q5 ages), generated once; cargo never runs Python. Per row: the
 # previous age a0 (1/32 frame), four luma terms N q, two chroma terms N q,
 # the six Zc at K(a0), the new luma age and the chroma age.

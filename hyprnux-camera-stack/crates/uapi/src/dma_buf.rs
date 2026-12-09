@@ -1,6 +1,6 @@
 //! A dma-buf fd: its size, the CPU-access bracket and its implicit fences.
 //!
-//! The implicit-fence calls are the S4 contract of the design: a reader
+//! The implicit-fence calls are the S4 contract: a reader
 //! attaches its completion as a read fence (`import_sync_file(Read)`), the
 //! writer takes the buffer's fences as a sync_file
 //! (`export_sync_file(Write)`) and waits on it on the GPU, and attaches its

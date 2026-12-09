@@ -30,7 +30,7 @@
 //! so the CPU's write needs no write-back), at one tile row per band and
 //! in parts of eight bands, so no dispatch and no submission runs long.
 //! The primary stream (the rig's first) computes the statistics; the
-//! others get its corrupt flag before they run, as the design's secondary
+//! others get its corrupt flag before they run, as the secondary
 //! streams do.
 
 use std::cell::RefCell;

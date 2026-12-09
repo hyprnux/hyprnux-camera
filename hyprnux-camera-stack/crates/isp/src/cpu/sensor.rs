@@ -249,7 +249,7 @@ struct S2Rows {
     pre: Vec<i16>,
 }
 
-/// A value S3 replaced, brought back before the gain (the design's D5):
+/// A value S3 replaced, brought back before the gain (D5):
 /// with `q = v_sub − 1024`, `(q·4096 ± g/2) / g` rounded half away from
 /// zero, clamped to the levels the sensor can give,
 /// `−black·2^shift ..= (2^depth − 1 − black)·2^shift`. S2 of the result

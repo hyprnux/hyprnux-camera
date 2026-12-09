@@ -1,4 +1,4 @@
-# cpu::fold vectors from design/reduce-at-load/check_fold.py (new(), q12,
+# cpu::fold vectors from check_fold.py (new(), q12,
 # centroid_position, shading_planes('r4'), motif_table('motif', Random(0xF01D))),
 # 10-bit black 64, raw(x, y) = (7919x + 104729y + (xy mod 977)) mod 1024.
 motif	4098,4059,4021,4049,4096,4005,4095,4053,3976,3981,4170,4122,4132,4025,4014,4081

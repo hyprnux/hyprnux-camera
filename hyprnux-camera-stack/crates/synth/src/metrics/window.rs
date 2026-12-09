@@ -139,7 +139,7 @@ impl ReadArea {
         )
     }
 
-    /// The read areas the design lists for the OV08X40's active area
+    /// The read areas listed for the OV08X40's active area
     /// (2,0)/3852x2176 (its geometry table and the narrowed 16:9 and 4:3
     /// sizes).
     pub fn design_table() -> Vec<ReadArea> {

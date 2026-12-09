@@ -17,7 +17,7 @@ diff --git a/packaging/hyprnux/README.md b/packaging/hyprnux/README.md
 index 934a16a..1e5649f 100644
 --- a/packaging/hyprnux/README.md
 +++ b/packaging/hyprnux/README.md
-@@ -10,7 +10,9 @@ Files here are Hyprnux's, not upstream's. They go to `packages/gaze/` and
+@@ -10,7 +10,9 @@ Files here are Hyprnux's, not upstream's. They go to the gaze and
    FLIR IR liveness MIT, open-closed-eye Apache-2.0), with the sums pinned in
    `crates/gazed/src/models.rs`. The detection and recognition slot is empty
    until the licence is decided; without it `gazed` does not start.
@@ -28,7 +28,7 @@ index 934a16a..1e5649f 100644
    `cameras.ir` is filled in by the camera work.
  
  ## IR input: what Gaze expects and what the IR sensor gives
-@@ -18,13 +20,15 @@ Files here are Hyprnux's, not upstream's. They go to `packages/gaze/` and
+@@ -18,13 +20,15 @@ Files here are Hyprnux's, not upstream's. They go to the gaze and
  | | Gaze | IR sensor |
  |---|---|---|
  | Capture | GStreamer `v4l2src` on `cameras.ir`, `video/x-raw` or `image/jpeg`, `videoconvert` to 8-bit BGR | MIPI CSI-2 through IPU6 ISYS, `MEDIA_BUS_FMT_Y10_1X10` |

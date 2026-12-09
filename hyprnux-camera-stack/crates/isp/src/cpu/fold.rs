@@ -1,4 +1,4 @@
-//! Reduce at load's S5, the CPU reference (design: reduce at load, §2.3):
+//! Reduce at load's S5, the CPU reference:
 //! each output's colours folded in exact integers from the samples before
 //! the gain, with the shading taken once at the taps' centroid and the
 //! motif per tap phase.
@@ -290,7 +290,7 @@ mod tests {
         GainGrid::identity(1, MODE.0, MODE.1).unwrap()
     }
 
-    /// The design's synthetic lens: motif ±3 % (seeded) and the r4 shading,
+    /// The synthetic lens: motif ±3 % (seeded) and the r4 shading,
     /// `1 + k·r⁴` with corner gains R 4.0, G 3.6, B 3.2.
     fn motif_r4_grid() -> GainGrid {
         let (nx, ny) = (33u32, 19u32);
@@ -404,7 +404,7 @@ mod tests {
         }
     }
 
-    /// The committed vectors of the design's `check_fold.py`: the planner's
+    /// The committed vectors of `check_fold.py` (not in this repository): the planner's
     /// entries, the fold words, the shading bilinear and `Vq`.
     #[test]
     fn the_design_vectors_fold_to_their_values() {

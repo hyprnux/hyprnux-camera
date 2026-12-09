@@ -1,5 +1,4 @@
-//! The flicker detector (design §4, "Flicker-locked steps", detection):
-//! which mains frequency lights the scene.
+//! The flicker detector: which mains frequency lights the scene.
 //!
 //! A lamp on 50 Hz mains flickers at 100 Hz, on 60 Hz at 120 Hz. The
 //! rolling shutter turns it into bands: row r of frame k integrates the

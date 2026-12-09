@@ -1,4 +1,4 @@
-//! The flash-frame counter (design §4, "Without jerks, measured"): a flash
+//! The flash-frame counter: a flash
 //! is a frame whose log2 L departs from the mean of its neighbours' by
 //! more than 0.04 EV while they agree within 0.015 EV, L the output
 //! luminance in the linear domain. A light step is no flash (its

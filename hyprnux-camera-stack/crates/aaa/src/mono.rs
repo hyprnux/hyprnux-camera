@@ -1,5 +1,5 @@
-//! The infrared exposure loop (design §4, "A pure library, shared with
-//! gazed"): statistics from a Y10 frame and an exposure loop on them, for
+//! The infrared exposure loop (a pure library, shared with gazed):
+//! statistics from a Y10 frame and an exposure loop on them, for
 //! the face-recognition daemon's IR sensor. No ISP behind it, so no digital
 //! gain: exposure and analogue gain only.
 //!

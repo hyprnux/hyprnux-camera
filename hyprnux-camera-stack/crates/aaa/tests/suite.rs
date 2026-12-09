@@ -1,5 +1,4 @@
-//! The closed-loop AE scenario suite (design, Stage 4, "First: the
-//! closed-loop AE simulator"): this crate's AE drives the simulated sensor
+//! The closed-loop AE scenario suite: this crate's AE drives the simulated sensor
 //! through each scenario; the suite prints one table line per scenario with
 //! the doc's pass line next to the measure, and fails when a line fails.
 //!

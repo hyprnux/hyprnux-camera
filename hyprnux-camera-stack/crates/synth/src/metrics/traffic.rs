@@ -1,11 +1,11 @@
 //! Bytes per frame: what one fused ISP pass reads and writes.
 //!
-//! The model is the design's: the packed raw frame (stride × rows), the
+//! The model: the packed raw frame (stride × rows), the
 //! static defect bitmap (1 bit per sensor pixel, rows of whole u32 words),
 //! the temporal state read and written once each at 3.25 bytes per output
-//! pixel (the design's 6.7 MB at 1080p), and the output's payload (its
+//! pixel (6.7 MB at 1080p), and the output's payload (its
 //! planes' rows without padding). Statistics and parameter buffers are
-//! under a megabyte and left out, as the design leaves them out.
+//! under a megabyte and left out.
 
 use serde::Serialize;
 

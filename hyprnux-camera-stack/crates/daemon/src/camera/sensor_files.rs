@@ -1,4 +1,4 @@
-//! The per-sensor files (parity plan §G.2), read at each stream start:
+//! The per-sensor files, read at each stream start:
 //! `sensors/<sensor>.toml` in `<data>` (the general level) and in
 //! `<config>` (the computer level), with the module's calibration between
 //! them and the user's text the relay sends above them, over the sensor

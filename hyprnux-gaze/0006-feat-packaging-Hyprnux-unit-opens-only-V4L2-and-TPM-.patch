@@ -126,8 +126,8 @@ index 1e5649f..c878349 100644
 -# Hyprnux packaging of Gaze (not built yet)
 +# Hyprnux packaging of Gaze
  
--Files here are Hyprnux's, not upstream's. They go to `packages/gaze/` and
--`packages/gaze-models/` in the Hyprnux repository.
+-Files here are Hyprnux's, not upstream's. They go to the gaze and
+-gaze-models recipes of the Hyprnux packages repository.
 +Files here are Hyprnux's, not upstream's. The `hyprnux-gaze` package of the
 +Hyprnux repository installs them, with the model weights.
  
@@ -148,7 +148,7 @@ index 1e5649f..c878349 100644
  
  ## IR input: what Gaze expects and what the IR sensor gives
  
-@@ -24,7 +21,7 @@ Files here are Hyprnux's, not upstream's. They go to `packages/gaze/` and
+@@ -24,7 +21,7 @@ Files here are Hyprnux's, not upstream's. They go to the gaze and
  | Size | source caps free, or forced by `ir_frame_width/height`; the appsink then asks `height=480`, PAR 1/1, so `videoscale` rescales | one mode, 648x368, so about 845x480 after `videoscale` |
  | Pipeline setup | opens the node only | media links and subdev formats must be set first (media controller) |
  | Exposure | none (Gaze never sets it) | no auto exposure; `EXPOSURE`, `ANALOGUE_GAIN`, `DIGITAL_GAIN` by hand |
@@ -218,15 +218,15 @@ index 6e0fb7d..0000000
 @@ -1,59 +0,0 @@
 -# Maintainer: Hyprnux Team
 -
--# Not built, not published. Copy to packages/gaze-models/ in Hyprnux.
+-# Not built, not published.
 -#
--# Built from an export of one commit (scripts/build-package.sh, or
--# hyprnux-repo release), never in a git checkout: its working tree can hold
+-# Built from an export of one commit, by Hyprnux's packaging tooling,
+-# never in a git checkout: its working tree can hold
 -# uncommitted work that would ship in the package.
 -_d=${startdir:-}
 -while [[ -n $_d && $_d != / ]]; do
 -    if [[ -e $_d/.git ]]; then
--        printf '==> ERROR: %s\n' "build from a commit: scripts/build-package.sh ${startdir##*/}" >&2
+-        printf '==> ERROR: %s\n' "build from an exported commit, never in a git checkout: ${startdir##*/}" >&2
 -        exit 1
 -    fi
 -    _d=${_d%/*}

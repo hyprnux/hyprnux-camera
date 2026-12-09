@@ -1,6 +1,5 @@
-//! The stage-4 simulator rows that need no exposure loop (design, Stage 4,
-//! "First: the closed-loop AE simulator"), with a scripted controller in
-//! place of the AE:
+//! The stage-4 simulator rows that need no exposure loop, with a scripted
+//! controller in place of the AE:
 //!
 //! - 30 silent drops in 3000 frames: 0 misattributed confident frames, at
 //!   most 2 skipped statistics frames per drop;

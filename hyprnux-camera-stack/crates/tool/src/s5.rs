@@ -1,4 +1,4 @@
-//! S5: the cost of the L1 lane, for condition C3 (design §2, fallback ladder).
+//! S5: the cost of the L1 lane, for condition C3 (the fallback ladder).
 //!
 //! L1 is the lane the stack falls back to when no L0 import works: the CPU
 //! copies each frame from the capture buffer's mapping into a frame-sized

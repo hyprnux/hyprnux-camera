@@ -1,4 +1,4 @@
-//! The daemon side of the relay (design §5 and "Frame lifecycle"): one
+//! The daemon side of the relay (the frame lifecycle): one
 //! connection, one request in flight, and the output ring shared with
 //! PipeWire. The flow reconciles what the node wants (a fixed format while a
 //! consumer is linked) with the daemon's phase: OpenStream, AddBuffers and

@@ -250,7 +250,7 @@ file shows them all.
 
 - **Guard.** The PKGBUILD starts with the « build from a commit » guard of
   every Hyprnux package: it refuses to be read inside a git checkout, so it
-  is built from an export of one commit (`scripts/build-package.sh`).
+  is built from an export of one commit (Hyprnux's packaging tooling, not part of this repository).
 - **Names and version.** `pkgname=hyprnux-camera`, one package with one
   `package()`. `pkgver` is the build date and `pkgrel` counts the releases
   of one day: `20261115-2` was the first library, above the settings
@@ -350,7 +350,7 @@ makepkg.conf (Arch's default), as Arch does for `libcamera-debug`.
 From a commit, with the settings package:
 
 ```bash
-scripts/build-package.sh hyprnux-camera hyprnux-camera-tuning
+makepkg   # in an export of hyprnux-camera, then of hyprnux-camera-tuning, each with its recipe (hyprnux-packages) in it, never in a git checkout
 ```
 
 makepkg clones libcamera at tag `v0.7.2`; that is the only download. A

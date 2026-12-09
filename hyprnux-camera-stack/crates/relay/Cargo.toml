@@ -18,8 +18,8 @@ hyprnux-camera-stack-proto = { path = "../proto" }
 # The output ring: sealed memfds and their udmabuf, allocated by the relay
 # because it holds the udmabuf ACL.
 hyprnux-camera-stack-uapi = { path = "../uapi" }
-# The only crate of the stack linking libpipewire (pm's fetch word of
-# 2026-11-18 names this exact version). libspa comes with it as
+# The only crate of the stack linking libpipewire (pinned to this exact
+# version). libspa comes with it as
 # `pipewire::spa`. `v0_3_34`: pw_stream_trigger_process, how a DRIVER
 # stream runs its graph cycle (the system has PipeWire 1.x).
 pipewire = { version = "=0.10.1", features = ["v0_3_34"] }

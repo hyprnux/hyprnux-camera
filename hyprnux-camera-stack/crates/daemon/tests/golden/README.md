@@ -2,7 +2,7 @@
 
 *[Version française](README.fr.md)*
 
-These files are what the camera daemon's code gave at commit `63bc6ef45`,
+These files are what the camera daemon's code gave when the baseline was recorded,
 before the parity work (lot L0). `tests/golden.rs` runs the same
 code again and compares, line by line; any difference fails the test.
 Lines starting with `#` are comments and are not compared.
@@ -26,7 +26,7 @@ chart and the edges at 3840x2160).
 ## Running
 
 ```bash
-cd packages/hyprnux-camera-stack
+cd hyprnux-camera-stack
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json \
   cargo test -p hyprnux-camera-stack --test golden
 ```
@@ -54,11 +54,11 @@ per-target scratch folder).
   only and compares everything else. The lot that offers a new size runs
   it once; an existing file there is never rewritten.
 - `HYPRNUX_CAMERA_GOLDEN_WRITE=baseline` rewrites everything. Lot L0 ran it
-  once, at `63bc6ef45`.
+  once, when the baseline was recorded.
 
 **Later lots must NEVER regenerate the `baseline/` references.** A
-difference there is a change of the default picture, which the parity plan
-forbids: fix the code, not the reference. If a baseline must be recorded
+difference there is a change of the default picture, which is not allowed:
+fix the code, not the reference. If a baseline must be recorded
 again (another machine, or a new GPU driver for the `gpu-*` files), record
 it with the L0 commit's code, in a separate checkout of that commit,
 never with a later lot's code.

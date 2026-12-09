@@ -2,8 +2,8 @@
 
 *[English version](README.md)*
 
-Ces fichiers sont ce que donnait le code du démon de la caméra au commit
-`63bc6ef45`, avant le travail de parité (lot L0).
+Ces fichiers sont ce que donnait le code du démon de la caméra à l'enregistrement
+de la référence, avant le travail de parité (lot L0).
 `tests/golden.rs` refait tourner le même code et compare ligne par ligne ;
 la moindre différence fait échouer le test. Les lignes qui commencent par
 `#` sont des commentaires et ne sont pas comparées.
@@ -27,7 +27,7 @@ réglages livrés : `cpu-render-3840x2160.txt` et `gpu-render-3840x2160.txt`
 ## Lancer le test
 
 ```bash
-cd packages/hyprnux-camera-stack
+cd hyprnux-camera-stack
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json \
   cargo test -p hyprnux-camera-stack --test golden
 ```
@@ -56,11 +56,11 @@ que Cargo donne par cible).
   de `sizes/` et compare tout le reste. Le lot qui offre une nouvelle
   taille le lance une fois ; un fichier déjà là n'est jamais réécrit.
 - `HYPRNUX_CAMERA_GOLDEN_WRITE=baseline` réécrit tout. Le lot L0 l'a lancé
-  une fois, à `63bc6ef45`.
+  une fois, à l'enregistrement de la référence.
 
 **Les lots suivants ne doivent JAMAIS régénérer les références de
 `baseline/`.** Une différence là est un changement de l'image par défaut,
-que le plan de parité interdit : on corrige le code, pas la référence. S'il
+ce qui est interdit : on corrige le code, pas la référence. S'il
 faut réenregistrer une référence (autre machine, ou nouveau pilote GPU pour
 les fichiers `gpu-*`), on le fait avec le code du commit L0, dans une
 copie de travail séparée de ce commit, jamais avec le code d'un lot

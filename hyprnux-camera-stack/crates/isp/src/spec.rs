@@ -460,17 +460,17 @@ pub fn wgsl_text(kernel: &Kernel) -> String {
     out
 }
 
-/// The most kernels a build may ship ([`shipped`]). The design's target is
+/// The most kernels a build may ship ([`shipped`]). The target is
 /// 10; the honest count for the OV08X40's streams is 16, each listed with
 /// what would remove it in [`shipped`], a 2x2 Bayer sensor of either
 /// green order adds 5 and its 8-bit capture 3 more.
 pub const SHIPPED_CAP: usize = 24;
 
-/// What a real stream in the design's scope runs: the OV08X40 (SGRBG10, a
+/// What a real stream in scope runs: the OV08X40 (SGRBG10, a
 /// 4-cell sensor, quad blend on, the YAML's defect correction with its
 /// static map) at 1280x720, 1920x1080 (S5 by reduction) and 3852x2176 (by
 /// demosaic), the primary stream with statistics and the secondary ones
-/// without, temporal (the design's test) on or off (the camera's
+/// without, temporal (the default test) on or off (the camera's
 /// `temporal` key), spatial filters on, left siting, any of the five
 /// negotiable output formats:
 ///
@@ -490,7 +490,7 @@ pub const SHIPPED_CAP: usize = 24;
 ///   on or off is a per-frame bit there). A sense front that takes the
 ///   16-bit capture would remove S5 by reduction and, with the full size,
 ///   the 4 plane kernels' 2 RAW10 ones.
-/// - S6 with the design's test (the same for every output format), and S6
+/// - S6 with the default test (the same for every output format), and S6
 ///   off (the camera's `temporal = false`, which the daemon switches live
 ///   by a rebuild of the pass, TREATMENT.md step 12). Dropping the key
 ///   from the full pipeline would remove it.

@@ -1,5 +1,5 @@
-//! A camera module's calibration (design §4, "AWB", "Shading and CCM" and
-//! "Data from validated YAML"): `<sensor>.<module>.calib.yaml`, one per
+//! A camera module's calibration (white balance, shading and CCM):
+//! `<sensor>.<module>.calib.yaml`, one per
 //! machine model, selected by the daemon.
 //!
 //! - `locus`: the camera's white, R/G and B/G of a grey, at each calibration

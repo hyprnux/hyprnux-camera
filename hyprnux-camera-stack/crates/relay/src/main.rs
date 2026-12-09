@@ -1,5 +1,5 @@
 //! `hyprnux-camera-stack-relay`: the per-user relay that publishes the
-//! Hyprnux camera in PipeWire (design section 5).
+//! Hyprnux camera in PipeWire.
 //!
 //! ```text
 //! hyprnux-camera-stack-relay --socket PATH

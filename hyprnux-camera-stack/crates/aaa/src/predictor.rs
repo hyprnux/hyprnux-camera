@@ -1,5 +1,5 @@
-//! The predictor core both exposure loops share (design §4, "AE: Smith
-//! predictor in log2 EV"): from the exposure a frame asks for and the one
+//! The predictor core both exposure loops share (a Smith predictor in log2
+//! EV): from the exposure a frame asks for and the one
 //! commanded, the next commanded exposure.
 //!
 //! - The error e = log2 E_req − log2 E_cmd, E_cmd what the sensor will

@@ -1,7 +1,7 @@
 //! The sensor's noise and gain model: Poisson-Gauss noise per channel at
 //! three analog gains, the 4-cell motif and the per-phase noise variance.
 //!
-//! Numbers come from the design's sensor table (10-bit DN; other bit depths
+//! Numbers come from the sensor table (10-bit DN; other bit depths
 //! scale them by 2^(bits − 10)):
 //! - K = 2.93 DN/e⁻ per remosaicked pixel at maximum gain, read noise
 //!   13.81 DN² there [said]. A drawn device takes the green K uniformly in

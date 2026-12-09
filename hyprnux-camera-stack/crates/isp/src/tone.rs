@@ -244,8 +244,8 @@ impl Shoulder {
     }
 }
 
-/// The look keys that live in the tone curve and the colour matrix
-/// (design 1.6). Brightness is the exposure target (or a gain), not here.
+/// The look keys that live in the tone curve and the colour matrix.
+/// Brightness is the exposure target (or a gain), not here.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     contrast: f64,
@@ -742,7 +742,7 @@ mod tests {
         }
     }
 
-    /// The curve of the owner's pick, "lift075-knee0-gentle" (look2),
+    /// The curve of the owner's pick, "lift075-knee0-gentle",
     /// as `isp-render --lift 1.681793 --shoulder 0,gentle` drew it before
     /// the knee counted from mid-grey: its knee was `1 · mid` with `mid`
     /// the 0 EV target, 0.18, under the cap `(1 + mid) / 2`.
@@ -865,7 +865,7 @@ mod tests {
         let firm = Shoulder::new(0.0, ShoulderBend::Firm).unwrap();
         let gentle = Shoulder::new(0.0, ShoulderBend::Gentle).unwrap();
         assert!(lift.apply(0.77, gentle) < lift.apply(0.77, firm));
-        // The values of the study table (look2/scripts/curve-study.py):
+        // The values of the curve study table:
         // the shoulder before the owner's pick, the firm knee, the pick.
         let before = Shoulder::new(1.0, ShoulderBend::Firm).unwrap();
         assert!((lift.apply(0.77, before) - 0.9494).abs() < 1e-4);

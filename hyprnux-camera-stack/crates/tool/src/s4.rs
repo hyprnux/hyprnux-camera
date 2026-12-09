@@ -1,5 +1,4 @@
-//! S4: the synchronisation contract of the design (section 2 of
-//! `docs/design/camera-rust-stack.md`), measured on the render node. Every
+//! S4: the synchronisation contract, measured on the render node. Every
 //! check runs `iterations` times (at least [`MIN_ITERATIONS`]) and every
 //! iteration must pass.
 //!

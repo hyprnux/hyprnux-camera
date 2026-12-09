@@ -28,8 +28,8 @@ const BAR_LEVELS: [u8; 8] = [235, 204, 173, 142, 110, 79, 48, 16];
 /// Neutral chroma, 8-bit.
 const NEUTRAL: u8 = 128;
 
-/// The sizes the camera offers, largest first: the design's ladder
-/// (section 5) and the output table's (section 2), from 320x240 to
+/// The sizes the camera offers, largest first: the specified ladder and the
+/// output table's, from 320x240 to
 /// 1920x1080 (the pattern is painted on the CPU; the relay itself has no
 /// upper bound now). The same list as proto's
 /// `testing::virtual_camera()`.

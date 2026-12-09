@@ -1,5 +1,5 @@
-//! What a sensor is, from its YAML file (design §4, "Data from validated
-//! YAML"), and what a bridge chip lets through.
+//! What a sensor is, from its YAML file, and what a bridge chip lets
+//! through.
 //!
 //! A file is validated whole: every value through its newtype, every
 //! structure through its cross-checks, during deserialization, so a refusal
@@ -622,8 +622,8 @@ impl GainRange {
     }
 }
 
-/// Digital gain codes. The stack holds the driver's default (design §4,
-/// "Black and digital gain") unless the settings ask for unity
+/// Digital gain codes. The stack holds the driver's default
+/// unless the settings ask for unity
 /// (`digital-gain = "unity"`): the smallest code, 1× (1024 on the
 /// OV08X40, whose codes count 1/1024ths).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -698,7 +698,7 @@ impl DigitalGain {
     }
 }
 
-/// Per-control delays in frames (design §4).
+/// Per-control delays in frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Delays {
     exposure: DelayFrames,
@@ -763,7 +763,7 @@ impl Latch {
 }
 
 /// The noise model at one gain: variance = K·signal + read, in DN at the
-/// bus's depth (design §4; hardware facts, "Noise").
+/// bus's depth.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Noise {

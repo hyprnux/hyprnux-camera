@@ -719,15 +719,15 @@ index 0000000..6e0fb7d
 @@ -0,0 +1,59 @@
 +# Maintainer: Hyprnux Team
 +
-+# Not built, not published. Copy to packages/gaze-models/ in Hyprnux.
++# Not built, not published.
 +#
-+# Built from an export of one commit (scripts/build-package.sh, or
-+# hyprnux-repo release), never in a git checkout: its working tree can hold
++# Built from an export of one commit, by Hyprnux's packaging tooling,
++# never in a git checkout: its working tree can hold
 +# uncommitted work that would ship in the package.
 +_d=${startdir:-}
 +while [[ -n $_d && $_d != / ]]; do
 +    if [[ -e $_d/.git ]]; then
-+        printf '==> ERROR: %s\n' "build from a commit: scripts/build-package.sh ${startdir##*/}" >&2
++        printf '==> ERROR: %s\n' "build from an exported commit, never in a git checkout: ${startdir##*/}" >&2
 +        exit 1
 +    fi
 +    _d=${_d%/*}

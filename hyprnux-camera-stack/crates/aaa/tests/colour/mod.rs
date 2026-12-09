@@ -1,6 +1,5 @@
-//! The white-balance, colour-table, control and tuning rows (design §4,
-//! plan parts 3-4, Stage 4's YAML row), with the pass lines written in the
-//! color step's notes before the code.
+//! The white-balance, colour-table, control and tuning rows, with the pass
+//! lines written before the code.
 //!
 //! - A frame's white-balance gains, matrix and shading are the ones the
 //!   loops gave after the frame before; the truth is the simulated grey's

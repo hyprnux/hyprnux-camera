@@ -1,4 +1,4 @@
-//! The exposure loop (design §4, "AE: Smith predictor in log2 EV"): one
+//! The exposure loop (a Smith predictor in log2 EV): one
 //! decision per frame for exposure, analogue gain and frame length.
 //!
 //! - E, the exposure, is lines at unity gain with the GPU digital gain

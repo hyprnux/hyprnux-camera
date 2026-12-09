@@ -1,5 +1,5 @@
-//! Colour matrix and lens shading for a white point (design §4, "Shading
-//! and CCM: L1, calibrated"; parity plan §G.3): the sensor's colour data
+//! Colour matrix and lens shading for a white point (calibrated shading
+//! and CCM): the sensor's colour data
 //! ([`ColourData`], the calibration and `<sensor>.toml` levels merged)
 //! interpolated in mired between the bracketing illuminants (the nearest
 //! one beyond them), the matrix taken at the strength `matrix` asks, then

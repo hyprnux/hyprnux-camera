@@ -13,7 +13,7 @@ description = "Vulkan compute device, dma-buf import and WGSL kernels of the Hyp
 hyprnux-camera-stack-uapi = { path = "../uapi" }
 # Raw Vulkan 1.3. `loaded`: the loader is opened at run time, so the crate
 # builds without the Vulkan SDK. No wgpu: it imports no dma-buf as a buffer and
-# takes no external sync_file (see the design document, "GPU").
+# takes no external sync_file.
 ash = "0.38"
 # The probe report and the run facts are serialised by the tool.
 serde = { version = "1", features = ["derive"] }

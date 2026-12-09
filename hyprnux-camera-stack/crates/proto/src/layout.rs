@@ -77,7 +77,7 @@ impl PixelFormat {
 }
 
 /// The row alignment A of a linear layout: a power of two up to 4096. The
-/// design's default is 64, with 256 as the fallback a consumer may force.
+/// default is 64, with 256 as the fallback a consumer may force.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StrideAlign(u32);
 
@@ -266,7 +266,7 @@ mod tests {
         Layout::linear(PixelFormat::Nv12, size, StrideAlign::DEFAULT).unwrap()
     }
 
-    /// The design's NV12 table (section 2, A = 64), row by row.
+    /// The NV12 table (A = 64), row by row.
     #[test]
     fn linear_nv12_matches_the_design_table() {
         for (w, h, stride, uv, buffer) in [

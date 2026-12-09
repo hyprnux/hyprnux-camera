@@ -1,4 +1,4 @@
-//! Our side of P7, on statistically equivalent scenes (pm's decision: A's
+//! Our side of P7, on statistically equivalent scenes (A's
 //! bench cannot read our frames, so P7 is computed on scenes generated from
 //! the same description, ≥ 36 frame pairs each, and is not counted).
 //!

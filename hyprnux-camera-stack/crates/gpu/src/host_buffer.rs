@@ -4,7 +4,7 @@
 //!   CPU reads back. It never holds frame bytes. Its memory type is
 //!   HOST_COHERENT where one exists (HOST_CACHED too when available, for fast
 //!   reads).
-//! - [`FrameCopyBuffer`]: the L1 lane of the fallback ladder (design §2). The
+//! - [`FrameCopyBuffer`]: the L1 lane of the fallback ladder. The
 //!   CPU copies a whole frame into it, and the GPU reads it there. It is the
 //!   one place in the stack where frame bytes are copied, and every copy is
 //!   counted in the device's memory ledger, beside the frame-sized allocation

@@ -106,7 +106,7 @@ above the previous one (`vercmp`). `package()` writes `pkgver` into
 ## The layout: one folder per driver
 
 ```
-packages/hyprnux-camera-dkms/
+hyprnux-camera-dkms/
   PKGBUILD
   dkms.conf            PACKAGE_VERSION="@PKGVER@", set by package()
   Kbuild               obj-m += ov08x40/ intel_cvs/
@@ -358,7 +358,7 @@ works as an ordinary V4L2 device (USB webcam) does not need this package.
 
 The droplet `camera-ov08x40-cvs`, shipped by `hyprnux-droplet` in
 `/usr/share/hyprnux/droplets/camera-ov08x40-cvs/droplet.yaml` (source:
-`components/hyprnux-droplet/droplets/camera-ov08x40-cvs/droplet.yaml`), asks for
+`droplets/camera-ov08x40-cvs/droplet.yaml` in the hyprnux-droplet repository), asks for
 `hyprnux-camera-dkms` and `hyprnux-camera-stack` (v4; it requires
 `camera-ipu6` for the shared IPU6 settings, `hyprnux-camera-tuning`, and
 excludes `camera-ipu6-libcamera`, so no libcamera is installed there; this
@@ -416,8 +416,8 @@ PKGBUILD does not patch them, and the `srcversion` check below proves it.
 
 The upstream files, `Kbuild` and `dkms.conf` are checked by makepkg
 (`sha256sums`). The patches are not in `source=()`: `prepare()` reads the
-driver folders from the tree it is built from, which
-`scripts/build-package.sh` exports from one commit, and checks what the
+driver folders from the tree it is built from, which Hyprnux's packaging tooling
+exports from one commit, and checks what the
 patches give (`_patched_sha256sums`), so a changed patch fails the build:
 
 | File after the patches | sha256 |
@@ -551,7 +551,7 @@ kernel has comes out of this package (see « When to remove each part »).
 ## Build, install, check
 
 ```bash
-scripts/build-package.sh hyprnux-camera-dkms
+makepkg   # in an export of this folder with its recipe (hyprnux-packages) in it, never in a git checkout
 sudo pacman -U <the package it built>
 ```
 

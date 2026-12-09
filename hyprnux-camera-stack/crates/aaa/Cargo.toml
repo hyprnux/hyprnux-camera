@@ -17,7 +17,7 @@ thiserror = "2"
 [lints]
 workspace = true
 
-# The closed-loop scenario suite of design Stage 4 prints its own table.
+# The closed-loop scenario suite prints its own table.
 [[test]]
 name = "suite"
 harness = false

@@ -1,4 +1,4 @@
-//! What a stream does when its device is lost (design, "Fallback ladder"):
+//! What a stream does when its device is lost (the fallback ladder):
 //! the lane switch, and the output sequence that shows what the loss cost.
 //!
 //! A lost device ([`GpuError::is_device_lost`]) loses the frame it struck.

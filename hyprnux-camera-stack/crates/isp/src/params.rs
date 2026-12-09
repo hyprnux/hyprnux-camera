@@ -22,7 +22,7 @@
 //! Version 1.2 gives S6 its second motion test: bit 4 of the temporal word
 //! ([`temporal_flag::LOCAL3X3`]) selects it, and words 157..160
 //! ([`word::CORR3`]) carry its 4-cell correlation factors. A 1.1 kernel
-//! reads both as reserved and runs the design's test.
+//! reads both as reserved and runs the default test.
 //!
 //! Version 1.3 gives S3's dynamic test a band of rows per frame: words
 //! 37..39 ([`word::DPC_ROWS`]) hold the first and end row of

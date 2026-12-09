@@ -1,6 +1,6 @@
 # hyprnux-camera-stack golden reference: fake:steady on the CPU: Tuning words, tone table, grid, statistics, CPU-lane output
-# Baseline (shipped settings), recorded by tests/golden.rs at the L0
-# commit, code of 63bc6ef45. NEVER regenerate it from a later lot:
+# Baseline (shipped settings), recorded once by tests/golden.rs.
+# NEVER regenerate it from a later lot:
 # a difference is a change of the default picture.
 frame 0 seq 0 exp 1248 gain 128 wb 3f800000 3f800000 3f800000 3f800000 dg 3f800000 ccm 3f800000 00000000 00000000 00000000 00000000 3f800000 00000000 00000000 00000000 00000000 3f800000 00000000 lift 3ff0000000000000 look 3ff0000000000000 400199999999999a 3ff0000000000000 0000000000000000 Gentle again 3f800000 | tone 9dd8f77d5e598030 grid 00000001 stats dfc7370f8e688af3 out 710742957f1ddb44
 frame 1 seq 1 exp 1248 gain 128 wb 3f800000 3f800000 3f800000 3f800000 dg 3f800000 ccm 3f800000 00000000 00000000 00000000 00000000 3f800000 00000000 00000000 00000000 00000000 3f800000 00000000 lift 3ff0000000000000 look 3ff0000000000000 400199999999999a 3ff0000000000000 0000000000000000 Gentle again 3f800000 | tone 9dd8f77d5e598030 grid 00000001 stats cdc450210572c622 out d2531605057357a3

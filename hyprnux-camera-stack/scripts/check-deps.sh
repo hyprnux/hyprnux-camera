@@ -35,8 +35,8 @@ declare -A EXCEPTIONS=(
     # CC0-1.0 is a public-domain dedication.
     ["hexf-parse"]="CC0-1.0"
     # The daemon's and the relay's file watches (inotify, never polling),
-    # kept as the design's "License choices" default ("the inotify crate
-    # 0.11.5, with its written reason"): ISC is a permissive licence
+    # kept as the chosen default (the inotify crate 0.11.5, with its written
+    # reason): ISC is a permissive licence
     # equivalent to MIT; the alternative is inotify through rustix.
     ["inotify"]="ISC"
     ["inotify-sys"]="ISC"

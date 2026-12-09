@@ -1,4 +1,4 @@
-//! Step a1's report: the planner's table for the design's output sizes on
+//! Step a1's report: the planner's table for the output sizes on
 //! the OV08X40 mode (mode, step, origin, centre error, windows, tiles, slot
 //! size, narrowing ladder), then the CPU sensor domain (S1-S4) timed on a
 //! full-size synthetic RAW10 frame, many threads against one, with the two
@@ -25,7 +25,7 @@ use hyprnux_camera_stack_isp::{
     SensorConfig, SlotShape,
 };
 
-/// The output sizes of the design's geometry table.
+/// The output sizes of the geometry table.
 const SIZES: [(u32, u32); 13] = [
     (3840, 2160),
     (3852, 2176),

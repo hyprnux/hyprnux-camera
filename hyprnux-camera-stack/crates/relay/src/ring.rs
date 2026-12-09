@@ -1,4 +1,4 @@
-//! The output ring's memory (design §2, "Output memory: one story"): the
+//! The output ring's memory: the
 //! relay allocates every buffer, because it holds the udmabuf ACL. Per
 //! buffer, a sealed memfd (MFD_CLOEXEC | MFD_ALLOW_SEALING, ftruncate, then
 //! F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) and, when /dev/udmabuf opens,
@@ -191,8 +191,8 @@ mod tests {
     use rustix::fs::{fcntl_get_seals, fstat, seek, SeekFrom};
 
     /// The sizes the node can offer: the OV08X40's full image and 3840x2160,
-    /// then the virtual camera's, the design's ladder from
-    /// 320x240 up to 1920x1080 with 854x480 (§5, §2, plan 2b).
+    /// then the virtual camera's, the ladder from
+    /// 320x240 up to 1920x1080 with 854x480.
     const SIZES: [(u16, u16); 12] = [
         (3852, 2176),
         (3840, 2160),

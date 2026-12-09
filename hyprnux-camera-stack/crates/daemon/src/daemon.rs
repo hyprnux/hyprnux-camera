@@ -1,4 +1,4 @@
-//! The daemon's event loop (design section 5): one epoll set over the
+//! The daemon's event loop: one epoll set over the
 //! listening socket, the client sockets and, while a stream is started, the
 //! frame clock. Nothing else wakes the process: with no stream started the
 //! clock does not exist, so an idle daemon sleeps in `epoll_wait` until a

@@ -40,7 +40,7 @@ const RAW10_STRIDE: u32 = 4864;
 const WARM_UP: usize = 10;
 /// Distinct noisy frames the lane cycles through, so S6 sees noise.
 const SCENES: u64 = 4;
-/// The capture period of the design: 35.0 ms.
+/// The capture period: 35.0 ms.
 const PERIOD_NS: u64 = 35_000_000;
 
 struct Args {

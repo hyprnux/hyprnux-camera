@@ -227,7 +227,7 @@ impl ImageLayout {
         })
     }
 
-    /// The packed layout of the design's output table: strides aligned to
+    /// The packed layout of the output table: strides aligned to
     /// `stride_align` bytes, each plane after the first at the previous
     /// plane's end aligned to `plane_align`.
     pub fn aligned(

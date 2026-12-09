@@ -1,5 +1,5 @@
 //! `--save-raw DIR --save-raw-after N [--save-raw-count K]` (development
-//! runs only, design 7.2): the capture bytes of the stream's frames
+//! runs only): the capture bytes of the stream's frames
 //! N..N+K (the path's frame index, so the 3A has settled; K at most 8) are
 //! copied at W1 beside the frame's parameters, the exposure and gain landed
 //! at its W2 are added, and once the stream is down each frame is written

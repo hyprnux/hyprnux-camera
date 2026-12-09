@@ -1,7 +1,7 @@
 //! The geometry planner: which sensor pixels an output stream reads, how it
 //! reduces them, where its statistics window lies and how the work splits
-//! into workgroup tiles and row bands (design §3, Geometry, Reduction rule,
-//! Precision and tiles).
+//! into workgroup tiles and row bands (the geometry, the reduction rule,
+//! the precision and the tiles).
 //!
 //! Everything is exact. The step `s = min(aw/W, ah/H)` and every centre are
 //! [`Ratio`]s, so the CPU reference and the kernels can never disagree on a
@@ -173,7 +173,7 @@ pub struct ReductionRule {
 }
 
 impl Default for ReductionRule {
-    /// The design's rule: cubic below 1.25, area below 1.5, footprint below
+    /// The default rule: cubic below 1.25, area below 1.5, footprint below
     /// 2, block from 2 to 4, footprint above 4.
     fn default() -> ReductionRule {
         ReductionRule {
@@ -1166,7 +1166,7 @@ mod tests {
         plan(&sensor(), &PlanRequest::new(w, h)).unwrap()
     }
 
-    /// The design's geometry rows and narrowing cases, from the rule: step,
+    /// The geometry rows and narrowing cases, from the rule: step,
     /// read width and height, origin, mode.
     #[test]
     fn every_design_geometry_row_follows_from_the_rule() {
@@ -1293,7 +1293,7 @@ mod tests {
         }
     }
 
-    /// The narrowing cases with the centre errors the design quotes.
+    /// The narrowing cases with the quoted centre errors.
     #[test]
     fn narrowing_is_a_rule_with_the_quoted_errors() {
         let close = |v: Ratio, want: f64| (v.to_f64() - want).abs() < 0.0005;

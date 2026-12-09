@@ -38,7 +38,7 @@ use serde::Serialize;
 use super::blend::BlendFit;
 use super::gpu::{self, GpuLane, GpuStream, StreamSetup};
 
-/// The capture period of the design: 35.0 ms.
+/// The capture period: 35.0 ms.
 pub const PERIOD_NS: u64 = 35_000_000;
 /// The ISP noise model's entry for the generator's maximum gain (analogue
 /// 1984/128 × digital 2560/1024).
@@ -207,7 +207,7 @@ pub struct Bench<'g> {
     pub motif: GainGrid,
     /// The calibrated gains, per absolute phase `(x & 3) + 4·(y & 3)`.
     pub motif_gains: [f64; 16],
-    /// The output-noise fits per plan (design §8.1: the bench fits the
+    /// The output-noise fits per plan (the bench fits the
     /// factors per mode and size on the correlated generator); empty until
     /// [`super::noise::fit_noise`] has run.
     pub fits: Vec<PlanNoiseFit>,
@@ -325,7 +325,7 @@ pub fn calibrate_motif(
 }
 
 /// The frame parameters of a generated frame: its index and timestamp at
-/// the design's period, the exposure `E_t` from its AE metadata (lines ×
+/// the capture period, the exposure `E_t` from its AE metadata (lines ×
 /// analogue × digital, relative to the base exposure), and the given
 /// white balance (R, Gr, Gb, B) and digital gain.
 pub fn frame_params(

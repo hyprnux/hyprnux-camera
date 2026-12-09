@@ -24,7 +24,7 @@
 //!   ≤ 1.15.
 //!
 //! **Variants.** S6's motion test has two variants ([`TemporalVariant`]):
-//! the design's (`doc`, the default) and `local3x3` (the noise read at the
+//! the default (`doc`) and `local3x3` (the noise read at the
 //! 3x3 mean level with the 4-cell correlation, ages halved on an exposure
 //! step). The bench runs the three checks once per variant asked for, on
 //! the same seeds; with more than the default, each check's name starts

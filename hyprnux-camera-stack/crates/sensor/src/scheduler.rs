@@ -1,4 +1,4 @@
-//! The control scheduler (design §4, "One write per frame"): one control
+//! The control scheduler (one write per frame): one control
 //! call per frame, inside [SOF, SOF + D].
 //!
 //! - D is the sensor file's latch deadline fraction of the frame's period.

@@ -1,4 +1,4 @@
-//! The 3A loops of the Hyprnux camera stack (design §4): a pure library,
+//! The 3A loops of the Hyprnux camera stack: a pure library,
 //! no I/O, shared with gazed.
 //!
 //! - [`ladder`]: an exposure E as frame length, exposure, analogue gain and
@@ -6,7 +6,7 @@
 //! - [`meter`]: what a frame's statistics say about its exposure;
 //! - [`flicker`]: which mains frequency lights the scene, or "unknown";
 //! - [`ae`]: the exposure loop ([`Ae`]), a [`Controller`] of the sensor;
-//! - [`flash`]: the flash-frame counter of §4, the jerk metric;
+//! - [`flash`]: the flash-frame counter, the jerk metric;
 //! - [`awb`]: the white-balance loop ([`Awb`]);
 //! - [`colour`]: the colour matrix and shading grids for a white point;
 //! - [`loops`]: all of them for one stream, with its settings and

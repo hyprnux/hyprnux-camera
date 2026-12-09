@@ -1,4 +1,4 @@
-//! The control ledger (design §4, O3): a ring of the last
+//! The control ledger: a ring of the last
 //! [`LEDGER_SLOTS`] control writes, from which the controls in effect on
 //! any frame follow.
 //!

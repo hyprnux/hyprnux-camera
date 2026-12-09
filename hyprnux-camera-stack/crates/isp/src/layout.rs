@@ -1,5 +1,5 @@
 //! The input layout record: how a raw frame lies in its buffer and what its
-//! samples mean (design, "Buffers at both ends", Input and Generic inputs).
+//! samples mean.
 //!
 //! The record is validated whole: a layout the ISP cannot read exactly is
 //! refused before any table, plan or pipeline is built from it. It carries

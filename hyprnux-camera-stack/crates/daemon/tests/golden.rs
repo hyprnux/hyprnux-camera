@@ -1,5 +1,5 @@
 //! The golden baseline of the camera's default picture (parity
-//! plan lot L0): what the daemon's code at 63bc6ef45 gives, recorded once,
+//! work, lot L0): what the daemon's code gave, recorded once,
 //! so that every later lot proves the default rendering byte-identical.
 //!
 //! - **Tuning words**: [`Tuning`] per frame (`f32::to_bits` of the white
@@ -66,9 +66,9 @@
 //!   files only and compares the rest: the lot that offers a new size
 //!   records its references once; an existing one is never rewritten.
 //! - `HYPRNUX_CAMERA_GOLDEN_WRITE=baseline` rewrites everything. It was run
-//!   once, by lot L0 at 63bc6ef45. **Later lots must NEVER regenerate the
+//!   once, by lot L0. **Later lots must NEVER regenerate the
 //!   baseline (default-settings) references**: a difference there is a
-//!   change of the default picture, which the plan forbids. Should a
+//!   change of the default picture, which is not allowed. Should a
 //!   baseline need recording again (another machine or GPU driver for the
 //!   GPU part), it is recorded by this file's code at the L0 commit, in a
 //!   separate checkout of that commit, never by a later lot's
@@ -1572,8 +1572,8 @@ fn tuning_on_simulated_statistics_overrides() {
 /// FrameReady, the defect map): 3.6 to 4.5 ms measured on the paced fake
 /// after a light step. A batch whose statistics come before D but whose
 /// write would start after D moves whole to the next start of frame:
-/// nothing is written between D and the next SOF (design §4, "One write
-/// per frame"). The paced fake's simulator (latch at half the period, no
+/// nothing is written between D and the next SOF (one write per frame).
+/// The paced fake's simulator (latch at half the period, no
 /// jitter), each frame's statistics 15 ms after the next start of frame
 /// and 4 ms of work before the write (D is 17.5 ms): no call lands late.
 #[test]

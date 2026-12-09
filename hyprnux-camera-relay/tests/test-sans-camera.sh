@@ -61,7 +61,7 @@
 #   same folders, and the PKGBUILD installs them there. The drop-in, run by
 #   Lua 5.5 on a fake base, puts first the folders of the installed
 #   applications only, and never raises (skipped without Lua 5.5).
-# - the units, the udev rule and the WirePlumber file: the lines the design
+# - the units, the udev rule and the WirePlumber file: the lines the package
 #   depends on, the same device name everywhere, the WirePlumber file
 #   balanced and parsed by spa-json-dump when PipeWire is installed.
 # - no GStreamer program ran: the GStreamer registry the runs point to (in
@@ -1246,7 +1246,7 @@ fi
 expect_none "$relay" "GST_REGISTRY=" "camera-relay sets no registry"
 expect_none "$relay" "GST_REGISTRY_1_0=" "camera-relay sets no registry"
 
-# The units: the lines the design depends on.
+# The units: the lines the package depends on.
 for want in \
     'DefaultDependencies=no' \
     'Before=systemd-udev-trigger.service sysinit.target shutdown.target' \

@@ -40,7 +40,7 @@ impl PwBuffer {
     /// add_buffer: the fixed format's spa_data blocks ([`Fixed::blocks`]:
     /// one for a packed MemFd frame, else one per plane), all on `fd` (the
     /// udmabuf for DmaBuf, the memfd for MemFd) over the whole buffer,
-    /// readable and mappable (a MemFd follower maps a DmaBuf; §5 pass item
+    /// readable and mappable (a MemFd follower maps a DmaBuf; pass item
     /// 12). No mapping in the relay: `data` stays NULL.
     pub fn describe(self, fd: BorrowedFd<'_>, fixed: &Fixed) -> Result<(), &'static str> {
         let (kind, layout) = (fixed.data, &fixed.layout);
@@ -73,7 +73,7 @@ impl PwBuffer {
 
     /// Before queueing: each block's chunk (offset, stride, bytes) from the
     /// daemon's layout ([`chunk`]), and the header meta (pts = sensor timestamp, seq =
-    /// capture sequence, discontinuity and corruption flags; §5 "Metadata").
+    /// capture sequence, discontinuity and corruption flags).
     pub fn stamp(self, delivery: &Delivery<'_>) {
         let frame = delivery.frame;
         let corrupt = frame.flags.contains(FrameFlags::CORRUPT);

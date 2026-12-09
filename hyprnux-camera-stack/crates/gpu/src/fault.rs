@@ -1,5 +1,5 @@
-//! Device-loss injection, for the S9 bench (design, stage 1: "an injected
-//! DEVICE_LOST recreates the device"). A real loss cannot be caused safely:
+//! Device-loss injection, for the S9 bench (an injected DEVICE_LOST
+//! recreates the device). A real loss cannot be caused safely:
 //! a hung shader resets the GPU under the whole desktop. So the bench arms a
 //! loss on one device, and the frame path reports it at one of the two places
 //! where a real loss shows ([`LossPoint`]):

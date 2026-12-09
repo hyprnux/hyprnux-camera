@@ -1,5 +1,5 @@
-//! The statistics slot S4 writes, as the design's table lays it out (§3,
-//! Statistics): std430 32-bit words, versioned, in host-visible memory.
+//! The statistics slot S4 writes, as the table below lays it out:
+//! std430 32-bit words, versioned, in host-visible memory.
 //!
 //! | Word | Content |
 //! |---|---|

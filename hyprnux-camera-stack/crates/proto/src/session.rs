@@ -21,7 +21,7 @@ pub enum Grant {
     Admin,
 }
 
-/// The role decision (design section 5) for a peer uid read by SO_PEERCRED,
+/// The role decision for a peer uid read by SO_PEERCRED,
 /// given the uid owning the camera seat's active session (logind
 /// Seat.ActiveSession, then Session.User), if any. One relay per uid is the
 /// daemon's to enforce (`Refused(Busy)`).

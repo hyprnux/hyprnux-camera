@@ -1,4 +1,4 @@
-//! The adapter rule (design §2, "Adapter"): which Vulkan device the frame path
+//! The adapter rule: which Vulkan device the frame path
 //! runs on, decided by one function, [`choose_adapter`].
 //!
 //! 1. Every physical device the loader reports is a candidate, keyed by its
@@ -42,7 +42,7 @@ use crate::{
     ImportedBuffer, LineSums, LineSumsPass, PciAddress, RenderMinor, VulkanInstance, VENDOR_NVIDIA,
 };
 
-/// Submissions of every ring slot in a trial (pm decision, 2026-11-15). The
+/// Submissions of every ring slot in a trial. The
 /// first submission after an import passes even on an incoherent lane: S1
 /// saw frame 0 equal with no producer write-back [measured], because the
 /// kernel writes back a newly bound object [deduced]. So the lane is judged

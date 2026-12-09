@@ -141,7 +141,7 @@ fn a_stream_runs_from_hello_to_close() -> Result {
     };
     assert_eq!(relay.status()?, idle);
     let opened = relay.open_stream(open_720p(MemoryKind::Memfd)?)?;
-    // The design's table: NV12 1280x720, stride 1280, buffer 1_384_448.
+    // The table: NV12 1280x720, stride 1280, buffer 1_384_448.
     assert_eq!(opened.layout.buffer_size(), 1_384_448);
     let luma = Plane {
         offset: 0,

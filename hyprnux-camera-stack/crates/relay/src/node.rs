@@ -1,4 +1,4 @@
-//! The PipeWire side (design §5): one main loop serves the node (a DRIVER
+//! The PipeWire side: one main loop serves the node (a DRIVER
 //! output stream whose buffers the relay allocates), the daemon's socket,
 //! the socket directory's inotify watch, the user's settings folders' watch,
 //! the seat channel and the signals. Nothing wakes up while idle: every
@@ -43,7 +43,7 @@ use hyprnux_camera_stack_sensor::config::{self, Folders};
 use hyprnux_camera_stack_sensor::settings::MinSize;
 
 /// The exit status when the daemon refuses our protocol version
-/// (EX_PROTOCOL): systemd restarts the relay on the upgraded binary (§5).
+/// (EX_PROTOCOL): systemd restarts the relay on the upgraded binary.
 pub const EXIT_VERSION: u8 = 76;
 
 const LOG: &str = "hyprnux-camera-stack-relay";
@@ -818,7 +818,7 @@ fn connect_daemon(shared: &Rc<Shared>) {
 /// one (packaging/preview/). Set when the node is made.
 const LIVE_OPTIONS: &str = "hyprnux.camera.live-options";
 
-/// node.name is stable across restarts: from the camera's id (§5).
+/// node.name is stable across restarts: from the camera's id.
 fn node_properties(camera: &CameraInfo, live_options: bool) -> PropertiesBox {
     let mut props = PropertiesBox::new();
     for (key, value) in [

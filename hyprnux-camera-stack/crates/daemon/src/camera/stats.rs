@@ -1,5 +1,5 @@
 //! What a camera stream counted, and the lines the pass items read at its
-//! end (service specification 4: N6 printed, never gated, in S4).
+//! end (N6 printed, never gated, in S4).
 //!
 //! System calls are counted where they are made: the capture calls the
 //! paced fake counts (DQEVENT, DQBUF, QBUF, epoll_ctl, its real

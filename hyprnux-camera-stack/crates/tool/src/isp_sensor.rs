@@ -101,7 +101,7 @@ pub(crate) const SEED: u64 = 0xC1_5E50;
 /// The gain the noise model and the defect thresholds are taken at: the
 /// generator's maximum (analogue 1984/128 × digital 2560/1024).
 pub(crate) const SENSOR_GAIN: f32 = 38.75;
-/// The design's capture period.
+/// The capture period.
 const PERIOD_NS: u64 = 35_000_000;
 /// The columns at each end of a line the edge gate counts.
 const EDGE_COLUMNS: u32 = 16;
@@ -121,7 +121,7 @@ const STORM: Rect = Rect {
 const STORM_HOT_PCT: u64 = 8;
 const STORM_COLD_PCT: u64 = 4;
 const STORM_CORRUPT_PCT: u64 = 12;
-/// The design's per-stage budgets (GPU medians, µs) and S4's p95 ceiling.
+/// The per-stage budgets (GPU medians, µs) and S4's p95 ceiling.
 const S1_S2_BUDGET_FULL_US: f64 = 600.0;
 const S1_S2_BUDGET_1080P_US: f64 = 500.0;
 const S3_BUDGET_US: f64 = 500.0;

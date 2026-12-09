@@ -1,5 +1,4 @@
-# The Intel IPU6 input system (ISYS) as the capture crate walks it. Sources:
-# docs/design/camera-rust-stack.md, "Hardware and platform facts".
+# The Intel IPU6 input system (ISYS) as the capture crate walks it.
 schema: hyprnux-camera-platform/1
 # PCI 8086:7d19 [measured].
 platform: {name: ipu6, pci: {vendor: "8086", device: "7d19"}}
@@ -9,7 +8,7 @@ csi2: {pattern: "Intel IPU6 CSI2 {n}"}
 # FIXTURE until the media graph is read on the machine: the capture nodes'
 # name pattern and which CSI2 source pad feeds ours.
 capture: {pattern: "Intel IPU6 ISYS Capture {n}", csi2_source_pad: 1}
-# Raw buffers per stream: 4, configurable 3..6 [design decision 2].
+# Raw buffers per stream: 4, configurable 3..6.
 raw_buffers: 4
 # The other IPU6 devices the mainline intel-ipu6 driver binds, read from
 # the local module with `modinfo intel-ipu6 | grep '^alias'` (kernel

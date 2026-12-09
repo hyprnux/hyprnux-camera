@@ -1,6 +1,6 @@
 # hyprnux-camera-stack golden reference: the CPU render of fixed synthetic raws
-# Baseline (shipped settings), recorded by tests/golden.rs at the L0
-# commit, code of 63bc6ef45. NEVER regenerate it from a later lot:
+# Baseline (shipped settings), recorded once by tests/golden.rs.
+# NEVER regenerate it from a later lot:
 # a difference is a change of the default picture.
 chart Nv12 1280x720 look (1.0, 2.2, 1.0) lift 1 wb [1.6738, 1.0, 1.0, 1.7645] dg 1 again 1 | raw 572bcf403c555603 tone 9dd8f77d5e598030 stats 605e88d8b609ee93 out d3dab613fdcbe87a
 chart Nv12 1920x1080 look (1.15, 2.6, 1.2) lift 1.5 wb [1.6738, 1.0, 1.0, 1.7645] dg 1.25 again 1 | raw 572bcf403c555603 tone 75f19f5eb4f45a76 stats 605e88d8b609ee93 out a613cbc09d5530df

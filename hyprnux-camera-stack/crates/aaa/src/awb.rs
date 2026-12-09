@@ -1,6 +1,5 @@
-//! The white-balance loop (design §4, "AWB: A2, locus-constrained Bayesian
-//! zones"): the gains that make the light's white grey, one decision per
-//! frame.
+//! The white-balance loop (locus-constrained Bayesian zones): the gains
+//! that make the light's white grey, one decision per frame.
 //!
 //! - Zones: means in linear camera RGB (sensor-referred, before any gain);
 //!   a zone counts when at most 2 % of its quads clip, its green is at

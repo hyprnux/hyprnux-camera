@@ -4,8 +4,8 @@
 //! Until the `-sensor` crate and its YAML exist, a sensor is a Rust value
 //! built here. [`SensorDesc::ov08x40`] is the bench sensor (SGRBG10 3856x2176,
 //! active area (2,0)/3852x2176, black 64, white 1023, 4-cell grid at (0,0));
-//! [`SensorDesc::rggb12`] and [`SensorDesc::mono8`] are the generic cases of
-//! the design (an RGGB RAW12 sensor and a mono RAW8 one). Tests build small
+//! [`SensorDesc::rggb12`] and [`SensorDesc::mono8`] are the generic cases
+//! (an RGGB RAW12 sensor and a mono RAW8 one). Tests build small
 //! sensors with [`SensorDesc::new`] so that they run on crops.
 
 use serde::Serialize;
@@ -263,7 +263,7 @@ impl SensorDesc {
         }
     }
 
-    /// The design's generic RGGB RAW12 case: a 12-bit sensor without a 4-cell
+    /// The generic RGGB RAW12 case: a 12-bit sensor without a 4-cell
     /// grid (4056x3040, black 256, white 4095, all of it active).
     pub fn rggb12() -> Self {
         Self {
@@ -279,7 +279,7 @@ impl SensorDesc {
         }
     }
 
-    /// The design's mono case, also its RAW8 case: an 8-bit mono sensor
+    /// The mono case, also the RAW8 case: an 8-bit mono sensor
     /// (1280x800, black 16, white 255, all of it active).
     pub fn mono8() -> Self {
         Self {
@@ -341,8 +341,8 @@ impl SensorDesc {
         self.width as usize * self.height as usize
     }
 
-    /// DN per DN of the 10-bit bench sensor: the noise and defect numbers of
-    /// the design are in 10-bit DN and scale by 2^(bits - 10).
+    /// DN per DN of the 10-bit bench sensor: the noise and defect numbers are
+    /// in 10-bit DN and scale by 2^(bits - 10).
     pub fn dn_scale(&self) -> f64 {
         2f64.powi(i32::from(self.bits) - 10)
     }

@@ -10,8 +10,8 @@
 //! of the mode factors (Σw² times the block factor, times the stream's
 //! fitted noise factor) and `g` the gain grid's mean. The fitted factors
 //! come from [`fit_noise`], on other seeds at 200 DN, one per size and mode:
-//! the design's "bench fits the factors per mode and size on the correlated
-//! generator" (§8.1); P2 then checks that one fit holds at 55, 120 and
+//! the bench fits the factors per mode and size on the correlated
+//! generator; P2 then checks that one fit holds at 55, 120 and
 //! 300 DN. Where S5 blends that demosaic with the quad path (a full-sensor
 //! demosaic on a 4-cell sensor: 3840x2160 and 3852x2176), the
 //! prediction follows the level through the blend: `√Var` of
@@ -202,7 +202,7 @@ fn fit_blend(
     })
 }
 
-/// Fits the output-noise factors of every configuration (design §8.1): on
+/// Fits the output-noise factors of every configuration: on
 /// [`FIT_PAIRS`] frame pairs of a flat field at [`FIT_LEVEL`] DN (motif and
 /// correlated noise on, motif grid, seeds no indicator reads), the luma, C1
 /// and C2 fits are (measured σ_out/σ_in ÷ the unfitted prediction)². The

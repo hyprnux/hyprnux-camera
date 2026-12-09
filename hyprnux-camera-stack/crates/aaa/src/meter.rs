@@ -1,4 +1,4 @@
-//! Metering (design §4, "Metering" and "Highlights"): what a frame's
+//! Metering: what a frame's
 //! statistics say about its exposure.
 //!
 //! - Mid-tones: the log-average of the zones' green mean, each zone

@@ -2,7 +2,7 @@
 //! mapped once), the frame clock that runs only while the stream is started,
 //! and the frame step that writes the pattern into a free slot.
 //!
-//! Output memory follows design section 2: the relay allocates, the daemon
+//! Output memory: the relay allocates, the daemon
 //! checks the set whole and refuses it whole. With udmabufs, a slot is
 //! written inside a DMA_BUF_IOCTL_SYNC write bracket and its written lines
 //! are written back from the CPU caches (CLFLUSHOPT, then SFENCE), because a

@@ -1,5 +1,5 @@
-//! The shipped per-sensor colour data in the loops (parity plan §G.4,
-//! proof 2 and its opposite): with the shipped `sensors/ov08x40.toml`
+//! The shipped per-sensor colour data in the loops: with the shipped
+//! `sensors/ov08x40.toml`
 //! loaded, `matrix = 0` gives the identity bit for bit on every frame of a
 //! closed-loop stream whose gain sweeps past the knee and whose light
 //! changes colour, and the white balance stays uncalibrated; `matrix = 2`

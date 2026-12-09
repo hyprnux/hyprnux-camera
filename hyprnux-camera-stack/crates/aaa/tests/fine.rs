@@ -1,5 +1,5 @@
-//! The 3A and sensor keys of lots L6 and L10 (parity plan §A rows 9-11,
-//! 13, 15, 16, 20, 22) on closed-loop streams of the simulated sensor:
+//! The 3A and sensor keys of lots L6 and L10 on closed-loop streams of the
+//! simulated sensor:
 //! several loops take the same frames, each with its own settings, so a
 //! key's effect is the difference between them frame by frame.
 //!

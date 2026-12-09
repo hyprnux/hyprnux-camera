@@ -175,7 +175,7 @@ pub mod temporal_flag {
     /// The state is written (clear on a corrupt frame, which is repeated
     /// from the state instead).
     pub const UPDATE: u32 = 1 << 3;
-    /// S6 runs the local3x3 test (version 1.2; clear: the design's).
+    /// S6 runs the local3x3 test (version 1.2; clear: the default one).
     pub const LOCAL3X3: u32 = 1 << 4;
 }
 
@@ -509,7 +509,7 @@ pub mod size {
     /// its rows of cells (one invocation per cell).
     pub const SENSE_COLUMNS: u32 = 64;
     pub const SENSE_ROWS: u32 = WORKGROUP / SENSE_COLUMNS;
-    /// The design's workgroup memory budget, in 32-bit words (32 KiB).
+    /// The workgroup memory budget, in 32-bit words (32 KiB).
     pub const BUDGET_WORDS: u32 = 8192;
     /// The demosaic's halo around a chunk's sensor span
     /// (`crate::plan::DEMOSAIC_HALO`).

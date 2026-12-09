@@ -1,5 +1,4 @@
-//! The crate's pass lines, against the fake kernel (capture design,
-//! section 4).
+//! The crate's pass lines, against the fake kernel.
 
 #![allow(clippy::unwrap_used)]
 

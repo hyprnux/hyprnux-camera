@@ -10,7 +10,7 @@
 //! fields at 55, 120 and 300 DN carry the correction rule (≥ 95 % of all
 //! defects, ≥ 99 % of the isolated ones); the texture and chart scenes carry
 //! the false-positive rule (< 0.01 % of the samples), their correction rates
-//! reported too. S3 runs as the design builds it: each scene's device gets
+//! reported too. S3 runs as specified: each scene's device gets
 //! its static map from a synthetic dark/flat calibration (see
 //! [`calibrate_static_map`]), then the dynamic test at the default k and
 //! t₀; the same frames without the map (a device before calibration or
@@ -25,7 +25,7 @@
 //! the model's quads; and the slot bit-identical over three runs of the same
 //! frame and across the three raw layouts. The sampled area starts at the
 //! aligned origin, except in the resampling demosaic mode (3840x2160),
-//! which samples from the exact centre, (2, 37/8), where the design table
+//! which samples from the exact centre, (2, 37/8), where the specified table
 //! prints the aligned (2, 4) and a 0.625 sensor px centre error; the model of the aligned origin is reported beside it.
 //!
 //! **Parity.** Per configuration, one textured frame with defects through the
@@ -179,7 +179,7 @@ fn score(
     Ok(score)
 }
 
-/// The per-device static map, as the design's S3 builds it from "a
+/// The per-device static map, as S3 builds it from "a
 /// dark-frame/flat-frame calibration": [`MAP_FRAMES`] frames of the device
 /// at each of [`MAP_LEVELS`] (lens covered, then two flat fields), frames
 /// [`MAP_FIRST_FRAME`] onwards so none is a test frame. On each level's

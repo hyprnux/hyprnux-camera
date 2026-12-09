@@ -47,7 +47,7 @@ installed there (droplet `camera-ov08x40-cvs` excludes
 `camera-ipu6-libcamera`), so nothing reads the tuning files or
 `software-isp.conf`, no software ISP runs inside WirePlumber for the EGL
 drop-in to steer, and the stack's own
-`packages/hyprnux-camera-stack/packaging/wireplumber/52-hyprnux-camera-stack.conf`
+`packaging/wireplumber/52-hyprnux-camera-stack.conf`
 turns WirePlumber's libcamera monitor off, so `monitor.libcamera.rules`
 matches nothing. The stack's node ranks itself (`priority.session` 2000).
 
@@ -94,8 +94,7 @@ libcamera route's files above stayed:
 | The Camera page of Settings and its signing hook | `/usr/share/hyprnux/settings.d/hyprnux-camera/` | Settings; it wrote the user's `software-isp.conf` |
 
 On the update, pacman removes those files. Their sources are in git at
-`20261119.2` (commit `823fea4ec`, folder `packages/hyprnux-camera-tuning/`)
-with their tests and their documentation.
+`20261119.2` with their tests and their documentation.
 
 ## What it installs
 
@@ -409,14 +408,14 @@ Every file is Hyprnux's (CC0-1.0); nothing is downloaded.
 
 All but the files under `sensors/` and `tests/` are in the PKGBUILD's
 `sha256sums`. `package()` and `check()` read those two folders from the
-tree it is built from, which
-`scripts/build-package.sh` exports from one commit: the commit is what they
+tree it is built from, which Hyprnux's packaging tooling
+exports from one commit: the commit is what they
 are checked against.
 
 ## Build, install, check
 
 ```bash
-scripts/build-package.sh hyprnux-camera-tuning
+makepkg   # in an export of this folder with its recipe (hyprnux-packages) in it, never in a git checkout
 ```
 
 It builds in a second (`arch=('any')`) and needs no signing key: the

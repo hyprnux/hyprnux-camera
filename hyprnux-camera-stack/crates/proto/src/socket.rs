@@ -31,7 +31,7 @@ use crate::{MAX_DATAGRAM_BYTES, MAX_FDS};
 /// waits, which caps a burst of clients.
 const BACKLOG: i32 = 16;
 
-/// The listener's mode: the daemon's user and group only (pm, 2026-11-18).
+/// The listener's mode: the daemon's user and group only.
 const SOCKET_MODE: u32 = 0o660;
 
 /// Numbers the temporary socket names of this process, so that two

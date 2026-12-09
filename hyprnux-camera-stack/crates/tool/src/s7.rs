@@ -1,4 +1,4 @@
-//! The S7 bench: the adapter choice (design §2, "Adapter"; gate P8).
+//! The S7 bench: the adapter choice (gate P8).
 //!
 //! The parent (`s7`) runs this tool again as a child (`s7-arm`), once per arm
 //! ([`ARMS`]). Each child starts with every Vulkan loader variable removed,

@@ -1,4 +1,4 @@
-//! The sensor side of the Hyprnux camera stack (design §4 and §6): what a
+//! The sensor side of the Hyprnux camera stack: what a
 //! sensor is, from validated YAML, and how its controls reach the frames.
 //!
 //! - [`units`]: validated quantities and identifiers;

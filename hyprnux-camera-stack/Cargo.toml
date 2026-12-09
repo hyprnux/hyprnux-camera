@@ -1,8 +1,8 @@
-# Hyprnux's own camera stack (docs/design/camera-rust-stack.md). It holds the
+# Hyprnux's own camera stack. It holds the
 # kernel calls (`uapi`), the Vulkan compute device (`gpu`), the ISP, the bench
 # binary (`tool`), and since stage 2 the socket protocol (`proto`), the daemon
 # (`daemon`, package `hyprnux-camera-stack`) and the per-user PipeWire relay
-# (`relay`); the other crates of the design join as their stages land.
+# (`relay`); the other crates join as their stages land.
 #
 # Builds run offline from the local cache: `cargo build --offline --frozen`.
 [workspace]

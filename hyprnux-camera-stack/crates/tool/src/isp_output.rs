@@ -68,7 +68,7 @@
 //!   back to back too: the statistics' cost is the difference of medians
 //!   (and of p95s) of the two streams [deduced]. Each pass's GPU time comes
 //!   from the stage stamps between the passes ([`PassTiming`]); both are
-//!   set against the design's cost budget ([`StageCost`]). Probes and CPU
+//!   set against the cost budget ([`StageCost`]). Probes and CPU
 //!   references run before the thread is pinned. Each frame's statistics and defect list are
 //!   compared with the CPU reference of its slot. ClippedOutputs is left out
 //!   of that comparison: it counts S8's output, which follows the temporal
@@ -228,7 +228,7 @@ pub const EXTRA_SECTIONS: [&str; 8] = [
     "sense",
 ];
 
-/// The design's capture period.
+/// The capture period.
 const PERIOD_NS: u64 = 35_000_000;
 /// R, Gr, Gb, B: a daylight balance, away from unity.
 const WHITE_BALANCE: [f32; 4] = [1.85, 1.0, 1.0, 1.55];
@@ -2830,7 +2830,7 @@ pub struct PassTiming {
     pub bytes: Option<PassBytes>,
 }
 
-/// A cost of the primary streams against the design's budget: the whole
+/// A cost of the primary streams against the budget: the whole
 /// frame, the statistics (the stream with them minus the stream without
 /// [deduced]) or one pass (its stage stamps).
 #[derive(Debug, Clone, Serialize)]
@@ -2842,7 +2842,7 @@ pub struct StageCost {
     pub source: &'static str,
     pub median_us: Option<f64>,
     pub p95_us: Option<f64>,
-    /// The design's cost-budget median for the stage (µs).
+    /// The cost-budget median for the stage (µs).
     pub budget_us: Option<f64>,
 }
 
@@ -3072,7 +3072,7 @@ const TIMING_SIZES: [OutputSize; 5] = [
     OutputSize::new(3840, 2160),
     FULL,
 ];
-/// The design's cost-budget columns: the sizes the packed case also runs
+/// The cost-budget columns: the sizes the packed case also runs
 /// without statistics.
 const BUDGET_SIZES: [OutputSize; 3] = [VGA, HD, FULL];
 
@@ -3284,7 +3284,7 @@ static LIFECYCLE: Scope = Scope {
 fn timing_scope(sections: &[&str]) -> Option<&'static Scope> {
     SCOPES.iter().find(|s| sections.contains(&s.section))
 }
-/// A paced stream's period is the design's 35 ms, or the smallest multiple
+/// A paced stream's period is 35 ms, or the smallest multiple
 /// of it that holds this many probe frames, so that the GPU idles between
 /// frames as it does at the capture rate.
 const PACED_HEADROOM: f64 = 1.25;
@@ -3741,11 +3741,11 @@ fn primary_stream<'s>(
 /// band split run on.
 const PRIMARY_CASE: &str = "raw10-packed-4820";
 
-/// The design's cost budget (GPU medians, µs) of `stage` in the column of
+/// The cost budget (GPU medians, µs) of `stage` in the column of
 /// `plan`: full size (the table's 3840x2160 column), 1080p V1 or 640x480.
 /// A pass's budget is that of the stages it runs: the plane pass S1-S4,
 /// S5's pass S5; the statistics pass has no row of its own (it is part of
-/// `statistics`), nor have S6's pass and the tail (the design budgets S6,
+/// `statistics`), nor have S6's pass and the tail (the budget covers S6,
 /// S7 and S8 together, a sum of two passes).
 fn budget_us(plan: &str, stage: &str) -> Option<f64> {
     let column = if plan == FULL.name() {

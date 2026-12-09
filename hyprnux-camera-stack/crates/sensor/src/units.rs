@@ -90,8 +90,7 @@ impl<'de> Deserialize<'de> for GainCode {
     }
 }
 
-/// Frames between a control's write and the first frame it shapes: 0..=4
-/// (design §4, `DelayFrames`).
+/// Frames between a control's write and the first frame it shapes: 0..=4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DelayFrames(u8);
 

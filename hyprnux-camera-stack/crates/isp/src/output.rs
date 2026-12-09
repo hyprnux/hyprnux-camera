@@ -1,4 +1,4 @@
-//! The output buffer layouts (design, "Buffers at both ends", Output).
+//! The output buffer layouts.
 //!
 //! One allocation per buffer, planes at offsets inside it, never one image
 //! per plane: the relay allocates one sealed memfd per slot and wraps it in
@@ -134,9 +134,9 @@ pub enum OutputError {
     },
 }
 
-/// P1's tolerance on output codes (design, stage 1 gates): float outputs
+/// P1's tolerance on output codes (stage 1 gates): float outputs
 /// within 1/255 on at least 99.9 % of pixels and within 2/255 everywhere;
-/// P010 within 2/1023 on at least 99.9 %. The design gives P010 no maximum,
+/// P010 within 2/1023 on at least 99.9 %. P010 has no stated maximum,
 /// so it takes the 8-bit maximum at its own scale, `⌊2/255 · 1023⌋` = 8
 /// codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -369,7 +369,7 @@ impl OutputLayout {
 mod tests {
     use super::*;
 
-    /// The design's NV12 table at A = 64: size, stride, UV offset, buffer,
+    /// The NV12 table at A = 64: size, stride, UV offset, buffer,
     /// ring of 4.
     #[test]
     fn nv12_matches_the_design_table() {

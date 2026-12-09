@@ -41,7 +41,7 @@ pub const GAIN_MIN: u16 = 1024;
 pub const GAIN_MAX: u16 = 17_203;
 /// The largest ratio between adjacent shading nodes, as `num / den`: 1.25.
 /// Reduce at load takes the shading at a footprint's centroid, whose error
-/// grows with the gradient (design: reduce at load, D8).
+/// grows with the gradient (reduce at load, D8).
 pub const SHADING_STEP: (u32, u32) = (5, 4);
 /// The default shading grid: 33 x 19 nodes.
 pub const DEFAULT_GRID_NODES: (u32, u32) = (33, 19);
@@ -323,8 +323,8 @@ pub struct FoldEntry<'a> {
     pub weights: &'a [u32],
 }
 
-/// Reduce at load's integer tables along one axis (design: reduce at load,
-/// §2.2), from the planner's [`AxisTable`] and the gain grid's nodes on
+/// Reduce at load's integer tables along one axis,
+/// from the planner's [`AxisTable`] and the gain grid's nodes on
 /// this axis. Per output `o` and parity `q`, at word `(2·o + q)·stride`
 /// with `stride = 2 + max_taps`:
 ///

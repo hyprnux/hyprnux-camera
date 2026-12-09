@@ -1,4 +1,4 @@
-//! The frame clock (design §4, O3): which sensor frame a timestamp belongs
+//! The frame clock: which sensor frame a timestamp belongs
 //! to. The predicted start of frame k is the anchor's timestamp plus the
 //! landed frame lengths times the line time. A timestamp lands on the
 //! nearest k when its residual is under a quarter of the period; the frames

@@ -125,7 +125,7 @@
 //! at most `⌈128/σ_N⌉` units (`σ_N = √(P/(16·K))`, 144 times the 3x3
 //! mean's deviation in DN: one unit above 0.89 DN), so an output moves by
 //! at most `|X − S|/33` where the two sides' inputs differ by one unit.
-//! Outside the ramp and at whole ages it is the design's integer rule (the
+//! Outside the ramp and at whole ages it is the integer rule (the
 //! age `min(a₀ + 1, 7)` below `z = 2`, 0 above `z = 4`) times 32. Over
 //! many frames the two sides' states are not proved to stay within a
 //! bound inside the ramp, where a state difference feeds back through `N`.
@@ -1362,7 +1362,7 @@ mod tests {
         assert_eq!(next_age(0, k_q(0, AGE_CAP_Q), &zs, AGE_CAP_Q), 32);
     }
 
-    /// The design's Python model of the rule (`s6_age_model.py`), on the
+    /// The Python model of the rule (`s6_age_model.py`, not in this repository), on the
     /// vectors it wrote into `temporal_model.txt`.
     #[test]
     fn the_rule_is_the_design_models() {

@@ -70,8 +70,8 @@ index 0000000..934a16a
 @@ -0,0 +1,36 @@
 +# Hyprnux packaging of Gaze (not built yet)
 +
-+Files here are Hyprnux's, not upstream's. They go to `packages/gaze/` and
-+`packages/gaze-models/` in the Hyprnux repository.
++Files here are Hyprnux's, not upstream's. They go to the gaze and
++gaze-models recipes of the Hyprnux packages repository.
 +
 +- `gazed.service`: unit for `gazed` built with `--no-default-features`. No
 +  `AF_INET`/`AF_INET6`, `IPAddressDeny=any`, default start limit.

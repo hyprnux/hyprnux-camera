@@ -1,9 +1,8 @@
 //! Stage-2 test frame checks, from a consumer's side (pass items 2, 3, 5, 7,
 //! 9, 12 and 13). They connect to a PipeWire remote, so each returns at once
-//! unless HYPRNUX_CAMERA_TEST_FRAME=1: they run only inside pm's test
+//! unless HYPRNUX_CAMERA_TEST_FRAME=1: they run only inside a test
 //! frame, against its daemon (`--pipeline virtual`) and relay, one at a
-//! time (`--test-threads=1`). FRAME-CHECKLIST.md in the lane's results has
-//! the commands and the relay-side lines they go with.
+//! time (`--test-threads=1`).
 //!
 //! The virtual stamp read back: a solid block at x0,y0, 64 px wide, full
 //! height, luma k*256/8+16 with k = seq mod 8 and neutral chroma; frame n

@@ -89,7 +89,7 @@ pub struct QualityConfig {
     /// partial run is for tuning and never passes.
     pub sections: Option<Vec<String>>,
     /// The S6 variants P12 runs, in order (at least one; the default is
-    /// the design's alone).
+    /// the `doc` variant alone).
     pub temporal_variants: Vec<TemporalVariant>,
     /// The GPU lane on this render node (with `udmabuf_device` for the
     /// input ring's memory), or the CPU lane.

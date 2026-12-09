@@ -9,7 +9,7 @@ authors.workspace = true
 description = "Sensor descriptions from validated YAML, the frame clock, the control ledger and scheduler, and a simulated sensor, for the Hyprnux camera stack"
 
 [dependencies]
-# The sensor and bridge descriptions are YAML files (design §4, §6).
+# The sensor and bridge descriptions are YAML files.
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9.34"
 # The settings files (`config.toml`, the config module): the parser only,

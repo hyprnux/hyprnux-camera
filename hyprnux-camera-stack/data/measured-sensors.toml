@@ -25,7 +25,7 @@
 # in a pw-dump of 2026-11-19 on a computer with libcamera installed.
 # device.product.name: not seen (that dump did not keep the property);
 # deduced from the infrared sensor's rule in
-# packages/hyprnux-camera-tuning/50-hyprnux-camera.conf ("hm1092" there).
+# 50-hyprnux-camera.conf of hyprnux-camera-tuning ("hm1092" there).
 # Check on a machine with libcamera: both properties of the OV08X40's
 # libcamera device in pw-dump.
 libcamera-product = "ov08x40"

@@ -1,5 +1,5 @@
-//! The stage-1 measurements, re-derived from their descriptions in the
-//! design (each module says how), so the judge shares no code with what it
+//! The stage-1 measurements, re-derived from their descriptions (each module
+//! says how), so the judge shares no code with what it
 //! judges.
 //!
 //! - [`plane`]: the value grid every metric reads, raw channels and quads;

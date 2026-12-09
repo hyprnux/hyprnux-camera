@@ -1,6 +1,5 @@
-# OmniVision OV08X40 behind the Intel CVS. Sources: docs/design/camera-rust-stack.md,
-# "Hardware and platform facts" and section 4; each value carries its label
-# there. A value nobody has measured yet is a neutral working value marked
+# OmniVision OV08X40 behind the Intel CVS. Each value carries its label.
+# A value nobody has measured yet is a neutral working value marked
 # "to measure at the calibration step".
 schema: hyprnux-camera-sensor/1
 sensor: {name: ov08x40, kind: color}
@@ -20,7 +19,7 @@ modes:
     exposure: {min_lines: 4, step_lines: 1, margin_lines: 4}
 # 64 at 10 bits [said], every channel until the dark frames.
 black_level: {bits: 10, r: 64, gr: 64, gb: 64, b: 64}
-# Codes 128..1984 [measured]. unity_code 128 is the design's 1x (1984 = 15.5x)
+# Codes 128..1984 [measured]. unity_code 128 is 1x (1984 = 15.5x)
 # and step_code 1: to measure at the calibration step.
 analogue_gain: {min_code: 128, max_code: 1984, unity_code: 128, step_code: 1}
 # 1024..4095, driver default 2560 [measured]; the stack holds the default.

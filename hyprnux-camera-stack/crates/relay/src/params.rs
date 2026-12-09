@@ -1,5 +1,5 @@
-//! The node's SPA parameters (design §5, "Formats", "Sizes", "Frame rate",
-//! "Metadata"): what the node offers (EnumFormat), what a consumer fixed
+//! The node's SPA parameters (formats, sizes, frame rate,
+//! metadata): what the node offers (EnumFormat), what a consumer fixed
 //! (Format), and the buffers and metadata the relay supplies (Buffers,
 //! Meta). Pods are built as values and serialized by libspa; no PipeWire
 //! remote is involved.
@@ -428,7 +428,7 @@ pub struct Fixed {
     /// ([`DataKind::layout_kind`]); the daemon writes
     /// [`Fixed::ring_layout`].
     pub layout: Layout,
-    /// The fixed frame rate: the daemon runs the sensor at it (§5: a lower
+    /// The fixed frame rate: the daemon runs the sensor at it (a lower
     /// rate means a longer VBLANK, not decimation).
     pub rate: Fraction,
     /// Which descriptor goes in each spa_data.
