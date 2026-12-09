@@ -39,6 +39,7 @@ use hyprnux_camera_stack_capture::controls::{
 use hyprnux_camera_stack_capture::kernel::ControlInfo;
 use hyprnux_camera_stack_isp::abi::slot_word;
 use hyprnux_camera_stack_isp::{FrameControls, Lift, Look, StatsSlot, ToneCurve, Transfer};
+use hyprnux_camera_stack_route::{economy_controls_at, Floor, FloorTrack};
 use hyprnux_camera_stack_sensor::description::{DigitalGain, Mode};
 use hyprnux_camera_stack_sensor::ledger::{
     Applied, CallSpan, Control, ControlBatch, ControlState, ControlWrite,
@@ -80,8 +81,9 @@ pub struct Tuning {
     /// sharpness, denoise, temporal and its strength).
     pub controls: FrameControls,
     /// The frame's controls of the economy profile
-    /// ([`super::look::economy_controls`]): the frame carries these in
-    /// place of `controls` while the running pass is that profile
+    /// ([`super::look::economy_controls`]) at the detail the gain leaves
+    /// ([`CameraLoops::floor`]): the frame carries these in place of
+    /// `controls` while the running pass is that profile
     /// ([`super::rebuild::Runs::economy`]).
     pub economy: FrameControls,
 }
@@ -219,6 +221,9 @@ pub struct CameraLoops {
     /// The clock replaced the line time since the capture was last told
     /// ([`CameraLoops::take_line_timing`]).
     timing_due: bool,
+    /// The detail floor the gain of the landed frames imposes, with its
+    /// debounce ([`FloorTrack`]).
+    floor: FloorTrack,
 }
 
 /// A settings reload staged in the loops ([`CameraLoops::stage`]).
@@ -349,7 +354,15 @@ impl CameraLoops {
             reload: None,
             noted_line: mode.line_time(),
             timing_due: false,
+            floor: FloorTrack::new(),
         })
+    }
+
+    /// The detail floor the gain imposes on the light path and the economy
+    /// profile: moved by the landed frames' gain, a few frames after the
+    /// gain crossed a threshold ([`FloorTrack`]).
+    pub const fn floor(&self) -> Floor {
+        self.floor.floor()
     }
 
     /// The capture's readout (the frame's rows) and frame period (the
@@ -676,7 +689,7 @@ impl CameraLoops {
                 * self.digital.ratio(state.digital_gain)) as f32,
             site_pattern: self.loops.settings().site_pattern,
             controls: super::look::controls_of(self.loops.settings()),
-            economy: super::look::economy_controls(self.loops.settings()),
+            economy: economy_controls_at(self.loops.settings(), self.floor.floor()),
         }
     }
 
@@ -756,6 +769,13 @@ impl CameraLoops {
             None => self.counters.refused += 1,
         }
         let state = view.map_or(self.control.wanted(), |v| v.controls.state);
+        // The gain the smoothing follows (the tuning's): the landed frame's
+        // analogue gain over unity times the digital gain's ratio.
+        if view.is_some() {
+            let followed = f64::from(state.analogue_gain.get()) / self.unity
+                * self.digital.ratio(state.digital_gain);
+            self.floor.observe(followed);
+        }
         // The exposure in ns is counted with the line time in use.
         let line_time = self.control.clock().line_time();
         let gain = f64::from(state.analogue_gain.get()) / self.unity

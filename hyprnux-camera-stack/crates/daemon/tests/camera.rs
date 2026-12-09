@@ -2229,7 +2229,8 @@ mod fake {
             if !light {
                 assert!(
                     processing.contains(
-                        "the full pipeline: above 1080p the full treatment runs (3852x2176)"
+                        "the full pipeline with all the settings (detail is the light path's): \
+                         above 1080p the full treatment runs (3852x2176)"
                     ),
                     "{processing}"
                 );
@@ -4168,6 +4169,137 @@ mod fake {
         // Under `balanced`, the same values do act: the picture above had
         // them to ignore.
         assert_ne!(balanced.0, balanced_loud.0, "balanced ignores its values");
+    }
+
+    /// The gain raises the light path's `detail`, and its fall gives the
+    /// person's choice back, on one stream that never stops: a manual
+    /// exposure whose `gain` the machine's `config.toml` moves (5, 12, then
+    /// 1), under `treatment = "light"` and `detail = "sharp"`. A gain of 5
+    /// takes `sharp` to `natural`, a gain of 12 takes it to `smooth`: each a
+    /// pass built beside the running one, with a journal line that says the
+    /// gain imposes the detail. The gain back at 1 brings `sharp` back,
+    /// with a line that no longer says so.
+    #[test]
+    fn the_gain_raises_the_light_paths_detail_and_its_fall_gives_it_back() {
+        let Some(_gpu) = intel_only() else {
+            return;
+        };
+        let device = udmabuf_device();
+        let config = own_dir("gfl-cfg");
+        let file = config.join("config.toml");
+        let aside = config.join("config.toml.new");
+        let held = "exposure = \"manual\"\nexposure-us = 10000\nwhite-balance = \"manual\"\n\
+                    even-light = \"off\"\ntreatment = \"light\"\ndetail = \"sharp\"\n";
+        // Written aside and renamed, so that no read sees a half-written
+        // file (an empty one is a good file: the balanced processing).
+        let put = |gain: u32| {
+            std::fs::write(&aside, format!("{held}gain = {gain}\n")).unwrap();
+            std::fs::rename(&aside, &file).unwrap();
+        };
+        put(1);
+        let daemon = start(
+            "gfl",
+            &["--config-dir", arg(&config), "--data-dir", SHIPPED_DATA],
+        );
+        let mut relay = connect(&daemon);
+        let opened = relay.open_stream(open(1280, 720)).unwrap();
+        let ring = Ring::load(&mut relay, opened, &device);
+        relay.start().unwrap();
+        let mut live = Running {
+            daemon: &daemon,
+            relay,
+            ring,
+            opened,
+            means: Vec::new(),
+            chroma: Vec::new(),
+            log: Vec::new(),
+        };
+        // The start: the person's choice, no floor.
+        let lines = live.until(&["processing: "], 30);
+        let start = lines.last().unwrap();
+        assert!(
+            start.contains("the light path (")
+                && start.contains("detail sharp, temporal on")
+                && !start.contains("because of the gain"),
+            "{start}"
+        );
+        for _ in 0..30 {
+            live.frame();
+        }
+
+        put(5);
+        let (built, _) = live.rebuilt("the gain's detail floor");
+        assert!(
+            built.contains("detail natural, temporal on")
+                && built.contains("detail natural because of the gain (asked: sharp)")
+                && built.contains("it takes over at the next frame boundary"),
+            "{built}"
+        );
+        put(12);
+        let (built, _) = live.rebuilt("the gain's detail floor");
+        assert!(
+            built.contains("detail smooth, temporal on")
+                && built.contains("detail smooth because of the gain (asked: sharp)"),
+            "{built}"
+        );
+        put(1);
+        let (built, _) = live.rebuilt("the gain's detail floor");
+        assert!(
+            built.contains("the light path (")
+                && built.contains("detail sharp, temporal on")
+                && !built.contains("because of the gain"),
+            "{built}"
+        );
+
+        let Running {
+            mut relay, means, ..
+        } = live;
+        relay.stop().unwrap();
+        relay.close().unwrap();
+        let rebuilds = daemon.expect_line(&["live rebuilds "]);
+        assert!(rebuilds.contains(" 3 built, 0 failed"), "{rebuilds}");
+        eprintln!(
+            "G PASS the gain's detail steps, {} frames from sequence {} to {}: {rebuilds}",
+            means.len(),
+            means[0].0,
+            means[means.len() - 1].0
+        );
+    }
+
+    /// `treatment = "light"` on a stream that is not NV12 runs the full
+    /// pipeline with every setting, in place of the economy profile: the
+    /// journal says so, with the light path's reason.
+    #[test]
+    fn light_on_a_stream_that_is_not_nv12_runs_the_full_pipeline() {
+        let Some(_gpu) = intel_only() else {
+            return;
+        };
+        let device = udmabuf_device();
+        let daemon = start("gfl-bgra", &[]);
+        let mut relay = connect(&daemon);
+        let mut request = OpenStream {
+            format: PixelFormat::Bgra,
+            ..open(1280, 720)
+        };
+        request.options =
+            StreamOptions::new("treatment = \"light\"\ndetail = \"sharp\"\ndenoise = 2\n".into())
+                .unwrap();
+        let opened = relay.open_stream(request).unwrap();
+        let _ring = Ring::load(&mut relay, opened, &device);
+        relay.start().unwrap();
+        for _ in 0..20 {
+            let frame = frame(&mut relay);
+            relay.release(frame.slot).unwrap();
+        }
+        relay.stop().unwrap();
+        relay.close().unwrap();
+        let line = daemon.expect_line(&["processing: "]);
+        assert!(
+            line.contains("the full pipeline with all the settings (detail is the light path's): ")
+                && line.contains("not Bgra")
+                && !line.contains("economy"),
+            "{line}"
+        );
     }
 }
 

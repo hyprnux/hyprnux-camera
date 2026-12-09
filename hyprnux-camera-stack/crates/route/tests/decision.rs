@@ -13,10 +13,11 @@ use std::path::Path;
 use hyprnux_camera_stack_isp::{FrameControls, Front, Packing, RawLayout, ReductionMode};
 use hyprnux_camera_stack_proto::{Layout, PixelFormat, Size, StrideAlign};
 use hyprnux_camera_stack_route::{
-    controls_of, economy_controls, route, stream_layout, Choice, Route, Runs, Stream, Structure,
+    controls_of, economy_controls, economy_controls_at, follow_settings, route, stream_layout,
+    Choice, Floor, Route, Runs, Stream, Structure,
 };
 use hyprnux_camera_stack_sensor::description::SensorDescription;
-use hyprnux_camera_stack_sensor::settings::{CameraSettings, Treatment};
+use hyprnux_camera_stack_sensor::settings::{CameraSettings, Detail, Treatment};
 
 const OV08X40: &str = include_str!("../../../data/sensors/ov08x40.yaml");
 const OV02E10: &str = include_str!("../../../data/sensors/ov02e10.yaml");
@@ -65,9 +66,27 @@ fn choose(
     size: (u16, u16),
     treatment: Treatment,
 ) -> Route {
+    choose_as(
+        sensor,
+        raw,
+        (PixelFormat::Nv12, size),
+        &settings(treatment),
+        Floor::None,
+    )
+}
+
+/// The choice for a stream of `format` and size on `sensor` read as `raw`,
+/// under `settings` and the gain's `floor`.
+fn choose_as(
+    sensor: &SensorDescription,
+    raw: &RawLayout,
+    (format, size): (PixelFormat, (u16, u16)),
+    settings: &CameraSettings,
+    floor: Floor,
+) -> Route {
     let size = Size::new(size.0, size.1).unwrap();
-    let layout = Layout::linear(PixelFormat::Nv12, size, StrideAlign::DEFAULT).unwrap();
-    let structure = Structure::of(&settings(treatment), sensor);
+    let layout = Layout::linear(format, size, StrideAlign::DEFAULT).unwrap();
+    let structure = Structure::of(settings, sensor).at_floor(floor);
     let stream = Stream {
         raw,
         layout,
@@ -264,12 +283,185 @@ fn light_above_1080p_runs_the_full_pipeline() {
     assert_eq!(
         route.notes,
         [
-            "processing: treatment light, detail natural, temporal on: the full pipeline: \
-             above 1080p the full treatment runs (3840x2160); a change of the structure \
-             rebuilds the pass while the stream runs"
+            "processing: treatment light, detail natural, temporal on: the full pipeline with \
+             all the settings (detail is the light path's): above 1080p the full treatment \
+             runs (3840x2160); a change of the structure rebuilds the pass while the stream \
+             runs"
         ]
     );
     assert!(!route.runs.economy());
     // All the settings act: the full pipeline's controls, not the profile's.
     assert_eq!(route.controls(&light), controls_of(&light));
+}
+
+/// `light` on a stream that is not NV12 (the light path and its economy
+/// profile are NV12's): the full pipeline with all the settings, as before
+/// the economy profile: the person's `denoise`, `sharpness`, `reduction` and
+/// `site-pattern`, whatever the size and the sensor, and the line says so.
+#[test]
+fn light_on_a_stream_that_is_not_nv12_runs_the_full_pipeline_with_the_settings() {
+    let big = vec![(640, 480), (1280, 720), (1920, 1080), (3840, 2160)];
+    for (name, text, stride, sizes) in [
+        ("ov08x40", OV08X40, Some(4864), big),
+        ("ov02e10", OV02E10, None, vec![(1280, 720)]),
+        ("hi556", HI556, None, vec![(1280, 720)]),
+    ] {
+        let sensor = sensor(&format!("{name}.yaml"), text);
+        let raw = packed(&sensor, stride);
+        let light = settings(Treatment::Light);
+        for format in [PixelFormat::Bgra, PixelFormat::P010, PixelFormat::Yuy2] {
+            for &size in &sizes {
+                let why = format!("{name} {format:?} {size:?}");
+                let route = choose_as(&sensor, &raw, (format, size), &light, Floor::None);
+                assert_eq!(route.choice(), Choice::Full, "{why}");
+                assert!(route.light.is_none() && !route.runs.economy(), "{why}");
+                assert!(route.refusal.is_some(), "{why}");
+                assert_eq!(route.controls(&light), controls_of(&light), "{why}");
+                assert!(
+                    route.notes[0].contains(
+                        "the full pipeline with all the settings (detail is the light path's): "
+                    ),
+                    "{why}: {}",
+                    route.notes[0]
+                );
+                assert!(!route.notes[0].contains("economy"), "{why}");
+                // The gain's floor is for the light path and the economy
+                // profile: nothing changes here.
+                let floored = choose_as(&sensor, &raw, (format, size), &light, Floor::Smooth);
+                assert_eq!(floored.runs, route.runs, "{why}");
+                assert_eq!(floored.notes, route.notes, "{why}");
+            }
+        }
+    }
+}
+
+/// The gain's floor raises the light path's detail: the plan is the one of
+/// the detail in force, so a step is a different pass; smooth never moves
+/// and the line says what the gain imposed.
+#[test]
+fn the_gain_floor_raises_the_detail_of_the_light_path() {
+    let ov08x40 = sensor("ov08x40.yaml", OV08X40);
+    let raw = packed(&ov08x40, Some(4864));
+    let nv12 = (PixelFormat::Nv12, (1920, 1080));
+    let kernels = |detail: Detail, floor: Floor| {
+        let settings = CameraSettings {
+            treatment: Treatment::Light,
+            detail,
+            ..CameraSettings::default()
+        };
+        let route = choose_as(&ov08x40, &raw, nv12, &settings, floor);
+        assert_eq!(route.choice(), Choice::Light);
+        (
+            route.light.as_ref().unwrap().kernels(),
+            route.notes[0].clone(),
+        )
+    };
+    let (natural, natural_line) = kernels(Detail::Natural, Floor::None);
+    let (smooth, smooth_line) = kernels(Detail::Smooth, Floor::None);
+    let (sharp, sharp_line) = kernels(Detail::Sharp, Floor::None);
+    assert!(natural != smooth && natural != sharp && smooth != sharp);
+    // No floor: the person's detail, the line as before.
+    assert!(!natural_line.contains("the gain"), "{natural_line}");
+    assert!(
+        smooth_line.contains("detail smooth, temporal on"),
+        "{smooth_line}"
+    );
+    assert!(
+        sharp_line.contains("detail sharp, temporal on"),
+        "{sharp_line}"
+    );
+    for detail in [Detail::Auto, Detail::Natural, Detail::Sharp] {
+        // Smooth from a gain of 8: the smooth plan, whatever was asked.
+        let (up, line) = kernels(detail, Floor::Smooth);
+        assert_eq!(up, smooth, "{detail:?}");
+        assert!(line.starts_with("processing: treatment light, detail smooth, temporal on: "));
+        assert!(
+            line.contains("detail smooth because of the gain (asked: "),
+            "{line}"
+        );
+    }
+    // Natural from a gain of 4: sharp is raised, natural and auto stay.
+    let (raised, line) = kernels(Detail::Sharp, Floor::Natural);
+    assert_eq!(raised, natural);
+    assert!(
+        line.contains("detail natural because of the gain (asked: sharp)"),
+        "{line}"
+    );
+    for detail in [Detail::Auto, Detail::Natural] {
+        let (held, line) = kernels(detail, Floor::Natural);
+        assert_eq!(held, natural, "{detail:?}");
+        assert!(!line.contains("the gain"), "{line}");
+    }
+    // Smooth never moves.
+    for floor in [Floor::None, Floor::Natural, Floor::Smooth] {
+        let (held, line) = kernels(Detail::Smooth, floor);
+        assert_eq!(held, smooth, "{floor:?}");
+        assert!(!line.contains("the gain"), "{line}");
+    }
+    // The same floor, the same pass: the structure change that does not
+    // change the kernels is no rebuild (`Runs` is equal).
+    let settings = settings(Treatment::Light);
+    let at = |floor| choose_as(&ov08x40, &raw, nv12, &settings, floor).runs;
+    assert_eq!(at(Floor::None), at(Floor::None));
+    assert_ne!(at(Floor::None), at(Floor::Smooth));
+    assert_eq!(at(Floor::None), at(Floor::Natural));
+}
+
+/// The economy profile (an NV12 stream the light path refuses) follows the
+/// floor through its frame controls, not its pass: the pass is the same,
+/// and the line says what the gain imposed.
+#[test]
+fn the_gain_floor_raises_the_detail_of_the_economy_profile() {
+    let ov02e10 = sensor("ov02e10.yaml", OV02E10);
+    let raw = packed(&ov02e10, None);
+    let size = (PixelFormat::Nv12, (1280, 720));
+    let sharp = CameraSettings {
+        treatment: Treatment::Light,
+        detail: Detail::Sharp,
+        ..CameraSettings::default()
+    };
+    let flat = choose_as(&ov02e10, &raw, size, &sharp, Floor::None);
+    let smooth = choose_as(&ov02e10, &raw, size, &sharp, Floor::Smooth);
+    assert_eq!(flat.choice(), Choice::Economy);
+    assert_eq!(smooth.choice(), Choice::Economy);
+    assert_eq!(flat.runs, smooth.runs);
+    assert!(
+        flat.notes[0].contains("detail sharp, temporal on"),
+        "{}",
+        flat.notes[0]
+    );
+    assert!(
+        smooth.notes[0].contains("detail smooth because of the gain (asked: sharp)"),
+        "{}",
+        smooth.notes[0]
+    );
+    // The frame carries the detail in force.
+    let frame = smooth.frame_at(&sharp, 9.0, Floor::Smooth);
+    assert_eq!(frame.controls, economy_controls_at(&sharp, Floor::Smooth));
+    assert_eq!(frame.controls.denoise, 1.0);
+    assert_eq!(
+        flat.frame_at(&sharp, 1.0, Floor::None).controls,
+        economy_controls(&sharp)
+    );
+    // The economy profile's σ is the ISP's default, whatever the gain.
+    assert_eq!((frame.luma_sigma, frame.chroma_sigma), (1.2, 1.2));
+}
+
+/// The full pipeline's frame follows the gain (`Route::frame_at`): the
+/// shipped settings are today's frame at a low gain, wider σ and a harder
+/// blend at the sensor's highest.
+#[test]
+fn the_full_pipeline_frame_follows_the_gain() {
+    let ov08x40 = sensor("ov08x40.yaml", OV08X40);
+    let raw = packed(&ov08x40, Some(4864));
+    let balanced = settings(Treatment::Balanced);
+    let route = choose(&ov08x40, &raw, (1920, 1080), Treatment::Balanced);
+    let low = route.frame_at(&balanced, 1.0, Floor::None);
+    assert_eq!(low.controls, FrameControls::default());
+    assert_eq!((low.luma_sigma, low.chroma_sigma), (1.2, 1.2));
+    assert_eq!(route.frame_at(&balanced, 2.0, Floor::Smooth), low);
+    let high = route.frame_at(&balanced, 15.5, Floor::None);
+    assert_eq!(high, follow_settings(&balanced, 15.5));
+    assert_eq!((high.luma_sigma, high.chroma_sigma), (1.6, 2.0));
+    assert_eq!(high.controls.temporal_strength, 1.5);
 }

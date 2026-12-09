@@ -7,12 +7,13 @@
 //! (bytesperline: 4864 on the IPU6, the padding never read), any pitch of
 //! at least the line on a 4-byte step. Any other stream runs the full
 //! pipeline, with one note ([`LightPlan::new`]); never a failure. Under
-//! `treatment = "light"` that pipeline runs as the economy profile
-//! ([`hyprnux_camera_stack_route::economy_controls`]): the light path's stages (the
-//! temporal blend, one detail, no vibrance, the automatic reduction) by
-//! the full pipeline's kernels, on every stream up to 1080p. Above 1080p
-//! (the sensor's full image, 3852x2176, and its reduction to 3840x2160)
-//! the full treatment always runs, with all the settings
+//! `treatment = "light"` an NV12 stream the light path refuses runs as the
+//! economy profile ([`hyprnux_camera_stack_route::economy_controls`]): the
+//! light path's stages (the temporal blend, one detail, no vibrance, the
+//! automatic reduction) by the full pipeline's kernels, up to 1080p. A
+//! stream that is not NV12, or above 1080p (the sensor's full image,
+//! 3852x2176, and its reduction to 3840x2160), runs the full treatment
+//! with all the settings
 //! ([`hyprnux_camera_stack_route::above_ceiling`]). The plan itself
 //! ([`LightPlan`]) is made on the CPU by the route crate; this file runs it.
 //!
@@ -23,6 +24,10 @@
 //! one seeds the history). `detail` picks the one spatial stage: `natural`
 //! none, `smooth` the full pipeline's S7 spatial denoise at the frame's
 //! noise (N), `sharp` the 3x3 luma unsharp mask (H); `auto` is natural.
+//! The gain raises the person's choice, never lowers it: natural from a
+//! gain of 4, smooth from 8, by steps a few frames long
+//! ([`hyprnux_camera_stack_route::floor_for`]); a step rebuilds the pass
+//! live, like a change of `detail`.
 //!
 //! The frames go to the relay's imported buffers (written, never read
 //! back); the temporal blend reads the pass's private history

@@ -60,6 +60,14 @@ impl FrameNoise {
         self.model.for_gain(total)
     }
 
+    /// The analogue gain (1.0 = the unity code) a frame of total gain
+    /// `total` had: [`FrameNoise::at_total`]'s inverse, which is the gain
+    /// the smoothing follows ([`crate::follow_gain`]) when the digital gain
+    /// is the driver's default.
+    pub fn analogue_of(&self, total: f32) -> f32 {
+        total / self.digital
+    }
+
     /// The model at its highest measured gain: the dynamic defect test's
     /// thresholds, a stream table built once.
     pub fn highest(&self) -> NoiseAtGain {
@@ -103,5 +111,18 @@ mod tests {
         assert_eq!(unity.gain, 2.5);
         assert!(unity.a < noise.highest().a / 15.0);
         assert!(noise.at(4.0).a > unity.a && noise.at(4.0).b > unity.b);
+    }
+
+    /// The analogue gain of a total gain is [`FrameNoise::at`]'s input back.
+    #[test]
+    fn the_analogue_gain_is_the_total_gain_without_the_held_digital_gain() {
+        let noise = FrameNoise::ov08x40();
+        for analogue in [1.0_f32, 4.0, 8.0, 15.5] {
+            let total = noise.at(analogue).gain;
+            assert!(
+                (noise.analogue_of(total) - analogue).abs() < 1e-4,
+                "{analogue}"
+            );
+        }
     }
 }

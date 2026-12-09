@@ -21,12 +21,13 @@
 //!   denoise, temporal and its strength, words of the frame's parameter
 //!   block, so a change applies on the next frame.
 //! - The economy profile's controls ([`economy_controls`]): under
-//!   `treatment = "light"`, on a stream the light path does not serve, the
-//!   full pipeline runs the light path's stages, so the controls come from
-//!   `temporal` and `detail` only. Both are the route crate's, which makes
-//!   the choice of the path on the CPU; this file re-exports them and reads
-//!   neither the light path nor the rebuild (the golden test includes it by
-//!   path).
+//!   `treatment = "light"`, on an NV12 stream the light path does not serve,
+//!   the full pipeline runs the light path's stages, so the controls come
+//!   from `temporal` and `detail` only (`detail` raised by the gain's
+//!   floor: the route crate's `economy_controls_at`). Both are the route
+//!   crate's, which makes the choice of the path on the CPU; this file
+//!   re-exports the first and reads neither the light path nor the rebuild
+//!   (the golden test includes it by path).
 
 use hyprnux_camera_stack_isp::{Lift, Look, ToneCurve, Transfer};
 use hyprnux_camera_stack_sensor::settings::{CameraSettings, EvenLight};

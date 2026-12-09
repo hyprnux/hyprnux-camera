@@ -1964,9 +1964,14 @@ where
                 // W1.
                 if let Some(reread) = self.reload.take() {
                     if let Some((structure, what)) = self.reload_settings(reread, live) {
+                        let structure = structure.at_floor(path.floor_asked());
                         rebuild_live(path, builder, &structure, &what, live, (scope, preparing));
                     }
                 }
+                // The detail floor the gain imposes, when it moved since the
+                // last W1: for the light path a structure change like a
+                // change of `detail`.
+                rebuild::follow_gain(path, builder, live, (scope, preparing));
                 build_prepared(path, builder, live, (scope, preparing));
                 for &(slot, done) in &captured {
                     counters.captured += 1;

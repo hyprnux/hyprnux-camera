@@ -829,7 +829,7 @@ fn check(what: &'static str, value: f32, ok: impl Fn(f32) -> bool) -> Result<(),
     }
 }
 
-fn spatial_weights(sigma: f32) -> [f32; SPATIAL_TAPS] {
+pub(crate) fn spatial_weights(sigma: f32) -> [f32; SPATIAL_TAPS] {
     let mut w = [0.0f32; SPATIAL_TAPS];
     let s2 = 2.0 * f64::from(sigma) * f64::from(sigma);
     for (i, v) in w.iter_mut().enumerate() {
@@ -1186,6 +1186,28 @@ mod tests {
             StreamTables::new(&layout, &p, c),
             Err(StreamError::Period(0))
         ));
+    }
+
+    /// The spatial weights `IspPass::set_spatial` writes are the ones the
+    /// tables are built with: the default σ of 1.2 gives the original
+    /// table, a σ of 1.2 reached as 12 tenths included, and a wider σ gives
+    /// a wider, still symmetric kernel with the centre tap at one.
+    #[test]
+    fn the_spatial_weights_follow_their_sigma() {
+        let (_, t) = tables(1920, 1080);
+        assert_eq!(t.config.spatial.luma_sigma, 1.2);
+        assert_eq!(t.luma_weights, spatial_weights(1.2));
+        assert_eq!(t.chroma_weights, spatial_weights(1.2));
+        let tenths = 12.0f32 / 10.0;
+        assert_eq!(tenths.to_bits(), 1.2f32.to_bits());
+        assert_eq!(spatial_weights(tenths), t.luma_weights);
+        let wide = spatial_weights(1.6);
+        assert_eq!(wide[SPATIAL_TAPS / 2], 1.0);
+        for (i, &w) in wide.iter().enumerate() {
+            assert_eq!(w, wide[SPATIAL_TAPS - 1 - i], "tap {i}");
+            assert!(w >= t.luma_weights[i], "tap {i}");
+        }
+        assert!(wide[0] > t.luma_weights[0]);
     }
 
     #[test]

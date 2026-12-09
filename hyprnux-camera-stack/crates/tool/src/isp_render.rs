@@ -133,7 +133,7 @@ use hyprnux_camera_stack_isp::{
     SlotComparison, StatsSlot, StreamConfig, ToneCurve, Variant as IspVariant,
     OV08X40_DIGITAL_GAIN,
 };
-use hyprnux_camera_stack_route::LightPlan;
+use hyprnux_camera_stack_route::{FrameNoise, LightPlan};
 use hyprnux_camera_stack_sensor::config::SHIPPED_DIR;
 use hyprnux_camera_stack_sensor::settings::CameraSettings;
 use hyprnux_camera_stack_synth as gen;
@@ -2376,7 +2376,15 @@ fn render(config: &RenderConfig, loaded: Loaded) -> Result<RenderReport> {
                 .iter()
                 .find(|c| c.name == loaded.layout.case())
                 .context("no case for the frames' layout")?;
-            Some(Daemon::for_render(config, &case.layout, size)?)
+            // The smoothing follows the frames' gain as the daemon's does:
+            // the sidecar's total gain over the digital gain the stack holds.
+            let analogue = FrameNoise::ov08x40().analogue_of(colour.gain as f32);
+            Some(Daemon::for_render(
+                config,
+                &case.layout,
+                size,
+                f64::from(analogue),
+            )?)
         }
         None => None,
     };
@@ -2407,9 +2415,10 @@ fn render(config: &RenderConfig, loaded: Loaded) -> Result<RenderReport> {
     let tone = ToneCurve::of_look(lift, &look, stream.colorimetry.transfer);
     let mut frame = config.look.frame_params(colour.frame_params());
     if let Some(d) = &daemon {
-        // The frame controls the daemon's frames carry (the economy
-        // profile's, or the settings').
-        frame.controls = d.route.controls(&d.settings);
+        // The frame controls the daemon's frames carry at this gain (the
+        // economy profile's at the detail the gain leaves, or the
+        // settings' with the smoothing that follows the gain).
+        frame.controls = d.followed.controls;
     }
     let tone_facts = ToneFacts::new(&config.look, lift, auto);
     let instance = VulkanInstance::new()?;
@@ -2456,7 +2465,7 @@ fn render(config: &RenderConfig, loaded: Loaded) -> Result<RenderReport> {
                 pattern: daemon.as_ref().map_or(config.pattern, Daemon::pattern),
                 daemon: daemon.as_ref().map(|d| DaemonFull {
                     plan: &d.route.shape.plan,
-                    config: &d.route.shape.config,
+                    config: &d.config,
                     noise: &d.route.noise,
                     thresholds: &d.route.thresholds,
                 }),

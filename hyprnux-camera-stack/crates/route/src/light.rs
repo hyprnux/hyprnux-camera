@@ -10,12 +10,13 @@
 //! (bytesperline: 4864 on the IPU6, the padding never read), any pitch of
 //! at least the line on a 4-byte step. Any other stream runs the full
 //! pipeline, with one note ([`LightPlan::new`]); never a failure. Under
-//! `treatment = "light"` that pipeline runs as the economy profile
-//! ([`crate::economy_controls`]): the light path's stages (the temporal
-//! blend, one detail, no vibrance, the automatic reduction) by the full
-//! pipeline's kernels, on every stream up to 1080p. Above 1080p (the
-//! sensor's full image, 3852x2176, and its reduction to 3840x2160) the full
-//! treatment always runs, with all the settings
+//! `treatment = "light"` an NV12 stream that pipeline runs as the economy
+//! profile ([`crate::economy_controls`]): the light path's stages (the
+//! temporal blend, one detail, no vibrance, the automatic reduction) by the
+//! full pipeline's kernels, up to 1080p. A stream that is not NV12 (the
+//! light path and its economy profile are NV12's: a BGRA stream, say) and
+//! one above 1080p (the sensor's full image, 3852x2176, and its reduction
+//! to 3840x2160) run the full treatment with all the settings
 //! ([`above_ceiling`]).
 //!
 //! This module decides and renders nothing: [`LightPlan`] is the plan
@@ -28,7 +29,10 @@
 //! with the previous output, from the stream's second frame on (the first
 //! one seeds the history). `detail` picks the one spatial stage: `natural`
 //! none, `smooth` the full pipeline's S7 spatial denoise at the frame's
-//! noise (N), `sharp` the 3x3 luma unsharp mask (H); `auto` is natural.
+//! noise (N), `sharp` the 3x3 luma unsharp mask (H); `auto` is natural. The
+//! plan is made for the detail in force: the person's, raised by the gain
+//! ([`crate::Floor`]: natural from a gain of 4, smooth from 8), so a rise of
+//! the gain is a live change of `detail` and builds the pass again.
 //!
 //! Each frame's variant is picked here ([`LightPlan::index`]), counted from
 //! the pass's own first frame: a pass built while the stream runs
@@ -229,12 +233,17 @@ impl LightPlan {
 
 /// The journal line of a stream's processing: what runs it and why.
 /// `economy`: the full pipeline runs it as the economy profile (the light
-/// path refused the stream, `why` says why; [`crate::route`]).
+/// path refused an NV12 stream, `why` says why; [`crate::route`]). Any
+/// other stream the light path refuses runs the full pipeline with all the
+/// settings. `processing` carries the detail in force; `imposed` is the
+/// detail the person asked for when the gain raised it
+/// ([`crate::effective_detail`]), which the line says.
 pub fn processing_line(
     processing: Processing,
     light: Option<&LightPlan>,
     why: Option<&str>,
     economy: bool,
+    imposed: Option<Detail>,
 ) -> String {
     let path = match (processing.treatment, light, why) {
         (Treatment::Light, Some(plan), _) => format!("the light path ({})", plan.line()),
@@ -242,14 +251,21 @@ pub fn processing_line(
             format!("the full pipeline as the economy profile: {why}")
         }
         (Treatment::Light, None, Some(why)) => {
-            format!("the full pipeline: {why}")
+            format!("the full pipeline with all the settings (detail is the light path's): {why}")
         }
         (Treatment::Light, None, None) => "the full pipeline".to_owned(),
         (Treatment::Balanced, _, _) => "the full pipeline (detail is the light path's)".to_owned(),
     };
+    let gain = imposed.map_or_else(String::new, |asked| {
+        format!(
+            "; detail {} because of the gain (asked: {})",
+            processing.detail.word(),
+            asked.word()
+        )
+    });
     format!(
-        "processing: {processing}: {path}; a change of the structure rebuilds the pass while \
-         the stream runs"
+        "processing: {processing}: {path}{gain}; a change of the structure rebuilds the pass \
+         while the stream runs"
     )
 }
 
@@ -337,10 +353,11 @@ mod tests {
                 )
             );
             assert_eq!(
-                processing_line(processing, None, Some(&why), false),
+                processing_line(processing, None, Some(&why), false, None),
                 format!(
-                    "processing: {processing}: the full pipeline: {why}; a change of the \
-                     structure rebuilds the pass while the stream runs"
+                    "processing: {processing}: the full pipeline with all the settings (detail \
+                     is the light path's): {why}; a change of the structure rebuilds the pass \
+                     while the stream runs"
                 )
             );
         }
@@ -360,7 +377,7 @@ mod tests {
         // profile, with the plan's own reason.
         let why = LightPlan::new(processing, &packed, layout((640, 480)), true).unwrap_err();
         assert_eq!(
-            processing_line(processing, None, Some(&why), true),
+            processing_line(processing, None, Some(&why), true, None),
             format!(
                 "processing: {processing}: the full pipeline as the economy profile: {why}; a \
                  change of the structure rebuilds the pass while the stream runs"
@@ -369,15 +386,36 @@ mod tests {
         assert!(why.contains("640x480"), "{why}");
         // The light path serves the stream: it is named, not the economy.
         let plan = LightPlan::new(processing, &packed, layout((1280, 720)), true).unwrap();
-        let served = processing_line(processing, Some(&plan), None, false);
+        let served = processing_line(processing, Some(&plan), None, false, None);
         assert!(served.contains("the light path"), "{served}");
         assert!(!served.contains("economy"), "{served}");
+        assert!(!served.contains("the gain"), "{served}");
         // Balanced is the full pipeline with every setting.
         let balanced = Processing {
             treatment: Treatment::Balanced,
             ..processing
         };
-        assert!(!processing_line(balanced, None, None, false).contains("economy"));
+        assert!(!processing_line(balanced, None, None, false, None).contains("economy"));
+        // A detail the gain raised is said, with the one asked, on the light
+        // path and on the economy profile.
+        let smooth = Processing {
+            detail: Detail::Smooth,
+            ..processing
+        };
+        let plan = LightPlan::new(smooth, &packed, layout((1280, 720)), true).unwrap();
+        for line in [
+            processing_line(smooth, Some(&plan), None, false, Some(Detail::Natural)),
+            processing_line(smooth, None, Some(&why), true, Some(Detail::Natural)),
+        ] {
+            assert!(
+                line.starts_with("processing: treatment light, detail smooth"),
+                "{line}"
+            );
+            assert!(
+                line.contains("detail smooth because of the gain (asked: natural)"),
+                "{line}"
+            );
+        }
         // The ceiling's rule: above 1080p in either direction.
         assert!(!above_ceiling(1920, 1080));
         assert!(!above_ceiling(640, 480));

@@ -15,11 +15,15 @@
 //! another noise point scales the model ([`FrameNoise::of_point`], both
 //! paths), the quad field tunes the full pipeline's ([`QuadPath`]).
 //!
-//! `treatment = "light"` on a stream the light path does not serve, up to
-//! 1080p, plans the economy profile ([`hyprnux_camera_stack_route::runs_economy`]): the full pipeline
-//! with the light path's stages ([`super::look::economy_controls`]) and the
-//! automatic reduction, `reduction` ignored. Above 1080p the full treatment
-//! runs with all the settings.
+//! `treatment = "light"` on an NV12 stream the light path does not serve, up
+//! to 1080p, plans the economy profile
+//! ([`hyprnux_camera_stack_route::runs_economy`]): the full pipeline with
+//! the light path's stages ([`super::look::economy_controls`]) and the
+//! automatic reduction, `reduction` ignored. A stream that is not NV12, or
+//! above 1080p, runs the full treatment with all the settings. Under the
+//! light path and the economy profile, `detail` is raised by the gain
+//! ([`follow_gain`]); the full pipeline's smoothing follows the gain per
+//! frame, with no rebuild.
 //!
 //! The choice of the path, the layout, the noise and the journal's notes
 //! are made on the CPU by the route crate ([`route`], called by
@@ -66,13 +70,16 @@ use hyprnux_camera_stack_isp::{
     SensorConfig, SensorTables, RING_SLOTS,
 };
 use hyprnux_camera_stack_proto::Layout;
-use hyprnux_camera_stack_route::{route, IspShape, LightPlan, Stream};
+use hyprnux_camera_stack_route::{effective_detail, route, IspShape, LightPlan, Stream};
 pub use hyprnux_camera_stack_route::{Runs, Structure};
 use hyprnux_camera_stack_sensor::description::SensorDescription;
+use hyprnux_camera_stack_sensor::settings::Treatment;
 
+use super::frame::FramePath;
 use super::light::{Engine, LightPass, LightPipelines};
 use super::noise::FrameNoise;
 use super::quad::QuadPath;
+use super::Live;
 
 /// A structure planned for the stream: the CPU's part, no GPU work.
 pub struct Planned {
@@ -233,6 +240,59 @@ impl<'p, 'd> Builder<'p, 'd> {
             name,
             allocations: self.device.ledger().owned_live.saturating_sub(live_before),
         })
+    }
+}
+
+/// At a W1: the detail floor the gain imposes moved since the planner was
+/// last asked (the loops hold it a few frames before it moves).
+/// Under `treatment = "light"` the new floor is a structure change like a
+/// change of `detail`: the light path's pass is rebuilt live
+/// ([`super::rebuild_live`]), one journal line with the pass's processing
+/// line, which names the detail and says the gain imposes it. The economy
+/// profile has no pass to rebuild (its frames carry the detail in
+/// [`super::loops::Tuning::economy`]): the line alone. The full pipeline
+/// ignores the floor (its smoothing follows the gain by value, per frame);
+/// a floor that leaves the detail in force as it is builds nothing.
+pub(super) fn follow_gain<'s, 'p, 'd: 's>(
+    path: &mut FramePath<'p, 'd>,
+    builder: &Builder<'p, 'd>,
+    live: &mut Live,
+    (scope, preparing): (&'s Scope<'s, '_>, &mut Option<Preparing<'s>>),
+) {
+    let floor = live.loops.floor();
+    let before = path.floor_asked();
+    if floor == before {
+        return;
+    }
+    path.ask_floor(floor);
+    let structure =
+        Structure::of(&live.in_force.effective.settings, &live.in_force.sensor).at_floor(floor);
+    let processing = structure.processing;
+    if processing.treatment != Treatment::Light
+        || effective_detail(processing.detail, before) == effective_detail(processing.detail, floor)
+    {
+        return;
+    }
+    match builder.plan(&structure) {
+        // Not the light path, not the economy profile: the full treatment
+        // runs with the settings, whatever the floor.
+        Ok(planned) if planned.light.is_none() && !planned.runs.economy() => {}
+        Ok(planned) if planned.runs.economy() => {
+            let line = planned.notes.first().map_or("", String::as_str);
+            note!(
+                "camera stream {}: the gain moved the detail floor; the economy profile follows \
+                 from the next frame; {line}",
+                live.number
+            );
+        }
+        _ => super::rebuild_live(
+            path,
+            builder,
+            &structure,
+            &["the gain's detail floor"],
+            live,
+            (scope, preparing),
+        ),
     }
 }
 

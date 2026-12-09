@@ -336,11 +336,12 @@ fn plain(value: Value) -> String {
 /// field) and the value is not the default's: a `detail` under `balanced`
 /// (the light path's, TREATMENT.md step 7); under `light`, a `reduction`
 /// or one of `temporal-strength`, `denoise`, `sharpness` and `vibrance`
-/// (the light path and the economy profile run their own; only above
-/// 1080p, where the full treatment runs with all the settings, are they
-/// applied); a `site-pattern` on a sensor with no field, or under `light`;
-/// `highlights` and `even-light` where the exposure loop is not `auto` or
-/// the other one is off; `flicker` and `slow-in-dark` with a manual
+/// (the light path and the economy profile run their own; the full
+/// treatment, which runs with all the settings above 1080p and on a stream
+/// that is not NV12, applies them, a fact the line does not know: it is
+/// made from the settings, not from the stream); a `site-pattern` on a
+/// sensor with no field, or under `light`; `highlights` and `even-light`
+/// where the exposure loop is not `auto` or the other one is off; `flicker` and `slow-in-dark` with a manual
 /// exposure; `temporal-strength` with `temporal` off. One exception to the
 /// default rule: `even-light` is named when `highlights` is off, since the
 /// choice was made on `highlights`. Then [`NOT_APPLIED_YET`] with their

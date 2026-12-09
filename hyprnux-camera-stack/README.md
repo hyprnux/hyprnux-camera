@@ -417,13 +417,24 @@ hides them. At 1920x1080, on a sensor whose file declares a site pattern,
 the light path reduces each 4x4 block of the sensor with equal weights per
 colour, which averages that pattern out without a stage of its own. The
 light path serves 1280x720 and 1920x1080 in NV12; any
-other stream, or a per-sensor black level other than 64, runs the economy
-profile, with a journal line: the full processing with the light path's
-stages (noise over time, one `detail` step, no vibrance, the automatic
-reduction, the sensor pattern always corrected). Above 1080p (the sensor's
-full image, 3852x2176, and its reduction to 3840x2160) the balanced
-processing always runs, with every setting, and the page says so under the
-choice.
+other NV12 stream, or a per-sensor black level other than 64, runs the
+economy profile, with a journal line: the full processing with the light
+path's stages (noise over time, one `detail` step, no vibrance, the
+automatic reduction, the sensor pattern always corrected). Above 1080p (the
+sensor's full image, 3852x2176, and its reduction to 3840x2160), and for a
+stream in another format than NV12, the balanced processing always runs,
+with every setting, and the page says so under the choice.
+
+The gain moves the smoothing. Under `"light"` (the light path and the
+economy profile) it raises `detail`, never lowers it: `"sharp"` becomes
+`"natural"` from a gain of 4 and every choice becomes `"smooth"` from a
+gain of 8, by steps (a few images at the new level before it takes, a
+release at 0.8 of each threshold), each step one live rebuild and one
+journal line that says the gain imposes the detail. Under `"balanced"` the
+smoothing follows the gain by value, with no rebuild: from a gain of 2 to
+the sensor's highest, the spatial reach of `denoise` grows, and
+`temporal-strength` grows by up to half (never above 2). At `denoise = 1`,
+a gain of 2 or less gives the image it gave before.
 
 ## The provider
 

@@ -34,9 +34,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
-use hyprnux_camera_stack_isp::{Packing, RawLayout};
+use hyprnux_camera_stack_isp::{Packing, RawLayout, StreamConfig};
 use hyprnux_camera_stack_proto::{Layout, PixelFormat, Size, StrideAlign};
-use hyprnux_camera_stack_route::{mode_word, route, stream_layout, Route, Runs, Stream, Structure};
+use hyprnux_camera_stack_route::{
+    floor_for, mode_word, route, stream_layout, Floor, Followed, Route, Runs, Stream, Structure,
+};
 use hyprnux_camera_stack_sensor::config::SHIPPED_DIR;
 use hyprnux_camera_stack_sensor::description::SensorDescription;
 use hyprnux_camera_stack_sensor::settings::{CameraSettings, Treatment as Preset};
@@ -224,18 +226,29 @@ fn stream_size(size: RenderSize) -> (u16, u16) {
 }
 
 /// The route `settings` take on `sensor`, for an NV12 stream of `size` read
-/// from `raw`: the daemon's own choice.
+/// from `raw`: the daemon's own choice, with no floor from the gain.
 pub fn plan(
     settings: &CameraSettings,
     sensor: &SensorDescription,
     raw: &RawLayout,
     size: RenderSize,
 ) -> Result<Route> {
+    plan_at(settings, sensor, raw, size, Floor::None)
+}
+
+/// [`plan`] under the detail `floor` the gain imposes.
+pub fn plan_at(
+    settings: &CameraSettings,
+    sensor: &SensorDescription,
+    raw: &RawLayout,
+    size: RenderSize,
+    floor: Floor,
+) -> Result<Route> {
     let (w, h) = stream_size(size);
     let size = Size::new(w, h).map_err(|e| anyhow!("the stream size {w}x{h}: {e}"))?;
     let layout = Layout::linear(PixelFormat::Nv12, size, StrideAlign::DEFAULT)
         .map_err(|e| anyhow!("the stream layout: {e}"))?;
-    let structure = Structure::of(settings, sensor);
+    let structure = Structure::of(settings, sensor).at_floor(floor);
     let stream = Stream {
         raw,
         layout,
@@ -280,12 +293,13 @@ pub struct RouteFacts {
 }
 
 impl RouteFacts {
-    /// The facts of `route` under `settings`.
-    pub fn of(route: &Route, settings: &CameraSettings) -> RouteFacts {
+    /// The facts of `route`, its frames' controls the `followed` ones
+    /// ([`Daemon::followed`]).
+    pub fn of(route: &Route, followed: &Followed) -> RouteFacts {
         let (reduction, front, controls) = match &route.light {
             Some(plan) => (plan.reduce.label().to_owned(), "none".to_owned(), None),
             None => {
-                let c = route.controls(settings);
+                let c = followed.controls;
                 (
                     mode_word(route.mode()).to_owned(),
                     route.shape.front_name(),
@@ -324,38 +338,79 @@ pub struct Daemon {
     pub route: Route,
     pub settings: CameraSettings,
     pub facts: RouteFacts,
+    /// The gain of the frames (1.0 = the unity analogue code, times the
+    /// digital gain over the driver's default): the daemon's
+    /// `Tuning::analogue_gain`, which the smoothing follows.
+    pub gain: f64,
+    /// The detail floor the gain imposes in steady state ([`floor_for`]).
+    pub floor: Floor,
+    /// What a frame of the path carries at that gain: the daemon's own
+    /// function ([`Route::frame_at`]).
+    pub followed: Followed,
+    /// The route's stream configuration, with the spatial σ the gain gives
+    /// (the daemon writes them in the pass's tables by `set_spatial`).
+    pub config: StreamConfig,
 }
 
 impl Daemon {
     /// The daemon's route for `settings` on `sensor`, for a stream of `size`
-    /// read from `raw`.
+    /// read from `raw`, at the lowest gain: nothing follows it.
     pub fn new(
         settings: &CameraSettings,
         sensor: &SensorDescription,
         raw: &RawLayout,
         size: RenderSize,
     ) -> Result<Daemon> {
-        let route = plan(settings, sensor, raw, size)?;
-        let facts = RouteFacts::of(&route, settings);
+        Daemon::new_at(settings, sensor, raw, size, 1.0)
+    }
+
+    /// [`Daemon::new`] for frames of `gain` (see [`Daemon::gain`]): the
+    /// floor a stream that stays at that gain settles at, and the frame
+    /// the daemon would carry, so a render does not look cleaner than the
+    /// stream.
+    pub fn new_at(
+        settings: &CameraSettings,
+        sensor: &SensorDescription,
+        raw: &RawLayout,
+        size: RenderSize,
+        gain: f64,
+    ) -> Result<Daemon> {
+        let floor = floor_for(gain, Floor::None);
+        let route = plan_at(settings, sensor, raw, size, floor)?;
+        let followed = route.frame_at(settings, gain, floor);
+        let facts = RouteFacts::of(&route, &followed);
+        let mut config = route.shape.config.clone();
+        config.spatial.luma_sigma = followed.luma_sigma;
+        config.spatial.chroma_sigma = followed.chroma_sigma;
         Ok(Daemon {
             route,
             settings: *settings,
             facts,
+            gain,
+            floor,
+            followed,
+            config,
         })
     }
 
     /// The route of a render: the OV08X40's description, `raw` the layout
-    /// of the frames fed.
-    pub fn for_render(config: &RenderConfig, raw: &RawLayout, size: RenderSize) -> Result<Daemon> {
+    /// of the frames fed, `gain` their analogue gain over unity.
+    pub fn for_render(
+        config: &RenderConfig,
+        raw: &RawLayout,
+        size: RenderSize,
+        gain: f64,
+    ) -> Result<Daemon> {
         let resolved = config
             .settings
             .as_ref()
             .context("--daemon-path has no settings")?;
-        Daemon::new(
+        Daemon::new_at(
             &resolved.settings,
             &sensor_file(RENDERED_SENSOR)?,
             raw,
             size,
+            gain,
         )
     }
 

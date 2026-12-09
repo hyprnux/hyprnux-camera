@@ -535,9 +535,11 @@ pub enum FlickerMode {
 /// pipeline offered as a choice) joins only once it shows a gain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Treatment {
-    /// The light path where it serves the stream, else the economy profile
-    /// (the full pipeline with the light path's stages), up to 1080p; above
-    /// it the full treatment with all the settings.
+    /// The light path where it serves the stream, else, on an NV12 stream
+    /// up to 1080p, the economy profile (the full pipeline with the light
+    /// path's stages); any other stream (not NV12, or above 1080p) runs the
+    /// full treatment with all the settings. The gain raises `detail` on
+    /// the light path and the economy profile.
     Light,
     /// The full pipeline, with its spatial denoise.
     #[default]

@@ -100,7 +100,8 @@ use crate::sensor_pass::{
 use crate::spec;
 use crate::stats::{SlotError, SlotHeader, SlotShape, StatsSlot, HEADER_WORDS};
 use crate::stream::{
-    AxisWeights, OutputNoise, StreamConfig, StreamTables, Transfer, LUT_ENTRIES, SPATIAL_TAPS,
+    spatial_weights, AxisWeights, OutputNoise, StreamConfig, StreamTables, Transfer, LUT_ENTRIES,
+    SPATIAL_TAPS,
 };
 use crate::tables::{DefectMap, FoldTables, GainGrid, NoiseAtGain, DEFAULT_GRID_NODES};
 use crate::tone::ToneCurve;
@@ -940,6 +941,9 @@ struct IspSlot {
     /// The slot's tone table is older than the pass's
     /// ([`IspPass::set_tone`]): [`IspPass::prepare`] writes it.
     tone_stale: bool,
+    /// The slot's spatial weights are older than the pass's
+    /// ([`IspPass::set_spatial`]): [`IspPass::prepare`] writes them.
+    spatial_stale: bool,
 }
 
 /// The CFA positions word: where R, Gr, Gb and B sit (the CPU
@@ -1253,6 +1257,7 @@ impl<'p, 'd> IspPass<'p, 'd> {
                 pending: false,
                 bound: false,
                 tone_stale: false,
+                spatial_stale: false,
             });
         }
         let cells = (w / 2, h / 2);
@@ -1823,6 +1828,7 @@ impl<'p, 'd> IspPass<'p, 'd> {
         let state = self.slot_mut(slot)?;
         state.tables_grid = Some((grid.id(), grid.nodes_x(), grid.nodes_y()));
         state.tone_stale = false;
+        state.spatial_stale = false;
         Ok(())
     }
 
@@ -1909,6 +1915,63 @@ impl<'p, 'd> IspPass<'p, 'd> {
         Ok(true)
     }
 
+    /// Takes `luma_sigma` and `chroma_sigma` (the spatial σ of S7's two
+    /// filters, in pixels) as the spatial weights of the frames prepared
+    /// from now on, like [`IspPass::set_tone`]: between frames, a slot's two
+    /// 25-word tables are written by its next [`IspPass::prepare`], and only
+    /// when a σ changed. `Ok(false)` when both are the ones in force. The
+    /// caller rounds the values (to a tenth of a pixel), so a gain that
+    /// drifts does not rewrite the tables at every frame.
+    pub fn set_spatial(
+        &mut self,
+        luma_sigma: f32,
+        chroma_sigma: f32,
+    ) -> Result<bool, IspPassError> {
+        for sigma in [luma_sigma, chroma_sigma] {
+            if !(sigma.is_finite() && sigma > 0.0) {
+                return Err(IspPassError::Limit(format!(
+                    "a spatial sigma of {sigma} (finite and above 0 wanted)"
+                )));
+            }
+        }
+        let held = &mut self.tables.config.spatial;
+        if held.luma_sigma == luma_sigma && held.chroma_sigma == chroma_sigma {
+            return Ok(false);
+        }
+        held.luma_sigma = luma_sigma;
+        held.chroma_sigma = chroma_sigma;
+        self.tables.luma_weights = spatial_weights(luma_sigma);
+        self.tables.chroma_weights = spatial_weights(chroma_sigma);
+        // The two tables sit side by side (`luma_at`, then 25 words).
+        let at = self.lut_at + LUT_ENTRIES;
+        let words = f32_words(&self.tables.luma_weights)
+            .into_iter()
+            .chain(f32_words(&self.tables.chroma_weights));
+        for (word, v) in self.tables_words[at..at + 2 * SPATIAL_TAPS]
+            .iter_mut()
+            .zip(words)
+        {
+            *word = v;
+        }
+        for slot in &mut self.slots {
+            slot.spatial_stale = true;
+        }
+        Ok(true)
+    }
+
+    /// The spatial σ of S7's luma and chroma filters in force
+    /// ([`IspPass::set_spatial`]).
+    pub fn spatial_sigmas(&self) -> (f32, f32) {
+        let held = &self.tables.config.spatial;
+        (held.luma_sigma, held.chroma_sigma)
+    }
+
+    /// The spatial weight tables in force: the luma filter's, then the
+    /// chroma filter's.
+    pub fn spatial_tables(&self) -> (&[f32; SPATIAL_TAPS], &[f32; SPATIAL_TAPS]) {
+        (&self.tables.luma_weights, &self.tables.chroma_weights)
+    }
+
     /// Writes `slot`'s parameter block and statistics header for `frame`
     /// and returns S6's decision. `corrupt` is the frame's flag when known
     /// before the pass (a secondary stream, from the primary's statistics);
@@ -1937,6 +2000,13 @@ impl<'p, 'd> IspPass<'p, 'd> {
             self.pass
                 .write(s.tables, at, &self.tables_words[at..at + LUT_ENTRIES])?;
             self.slot_mut(slot)?.tone_stale = false;
+        }
+        let s = self.slot(slot)?;
+        if s.spatial_stale {
+            let at = self.lut_at + LUT_ENTRIES;
+            self.pass
+                .write(s.tables, at, &self.tables_words[at..at + 2 * SPATIAL_TAPS])?;
+            self.slot_mut(slot)?.spatial_stale = false;
         }
         let s = self.slot(slot)?;
         let config = &self.tables.config;

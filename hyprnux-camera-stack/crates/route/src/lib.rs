@@ -9,12 +9,18 @@
 //!   1280x720 or 1920x1080 from the OV08X40's packed lines);
 //! - the **economy profile** ([`Runs::Full`] with `economy`):
 //!   `treatment = "light"`, the light path refuses the stream, and the
-//!   stream is up to 1080p ([`runs_economy`]): the full pipeline with the
-//!   light path's stages ([`economy_controls`]) and the automatic
+//!   stream is NV12 up to 1080p ([`runs_economy`]): the full pipeline with
+//!   the light path's stages ([`economy_controls`]) and the automatic
 //!   reduction;
 //! - the **full pipeline** ([`Runs::Full`]): `treatment = "balanced"`, or
-//!   `light` above 1080p ([`above_ceiling`]), with all the settings
-//!   ([`controls_of`]).
+//!   `light` on a stream that is not NV12 (the light path and its economy
+//!   profile are NV12's) or is above 1080p ([`above_ceiling`]), with all
+//!   the settings ([`controls_of`]; the gain widens its smoothing,
+//!   [`follow_gain`]).
+//!
+//! Under the light path and the economy profile the gain raises `detail`
+//! ([`Floor`]): the structure carries the floor ([`Structure::floor`]), so
+//! the plan is the one of the detail in force.
 //!
 //! [`route`] is the one entry: it takes the structure a stream is built on
 //! ([`Structure`]) and what the stream gives ([`Stream`]), and returns the
@@ -39,11 +45,14 @@ pub mod noise;
 pub mod shape;
 
 use hyprnux_camera_stack_isp::{DefectThresholds, FrameControls, Front, RawLayout, ReductionMode};
-use hyprnux_camera_stack_proto::Layout;
+use hyprnux_camera_stack_proto::{Layout, PixelFormat};
 use hyprnux_camera_stack_sensor::description::{Noise, QuadField, SensorDescription};
 use hyprnux_camera_stack_sensor::settings::{CameraSettings, Processing, Reduction, Treatment};
 
-pub use controls::{controls_of, economy_controls};
+pub use controls::{
+    controls_of, economy_controls, economy_controls_at, effective_detail, floor_for, follow_gain,
+    follow_settings, Floor, FloorTrack, Followed,
+};
 pub use layout::{raw_layout, stream_layout};
 pub use light::{above_ceiling, processing_line, LightPlan};
 pub use noise::FrameNoise;
@@ -59,16 +68,28 @@ pub struct Structure {
     /// The sensor file with the per-sensor levels' values: the black
     /// level, the noise point, the quad field.
     pub sensor: SensorDescription,
+    /// What the gain imposes on `detail` under `treatment = "light"`: the
+    /// detail the pass runs is the processing's raised to it
+    /// ([`effective_detail`]). The stream's loop holds it
+    /// ([`FloorTrack`]); a structure from the settings has none.
+    pub floor: Floor,
 }
 
 impl Structure {
-    /// The structure `settings` ask for on `sensor`.
+    /// The structure `settings` ask for on `sensor`, with no floor.
     pub fn of(settings: &CameraSettings, sensor: &SensorDescription) -> Structure {
         Structure {
             processing: settings.processing(),
             reduction: settings.reduction,
             sensor: sensor.clone(),
+            floor: Floor::None,
         }
+    }
+
+    /// The same structure under `floor`.
+    pub fn at_floor(mut self, floor: Floor) -> Structure {
+        self.floor = floor;
+        self
     }
 }
 
@@ -96,9 +117,9 @@ pub enum Runs {
         noise: Noise,
         /// The sensor file's quad field.
         quad: Option<QuadField>,
-        /// The economy profile: `treatment = "light"` on a stream the
-        /// light path does not serve, up to 1080p ([`runs_economy`]). The
-        /// frames carry its controls ([`economy_controls`]) and the
+        /// The economy profile: `treatment = "light"` on an NV12 stream
+        /// the light path does not serve, up to 1080p ([`runs_economy`]).
+        /// The frames carry its controls ([`economy_controls_at`]) and the
         /// pattern of the sensor is on.
         economy: bool,
     },
@@ -113,10 +134,20 @@ impl Runs {
 
 /// Whether the full pipeline runs a stream as the economy profile: the
 /// processing is `light`, the light path does not serve the stream
-/// (`light_serves`), and the stream (`w` x `h`) is not above 1080p, where
-/// the full treatment runs with all the settings.
-pub fn runs_economy(treatment: Treatment, light_serves: bool, (w, h): (u16, u16)) -> bool {
-    treatment == Treatment::Light && !light_serves && !above_ceiling(w, h)
+/// (`light_serves`), the stream is NV12 (the light path and its profile
+/// are NV12's: any other format runs the full pipeline with all the
+/// settings) and the stream (`w` x `h`) is not above 1080p, where the full
+/// treatment runs with all the settings too.
+pub fn runs_economy(
+    treatment: Treatment,
+    light_serves: bool,
+    format: PixelFormat,
+    (w, h): (u16, u16),
+) -> bool {
+    treatment == Treatment::Light
+        && !light_serves
+        && format == PixelFormat::Nv12
+        && !above_ceiling(w, h)
 }
 
 /// What a stream gives the choice: the capture's raw layout, the relay's
@@ -209,8 +240,9 @@ impl Route {
 
     /// The frame's controls of the path under `settings`: the economy
     /// profile's own ([`economy_controls`]) while the path is that
-    /// profile, the settings' ([`controls_of`]) else. The light path's
-    /// kernels read `temporal` and `detail` only, through its plan.
+    /// profile, the settings' ([`controls_of`]) else; the gain does not
+    /// move them (see [`Route::frame_at`]). The light path's kernels read
+    /// `temporal` and `detail` only, through its plan.
     pub fn controls(&self, settings: &CameraSettings) -> FrameControls {
         if self.runs.economy() {
             economy_controls(settings)
@@ -218,21 +250,50 @@ impl Route {
             controls_of(settings)
         }
     }
+
+    /// The frame's controls and S7's spatial σ of the path at `gain` (the
+    /// daemon's `Tuning::analogue_gain`: the analogue gain over unity times
+    /// the digital gain over the driver's default) under `settings`: the
+    /// economy profile's own at the detail `floor` leaves
+    /// ([`economy_controls_at`], the default σ), the full pipeline's with
+    /// the smoothing that follows the gain ([`follow_settings`]). The one
+    /// function the daemon and the offline tool evaluate per frame.
+    pub fn frame_at(&self, settings: &CameraSettings, gain: f64, floor: Floor) -> Followed {
+        if self.runs.economy() {
+            let sigma = follow_gain(&FrameControls::default(), 0.0);
+            Followed {
+                controls: economy_controls_at(settings, floor),
+                ..sigma
+            }
+        } else {
+            follow_settings(settings, gain)
+        }
+    }
 }
 
 /// The path `structure` asks for on `stream`, planned on the CPU.
 ///
 /// The light path when the processing asks for it and serves the stream;
-/// else the full pipeline, with one note (never a refusal). Under `light`
-/// and up to 1080p that pipeline is the economy profile: the light path's
-/// stages by the full pipeline's kernels, the reduction automatic (the
-/// user's `reduction` is ignored). An error is a stream the ISP cannot
-/// plan.
+/// else the full pipeline, with one note (never a refusal). Under `light`,
+/// on an NV12 stream up to 1080p, that pipeline is the economy profile: the
+/// light path's stages by the full pipeline's kernels, the reduction
+/// automatic (the user's `reduction` is ignored). On any other stream under
+/// `light` it is the full pipeline with all the settings. The detail of the
+/// light path and of the economy profile is the processing's raised to the
+/// structure's floor ([`effective_detail`]). An error is a stream the ISP
+/// cannot plan.
 pub fn route(structure: &Structure, stream: &Stream<'_>) -> Result<Route, String> {
     // A level the ISP refuses keeps the shipped file's, with a note: a
     // sensor file never stops the camera.
     let (raw, black_note) = raw_layout(stream.raw, &structure.sensor, stream.shipped);
-    let processing = structure.processing;
+    let asked = structure.processing;
+    let processing = match asked.treatment {
+        Treatment::Light => Processing {
+            detail: effective_detail(asked.detail, structure.floor),
+            ..asked
+        },
+        Treatment::Balanced => asked,
+    };
     let (light, why) = match processing.treatment {
         Treatment::Light => match LightPlan::new(
             processing,
@@ -249,6 +310,7 @@ pub fn route(structure: &Structure, stream: &Stream<'_>) -> Result<Route, String
     let economy = runs_economy(
         processing.treatment,
         light.is_some(),
+        stream.layout.format(),
         (size.width(), size.height()),
     );
     let reduction = if economy {
@@ -277,11 +339,21 @@ pub fn route(structure: &Structure, stream: &Stream<'_>) -> Result<Route, String
         DefectThresholds::DEFAULT_T0_DN,
     )
     .map_err(|e| e.to_string())?;
+    // The detail the gain imposes only reads on the paths that have a detail
+    // stage: the full pipeline keeps the settings' own.
+    let chosen = asked.detail.resolve(Treatment::Light);
+    let imposed = (light.is_some() || economy) && processing.detail != chosen;
+    let shown = if light.is_some() || economy {
+        processing
+    } else {
+        asked
+    };
     let mut notes = vec![processing_line(
-        processing,
+        shown,
         light.as_ref(),
         why.as_deref(),
         economy,
+        imposed.then_some(chosen),
     )];
     notes.extend(black_note);
     notes.extend(noise_note);
@@ -450,19 +522,15 @@ mod tests {
         let rule = |raw: &RawLayout, format, size: (u16, u16), treatment| {
             let refused = LightPlan::new(processing(treatment), raw, layout_of(format, size), true);
             let served = refused.is_ok();
-            (served, runs_economy(treatment, served, size))
+            (served, runs_economy(treatment, served, format, size))
         };
         let nv12 = PixelFormat::Nv12;
-        // Every way the light path refuses a stream up to 1080p (the size,
-        // the format, the raw lines' packing, the black level): the
-        // economy profile.
+        // Every way the light path refuses an NV12 stream up to 1080p (the
+        // size, the raw lines' packing, the black level): the economy
+        // profile.
         let refusals = [
             (&packed, nv12, (640, 480)),
             (&packed, nv12, (1920, 1088)),
-            (&packed, PixelFormat::I420, (1280, 720)),
-            (&packed, PixelFormat::Yuy2, (1920, 1080)),
-            (&packed, PixelFormat::Bgra, (1280, 720)),
-            (&packed, PixelFormat::P010, (1920, 1080)),
             (&unpacked, nv12, (1280, 720)),
             (&unpacked, nv12, (1920, 1080)),
             (&darker, nv12, (1280, 720)),
@@ -480,6 +548,25 @@ mod tests {
                 !rule(raw, format, size, Treatment::Balanced).1,
                 "{format:?} {size:?}"
             );
+        }
+        // Any other format is the full pipeline with all the settings,
+        // whatever the size and the raw lines: no economy.
+        let others = [
+            PixelFormat::I420,
+            PixelFormat::Yuy2,
+            PixelFormat::Bgra,
+            PixelFormat::P010,
+        ];
+        for format in others {
+            for raw in [&packed, &unpacked, &darker] {
+                for size in [(640, 480), (1280, 720), (1920, 1080), (3840, 2160)] {
+                    assert_eq!(
+                        rule(raw, format, size, Treatment::Light),
+                        (false, false),
+                        "{format:?} {size:?}"
+                    );
+                }
+            }
         }
         // Above 1080p: the full treatment with all the settings.
         for size in [(3840, 2160), (3852, 2176), (1928, 1088)] {

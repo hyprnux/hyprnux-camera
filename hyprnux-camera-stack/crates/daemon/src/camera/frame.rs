@@ -48,11 +48,11 @@ use hyprnux_camera_stack_isp::cpu::{
 };
 use hyprnux_camera_stack_isp::{
     DefectMap, DefectThresholds, FoldTables, FrameControls, FrameParams, Front, GainGrid,
-    GpuDefects, HistogramBins, Lift, NoiseAtGain, OutputLayout, RawLayout, SensorConfig, StatsSlot,
-    ToneCurve, RING_SLOTS,
+    GpuDefects, HistogramBins, Lift, NoiseAtGain, OutputLayout, RawLayout, SensorConfig,
+    SpatialConfig, StatsSlot, ToneCurve, RING_SLOTS,
 };
 use hyprnux_camera_stack_proto::{FrameFlags, FrameReady};
-use hyprnux_camera_stack_route::IspShape;
+use hyprnux_camera_stack_route::{follow_gain, Floor, Followed, IspShape};
 use hyprnux_camera_stack_uapi::{monotonic_ns, store_fence, DmaBuf, MappedMemfd};
 
 use super::lanes::{fill_staging, CaptureLane, OutputRing};
@@ -192,6 +192,9 @@ pub struct Snapshot {
     /// The tone table the frame ran with (`None`: the stream's own), which
     /// the CPU lane takes too: the look's, with its headroom and squeeze.
     pub tone: Option<ToneCurve>,
+    /// S7's spatial σ the frame ran with, luma and chroma (the gain moves
+    /// them, [`follow_gain`]), which the CPU lane takes too.
+    pub spatial: (f32, f32),
 }
 
 /// The per-frame state of one stream.
@@ -252,6 +255,9 @@ pub struct FramePath<'p, 'd> {
     generation: u32,
     /// The pass that took over last, until its first frame is submitted.
     fresh: Option<String>,
+    /// The detail floor the planner was last asked for: what the gain
+    /// imposes on the light path's detail ([`super::rebuild::follow_gain`]).
+    floor_asked: Floor,
 }
 
 impl<'p, 'd> FramePath<'p, 'd> {
@@ -291,6 +297,7 @@ impl<'p, 'd> FramePath<'p, 'd> {
             next: None,
             generation: 0,
             fresh: None,
+            floor_asked: Floor::None,
         }
     }
 
@@ -310,12 +317,37 @@ impl<'p, 'd> FramePath<'p, 'd> {
         &self.runs
     }
 
-    /// The controls the next frame carries: the economy profile's while
-    /// the running pass is that profile, the settings' else. The choice
+    /// What the next frame carries: the economy profile's controls while
+    /// the running pass is that profile, the settings' else, with the
+    /// smoothing that follows the gain ([`followed_for`]). The choice
     /// follows the pass in force, so a rebuild's hand-over changes it at
     /// the frame where the pass changes, never before or after.
-    fn frame_controls(&self) -> FrameControls {
-        controls_for(&self.tuning, self.runs.economy())
+    fn followed(&self) -> Followed {
+        followed_for(&self.tuning, self.runs.economy())
+    }
+
+    /// Puts the spatial σ of `followed` in the full pipeline's tables (the
+    /// light path has none): written to a slot by its next `prepare`, and
+    /// only when the rounded value moved.
+    fn set_spatial(&mut self, followed: &Followed) -> Result<(), String> {
+        match self.pass.full_mut() {
+            Some(pass) => pass
+                .set_spatial(followed.luma_sigma, followed.chroma_sigma)
+                .map(|_| ())
+                .map_err(|e| format!("spatial weights: {e}")),
+            None => Ok(()),
+        }
+    }
+
+    /// The detail floor last asked of the planner for this stream
+    /// ([`super::rebuild::follow_gain`]); a stream starts with none.
+    pub const fn floor_asked(&self) -> Floor {
+        self.floor_asked
+    }
+
+    /// Notes the floor a plan was just asked for.
+    pub fn ask_floor(&mut self, floor: Floor) {
+        self.floor_asked = floor;
     }
 
     /// What the pass waiting for the frame boundary runs, if any.
@@ -439,12 +471,15 @@ impl<'p, 'd> FramePath<'p, 'd> {
             self.pass
                 .bind_output(pass_slot, &outputs[run % outputs.len()])
                 .map_err(|e| format!("warm-up bind output: {e}"))?;
+            let followed = self.followed();
+            self.set_spatial(&followed)
+                .map_err(|e| format!("warm-up: {e}"))?;
             let params = FrameParams {
                 frame_index: run as u32,
                 white_balance: self.tuning.white_balance,
                 digital_gain: self.tuning.digital_gain,
                 ccm: self.tuning.ccm,
-                controls: self.frame_controls(),
+                controls: followed.controls,
                 ..FrameParams::default()
             };
             self.pass
@@ -631,6 +666,10 @@ impl<'p, 'd> FramePath<'p, 'd> {
             .map_err(|e| format!("bind output: {e}"))?;
         // The settings' look: a change makes the table below once.
         self.look.set_look(self.tuning.look);
+        // The gain's smoothing: S7's spatial σ before the slot is prepared,
+        // the controls below with it.
+        let followed = self.followed();
+        self.set_spatial(&followed)?;
         let params = FrameParams {
             frame_index: self.frame_index,
             timestamp_ns: done.timestamp_ns,
@@ -639,8 +678,9 @@ impl<'p, 'd> FramePath<'p, 'd> {
             ccm: self.look.colour(self.tuning.ccm),
             // Vibrance, sharpness, denoise, temporal and its strength:
             // words of this frame's block, in force from this frame on;
-            // the economy profile's own while the pass is that profile.
-            controls: self.frame_controls(),
+            // the economy profile's own while the pass is that profile,
+            // the settings' with the gain followed else.
+            controls: followed.controls,
             ..FrameParams::default()
         };
         // The 3A's lift and the look (with the strong even light's
@@ -673,6 +713,7 @@ impl<'p, 'd> FramePath<'p, 'd> {
                 snapshot.noise = noise;
                 snapshot.grid = self.quad.as_ref().map(|q| q.grid().clone());
                 snapshot.tone.clone_from(&self.tone);
+                snapshot.spatial = (followed.luma_sigma, followed.chroma_sigma);
             }
         }
         if let Some(saver) = self.raw_save.as_mut().filter(|_| save) {
@@ -832,6 +873,10 @@ impl<'p, 'd> FramePath<'p, 'd> {
             sequence: done.sequence,
             grid: None,
             tone: None,
+            spatial: {
+                let sigma = SpatialConfig::default();
+                (sigma.luma_sigma, sigma.chroma_sigma)
+            },
         });
     }
 
@@ -1154,12 +1199,10 @@ pub fn judge(
             ),
         ),
     };
-    let mut lane = match L2Lane::new(
-        *raw,
-        shape.plan.clone(),
-        shape.config.clone(),
-        REFERENCE_THREADS,
-    ) {
+    // The spatial σ the first frame ran with (the gain moves them).
+    let mut config = shape.config.clone();
+    (config.spatial.luma_sigma, config.spatial.chroma_sigma) = snapshot.spatial;
+    let mut lane = match L2Lane::new(*raw, shape.plan.clone(), config, REFERENCE_THREADS) {
         Ok(lane) => lane,
         Err(error) => return fail(format!("the CPU lane: {error}")),
     };
@@ -1203,6 +1246,24 @@ fn controls_for(tuning: &Tuning, economy: bool) -> FrameControls {
         tuning.economy
     } else {
         tuning.controls
+    }
+}
+
+/// What a frame under `tuning` carries: the controls of [`controls_for`],
+/// and S7's spatial σ. The economy profile's frame is its own, at the ISP's
+/// default σ (its detail follows the gain by steps, in `tuning.economy`);
+/// the full pipeline's follows the gain the frame landed at
+/// ([`follow_gain`], `tuning.analogue_gain`): the one function the offline
+/// tool evaluates too.
+fn followed_for(tuning: &Tuning, economy: bool) -> Followed {
+    let controls = controls_for(tuning, economy);
+    if economy {
+        Followed {
+            controls,
+            ..follow_gain(&FrameControls::default(), 0.0)
+        }
+    } else {
+        follow_gain(&controls, f64::from(tuning.analogue_gain))
     }
 }
 
@@ -1255,6 +1316,46 @@ mod tests {
         assert!(!site_pattern_for(&tuning(false), false));
         assert_eq!(controls_for(&tuning(false), false), settings);
         assert_ne!(economy, settings);
+    }
+
+    /// The economy profile's frame is its own, at the ISP's default
+    /// spatial σ at every gain; the full pipeline's is the settings' as
+    /// they are at a gain of 2 or less, and smoother at the sensor's
+    /// highest gain.
+    #[test]
+    fn the_frame_follows_the_gain_outside_the_economy_profile() {
+        let settings = FrameControls {
+            sharpness: 3.0,
+            ..FrameControls::default()
+        };
+        let economy = FrameControls {
+            denoise: 0.0,
+            ..FrameControls::default()
+        };
+        let at = |analogue_gain: f32| Tuning {
+            analogue_gain,
+            controls: settings,
+            economy,
+            ..Tuning::default()
+        };
+        let default = SpatialConfig::default();
+        let default = (default.luma_sigma.to_bits(), default.chroma_sigma.to_bits());
+        let sigmas = |frame: &Followed| (frame.luma_sigma.to_bits(), frame.chroma_sigma.to_bits());
+        for gain in [1.0, 15.5] {
+            let frame = followed_for(&at(gain), true);
+            assert_eq!(frame.controls, economy, "economy at {gain}");
+            assert_eq!(sigmas(&frame), default, "economy at {gain}");
+        }
+        let calm = followed_for(&at(2.0), false);
+        assert_eq!(calm.controls, settings);
+        assert_eq!(sigmas(&calm), default);
+        let dim = followed_for(&at(15.5), false);
+        assert_eq!(
+            dim.controls.sharpness.to_bits(),
+            settings.sharpness.to_bits()
+        );
+        assert!(f32::from_bits(sigmas(&dim).0) > f32::from_bits(default.0));
+        assert!(f32::from_bits(sigmas(&dim).1) > f32::from_bits(default.1));
     }
 
     /// Above 1080p a stream takes the frame on the GPU, the waiting queue
