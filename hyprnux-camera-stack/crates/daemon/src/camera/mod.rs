@@ -1983,9 +1983,13 @@ where
             bins: HistogramBins::default(),
             host_state: self.options.check_exact,
         };
-        // A device recreated builds the pass the settings in force ask for.
+        // A device recreated builds the pass the settings in force ask for, at
+        // the detail floor the gain holds: the loops outlive the device, and
+        // the new path would else start at the user's detail and rebuild.
+        let floor = live.loops.floor();
         let structure = structure.unwrap_or_else(|| {
             rebuild::Structure::of(&live.in_force.effective.settings, &live.in_force.sensor)
+                .at_floor(floor)
         });
         // Each frame's noise fit follows its gain; the dynamic defect
         // thresholds stay a stream table at the highest measured gain. The
@@ -2011,6 +2015,7 @@ where
             output_bytes: planned.shape.tables.output.size(),
         };
         let mut path = FramePath::new(built, shared);
+        path.ask_floor(floor);
         #[cfg(feature = "fake-camera")]
         if let Some(knob) = self.options.slow_gpu {
             match slow::Delay::new(knob) {
