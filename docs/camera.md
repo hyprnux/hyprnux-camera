@@ -56,7 +56,7 @@ Your laptop has the OV08X40 behind the CVS if `lsusb` lists the bridge chip as `
 | `hyprnux-camera-tuning` | The settings every IPU6 laptop shares: the browser settings below, a rule that hides the raw IPU6 entries, and a rule that lets only the system talk to the camera chips directly (through their I2C bus) |
 | `hyprnux-camera-relay` | A second **Hyprnux Camera**, a virtual camera for the apps that open the camera device themselves, such as Discord and guvcview. It only films while an app uses it. See [Apps that read the camera device](#apps-that-read-the-camera-device) |
 
-A Hyprnux installation does this by itself: the [hardware droplets](#the-hardware-droplets) install these packages at the first boots. To install them by hand, for example on an Arch you set up yourself, first [add the Hyprnux repository](install.md#add-the-hyprnux-repository), then update the whole system, because a partial update is not supported, then install:
+A Hyprnux installation does this by itself: the [hardware droplets](#the-hardware-droplets) install these packages at the first boots. To install them by hand, for example on an Arch you set up yourself, first [add the Hyprnux repository](https://docs.hyprnux.org/guides/install/#add-the-hyprnux-repository), then update the whole system, because a partial update is not supported, then install:
 
 ```bash
 sudo pacman -Syu
@@ -69,7 +69,7 @@ Then restart the computer. The restart is needed: the drivers load at boot, and 
 
 The two corrected drivers are built for 7.3 kernels only, and only for a kernel whose headers are installed. On a kernel of another series, or without its headers, DKMS builds nothing and the kernel's own drivers load, with the light off, until Hyprnux updates `hyprnux-camera-dkms` for that series or the headers are installed. The fallback kernel of the installation image, `linux-lts`, has no headers and no corrected drivers either: the camera, and above all the infrared camera, is for the `linux` 7.3 kernel. When no installed kernel is of series 7.3, `hyprnux-camera-dkms` and `hyprnux-camera-ir-dkms` say so at each install and update.
 
-With Secure Boot on, the kernel may refuse these DKMS drivers: they are signed with a key that nothing enrols. Keep Secure Boot off for now, see [Secure Boot](secure-boot.md).
+With Secure Boot on, the kernel may refuse these DKMS drivers: they are signed with a key that nothing enrols. Keep Secure Boot off for now, see [Secure Boot](https://docs.hyprnux.org/guides/secure-boot/).
 
 #### On the other IPU6 laptops
 
@@ -118,9 +118,9 @@ Once their packages are installed, `camera-ov08x40-cvs` and `camera-hm1092-ir` c
 
 Some IPU6 laptops also have an infrared camera, with a Himax HM1092 sensor. Linux 7.3 has no driver for it, so `camera-hm1092-ir` installs one, rebuilt by DKMS for each 7.3 kernel. Face authentication reads this camera.
 
-`face-ipu6-hm1092` installs face authentication on the same laptops: Gaze, and its settings for this camera. It is a droplet of its own, so that the infrared driver never waits for Gaze, and so that you can turn face authentication off and keep the driver. It does not turn face authentication on: it stays off until you turn it on. Face authentication is your choice. To turn it on, open the **Face** page of Settings and turn on « Face recognition »; you then add your face there and turn on « Unlock the screen ». Without the Settings app, face recognition stays off. The password always stays valid. The steps, and how to remove it, are in [Face droplet](../components/hyprnux-droplet/droplets/face-ipu6-hm1092/README.md).
+`face-ipu6-hm1092` installs face authentication on the same laptops: Gaze, and its settings for this camera. It is a droplet of its own, so that the infrared driver never waits for Gaze, and so that you can turn face authentication off and keep the driver. It does not turn face authentication on: it stays off until you turn it on. Face authentication is your choice. To turn it on, open the **Face** page of Settings and turn on « Face recognition »; you then add your face there and turn on « Unlock the screen ». Without the Settings app, face recognition stays off. The password always stays valid. The steps, and how to remove it, are in [Face droplet](https://github.com/hyprnux/hyprnux-droplet/blob/main/droplets/face-ipu6-hm1092/README.md).
 
-To install it by hand, with the [Hyprnux repository added](install.md#add-the-hyprnux-repository), after `sudo pacman -Syu`, and with a 7.3 kernel (the driver exists for no other):
+To install it by hand, with the [Hyprnux repository added](https://docs.hyprnux.org/guides/install/#add-the-hyprnux-repository), after `sudo pacman -Syu`, and with a 7.3 kernel (the driver exists for no other):
 
 ```bash
 sudo pacman -S hyprnux-camera-ir-dkms hyprnux-gaze hyprnux-gaze-profile-ipu6-hm1092
@@ -128,7 +128,7 @@ sudo pacman -S hyprnux-camera-ir-dkms hyprnux-gaze hyprnux-gaze-profile-ipu6-hm1
 
 Restart the computer, then turn on « Face recognition » on the **Face** page of Settings and add your face. `hyprnux-camera-ir-dkms` brings the headers with it.
 
-On a Hyprnux installation, the hardware droplets are applied by themselves at the first boots, once the first-boot assistant is done: a service updates the system, then applies each droplet that matches the laptop. A computer that did not go through the assistant (an Arch you installed yourself) never runs it: an administrator applies them with `sudo hyprnux-droplet install`, once the [Hyprnux repository is added](install.md#add-the-hyprnux-repository) and after `sudo pacman -Syu`, then restarts. A plain `install` goes on after a droplet that fails: the droplets after it are still applied, one that needs the failed droplet is skipped and named in the output, and the exit code is 20 only when every droplet that failed has no kernel of series 7.3 (see above), 1 otherwise. Apply a droplet alone with `sudo hyprnux-droplet install --only <name>`. Restart the computer once they are applied: the drivers and the virtual camera load at boot.
+On a Hyprnux installation, the hardware droplets are applied by themselves at the first boots, once the first-boot assistant is done: a service updates the system, then applies each droplet that matches the laptop. A computer that did not go through the assistant (an Arch you installed yourself) never runs it: an administrator applies them with `sudo hyprnux-droplet install`, once the [Hyprnux repository is added](https://docs.hyprnux.org/guides/install/#add-the-hyprnux-repository) and after `sudo pacman -Syu`, then restarts. A plain `install` goes on after a droplet that fails: the droplets after it are still applied, one that needs the failed droplet is skipped and named in the output, and the exit code is 20 only when every droplet that failed has no kernel of series 7.3 (see above), 1 otherwise. Apply a droplet alone with `sudo hyprnux-droplet install --only <name>`. Restart the computer once they are applied: the drivers and the virtual camera load at boot.
 
 A droplet that is already applied at another version than the one the system ships is brought to the shipped one (an upgrade, or a return to it when the shipped one is older): the next `sudo hyprnux-droplet install` or `upgrade` does it, and so does the first-boot service while its `firstboot-done` marker is not written. A computer whose marker is already written does not get it by itself: run `sudo hyprnux-droplet upgrade` (or `install`), then restart the computer. A laptop that applied `camera-ov08x40-cvs` version 2 (before the camera stack and the virtual camera were in it), or version 6 with no 7.3 kernel (applied then without the drivers, with the light off), is moved that way; with no 7.3 kernel installed the move stops before pacman (exit 20) and the laptop keeps what it has until one is. By hand, as an administrator, the same move is:
 
@@ -139,7 +139,7 @@ sudo hyprnux-droplet install --only camera-ov08x40-cvs
 
 then restart the computer. `disable` removes the packages that droplet installed and only those, so the kernel's own drivers come back until the second command installs the packages again.
 
-Turning a droplet off removes the packages it installed, and only those: a camera package you installed yourself stays. Removing `hyprnux-camera-dkms` puts the kernel's own drivers back. The steps for administrators are in [Camera droplet](../components/hyprnux-droplet/droplets/camera-ov08x40-cvs/README.md).
+Turning a droplet off removes the packages it installed, and only those: a camera package you installed yourself stays. Removing `hyprnux-camera-dkms` puts the kernel's own drivers back. The steps for administrators are in [Camera droplet](https://github.com/hyprnux/hyprnux-droplet/blob/main/droplets/camera-ov08x40-cvs/README.md).
 
 #### Apps that read the camera device
 

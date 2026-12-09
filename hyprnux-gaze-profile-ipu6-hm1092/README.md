@@ -14,7 +14,7 @@ The manual route, as root, in one line:
 
     pacman -U hyprnux-gaze-*.pkg.tar.zst hyprnux-gaze-profile-ipu6-hm1092-*.pkg.tar.zst && systemctl enable --now gazed.service
 
-From the repository, `pacman -Syu` first, then `hyprnux-camera-ir-dkms` before the two packages: see [Built-in camera](../../docs/camera.md#the-infrared-camera-and-face-authentication).
+From the repository, `pacman -Syu` first, then `hyprnux-camera-ir-dkms` before the two packages: see [Built-in camera](../docs/camera.md#the-infrared-camera-and-face-authentication).
 
 Date: 2026-11-16.
 
