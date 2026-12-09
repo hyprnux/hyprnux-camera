@@ -2535,6 +2535,23 @@ mod fake {
         (fds, maps, threads, rss)
     }
 
+    /// What each open descriptor of the daemon points at (`number=target`).
+    fn fd_targets(pid: u32) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return Vec::new();
+        };
+        let mut targets: Vec<String> = entries
+            .filter_map(Result::ok)
+            .map(|entry| {
+                let target = std::fs::read_link(entry.path())
+                    .map_or_else(|error| error.to_string(), |path| path.display().to_string());
+                format!("{}={target}", entry.file_name().to_string_lossy())
+            })
+            .collect();
+        targets.sort();
+        targets
+    }
+
     /// The light path's lifecycle (TREATMENT.md step 7, D:418): 50 starts
     /// and stops at 1280x720 with the private history, on one relay, after
     /// 50 of the full pipeline for comparison; after the last the daemon
@@ -2697,7 +2714,8 @@ mod fake {
     /// One stream at 1280x720 whose structure the relay switches every
     /// `every` frames over `count` frames ([`Structure::next`]): its
     /// FrameReady, each frame's mean luma by sequence, the daemon's lines
-    /// up to the stream's rebuild line, the switches sent (key, the last
+    /// up to the relay's departure (its rebuild line comes before), the
+    /// switches sent (key, the last
     /// sequence before it), the daemon's VmRSS (KiB) at each and the outputs
     /// the daemon skipped. With `strict`, any output skipped fails the
     /// stream; without, they are only counted.
@@ -2770,6 +2788,10 @@ mod fake {
         }
         relay.close().unwrap();
         lines.extend(lines_until(daemon, &["live rebuilds "]));
+        // The relay leaves, and the daemon says so once its socket is closed:
+        // what the caller reads of the daemon's descriptors is then settled.
+        drop(relay);
+        lines.extend(lines_until(daemon, &[" left: "]));
         (frames, means, lines, sent, rss, status.outputs_skipped)
     }
 
@@ -2956,12 +2978,16 @@ mod fake {
             .cloned()
             .unwrap_or_default();
         let kept_held = |h: &(usize, usize, usize, u64)| (h.0, h.1, h.2);
-        // Between the first and the last reading, as the test always did: a
-        // descriptor open for a moment in between (8 for 7) is not a leak.
+        // Between the first and the last reading, as the test always did. Each
+        // reading follows the "left" line of the stream's relay, written once
+        // the daemon has closed its socket, so none catches that descriptor
+        // still open (it showed as 8 for 7); one open for a moment in
+        // between is still not a leak.
         if held_after.first().map(kept_held) != held_after.last().map(kept_held) {
             failed.push(format!(
                 "fds, mappings, threads differ between the first and the last stream: \
-                 {held_after:?}"
+                 {held_after:?}; the descriptors now: {:?}",
+                fd_targets(pid)
             ));
         }
         // The level the daemon rests at after each stream, and the highest

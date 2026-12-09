@@ -1218,7 +1218,11 @@ where
         let _ = self
             .kernel
             .deregister(client.connection.as_fd(), client.token);
-        note!("{} left: {leave}", client.describe());
+        // The socket is closed before the journal says the client left, so a
+        // reader of the descriptors who waits for that line sees it gone.
+        let who = client.describe();
+        drop(client);
+        note!("{who} left: {leave}");
         let owned = self.stream.as_ref().is_some_and(|s| s.owner == index);
         if owned {
             if self.stream.as_ref().is_some_and(|s| s.streaming) {
