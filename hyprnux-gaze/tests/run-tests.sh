@@ -63,7 +63,9 @@ if [[ -n $RAM ]]; then
         mount -t overlay overlay -o lowerdir=/usr,upperdir=/ram/up,workdir=/ram/work /usr' \
         || { echo "== /usr overlay FAILED =="; exit 1; }
 fi
-docker cp "$RECIPE_DIR/." "$CONTAINER:/opt/hyprnux-gaze"
+docker cp "$PKG_DIR/." "$CONTAINER:/opt/hyprnux-gaze"
+# When the recipe lives in the recipes repository, its PKGBUILD goes on top.
+[[ $RECIPE_DIR == "$PKG_DIR" ]] || docker cp "$RECIPE_DIR/PKGBUILD" "$CONTAINER:/opt/hyprnux-gaze/"
 
 echo "== dependencies =="
 docker exec -e HOST_VERSIONS="$HOST_VERSIONS" "$CONTAINER" bash -c '

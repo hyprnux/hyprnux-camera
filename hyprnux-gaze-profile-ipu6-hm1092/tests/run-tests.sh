@@ -63,7 +63,9 @@ st=
 for _ in $(seq 60); do st=$(_in 'systemctl is-system-running --wait' 2>/dev/null) && break; [[ -n $st ]] && break; sleep 1; done
 echo "boot: $st"
 docker cp "$GAZE" "$C:/root/"
-docker cp "$RECIPE_DIR/." "$C:/opt/profile"
+docker cp "$PKG_DIR/." "$C:/opt/profile"
+# When the recipe lives in the recipes repository, its PKGBUILD goes on top.
+[[ $RECIPE_DIR == "$PKG_DIR" ]] || docker cp "$RECIPE_DIR/PKGBUILD" "$C:/opt/profile/"
 _in 'cp /host/sync/core.db /host/sync/extra.db /var/lib/pacman/sync/
      sed -i "s|^#\?CacheDir.*|CacheDir = /var/cache/pacman/pkg/\nCacheDir = /host/cache/|" /etc/pacman.conf
      { pacman -S --noconfirm archlinux-keyring && pacman -Suu --noconfirm; } >/root/deps.log 2>&1' \
