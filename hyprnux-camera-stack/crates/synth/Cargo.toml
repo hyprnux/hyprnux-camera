@@ -1,0 +1,19 @@
+[package]
+name = "hyprnux-camera-stack-synth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: this crate is a library others may reuse.
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "Seeded synthetic raw frames with ground truth, and image-quality metrics, for the Hyprnux camera stack's benches"
+
+[dependencies]
+# Every frame's ground truth is written as a JSON sidecar.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The library's error type.
+thiserror = "2"
+
+[lints]
+workspace = true

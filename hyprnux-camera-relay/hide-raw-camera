@@ -1,0 +1,178 @@
+#!/usr/bin/bash
+# Hyprnux (hyprnux-camera-relay package): starts an application that lists
+# cameras by opening /dev/video* itself (Discord, guvcview) with the camera
+# nodes it cannot use hidden from it: its camera list then shows Hyprnux
+# Camera, and the other cameras of the machine, only.
+# Installed as /usr/lib/hyprnux-camera-relay/hide-raw-camera
+# Run by this package's menu entries discord.desktop and guvcview.desktop
+# (/usr/share/hyprnux/camera-relay/<app>/applications/).
+#
+#   hide-raw-camera [--] COMMAND [ARG...]  runs COMMAND, those nodes hidden
+#   hide-raw-camera --list                 prints the nodes it would hide:
+#                                          /dev/videoN, why, name (tabs)
+#
+# Hidden: what /sys says at each start; no node number and no machine is
+# written here.
+# - The raw capture nodes of an Intel IPU6: the video nodes whose parent
+#   device is bound to the intel-ipu6 driver. Its input system (ISYS)
+#   registers them on the IPU's PCI device, 8 per CSI-2 port, sensor or not
+#   ("Intel IPU6 ISYS Capture N"). Bayer data no application can show;
+#   libcamera reads them.
+# - The v4l2loopback devices left with the module's default name, "Dummy
+#   video device (0x%04X)" (v4l2loopback.c): made when the module is loaded
+#   with no device name, they give no picture.
+# Kept: "Hyprnux Camera"; the nodes of any other driver (a USB webcam:
+# uvcvideo); a v4l2loopback device with a name of its own (the virtual
+# camera of another program).
+#
+# How: bubblewrap gives the application a mount namespace of its own that
+# holds the whole system as it is (--dev-bind / /), with /dev/null bound on
+# each hidden node. Such a node then opens /dev/null, where VIDIOC_QUERYCAP
+# fails: WebRTC (Discord), Chromium and guvcview skip it. Nothing changes
+# outside: the nodes and their rights stay as they are for libcamera,
+# PipeWire and every other program (libcamera drops the whole camera when
+# one node of its graph does not open).
+# Never blocks a start: bubblewrap missing, its dry run failing, or nothing
+# to hide, and COMMAND runs as is. No network, no root, no write.
+#
+# Settings:
+#   HYPRNUX_CAMERA_SHOW_ALL=1  hide nothing: COMMAND runs as is
+# Tests only: HYPRNUX_CAMERA_SYSFS, HYPRNUX_CAMERA_DEV and
+# HYPRNUX_CAMERA_TOOLS replace /sys, /dev and /usr/bin (bwrap, true): the
+# fake trees and fake tools of tests/test-sans-camera.sh.
+set -euo pipefail
+shopt -s nullglob
+
+readonly LABEL="Hyprnux Camera"
+readonly SYSFS=${HYPRNUX_CAMERA_SYSFS:-/sys}
+readonly DEV=${HYPRNUX_CAMERA_DEV:-/dev}
+readonly TOOLS=${HYPRNUX_CAMERA_TOOLS:-/usr/bin}
+# Drivers (their sysfs names) whose video nodes are raw capture nodes.
+readonly -a RAW_DRIVERS=(intel-ipu6)
+# The card name v4l2loopback gives a device made without one
+# (v4l2loopback.c: "Dummy video device (0x%04X)", the device number).
+readonly LOOPBACK_DEFAULT_NAME='^Dummy video device \(0x[0-9A-F]{4,}\)$'
+
+# Never ends the script, even with stderr closed: COMMAND still runs.
+hide_log() { printf 'hyprnux-camera-hide: %s\n' "$*" >&2 || true; }
+
+hide_usage() {
+    printf '%s\n' \
+        "usage: ${0##*/} [--] COMMAND [ARG...]  run COMMAND, raw camera nodes hidden" \
+        "       ${0##*/} --list                 print the nodes it would hide" \
+        "HYPRNUX_CAMERA_SHOW_ALL=1: hide nothing"
+}
+
+# Why the video node of sysfs folder $1, named $2, is hidden; status 1 when
+# it is kept.
+hide_reason() {
+    local dir=$1 name=$2 driver want
+    if [[ $name == "$LABEL" ]]; then
+        return 1
+    fi
+    if [[ -e $dir/device ]]; then
+        driver=$(readlink -- "$dir/device/driver" 2>/dev/null) || return 1
+        driver=${driver##*/}
+        for want in "${RAW_DRIVERS[@]}"; do
+            if [[ $driver == "$want" ]]; then
+                printf 'raw node of %s\n' "$driver"
+                return 0
+            fi
+        done
+        return 1
+    fi
+    # A v4l2loopback device: virtual (no "device" link), with the module's
+    # own attributes.
+    if [[ -e $dir/max_openers && -e $dir/buffers && $name =~ $LOOPBACK_DEFAULT_NAME ]]; then
+        printf 'v4l2loopback, default name\n'
+        return 0
+    fi
+    return 1
+}
+
+# The video nodes to hide, in number order, one per line: videoN, why, name
+# (tab-separated).
+hide_scan() {
+    local dir node nr name why
+    local -a rows=()
+    for dir in "$SYSFS"/class/video4linux/video*; do
+        node=${dir##*/}
+        [[ $node =~ ^video([0-9]+)$ ]] || continue
+        nr=$((10#${BASH_REMATCH[1]}))
+        name=
+        IFS= read -r name 2>/dev/null <"$dir/name" || true
+        [[ -n $name ]] || continue
+        why=$(hide_reason "$dir" "$name") || continue
+        rows[nr]=$node$'\t'$why$'\t'$name
+    done
+    if (( ${#rows[@]} > 0 )); then
+        printf '%s\n' "${rows[@]}"
+    fi
+}
+
+hide_list() {
+    local node why name
+    if [[ ${HYPRNUX_CAMERA_SHOW_ALL:-0} == 1 ]]; then
+        hide_log "HYPRNUX_CAMERA_SHOW_ALL=1: nothing is hidden"
+        return 0
+    fi
+    while IFS=$'\t' read -r node why name; do
+        printf '%s\t%s\t%s\n' "$DEV/$node" "$why" "$name"
+    done < <(hide_scan)
+}
+
+hide_run() {
+    local node
+    local -a binds=()
+    if [[ ${HYPRNUX_CAMERA_SHOW_ALL:-0} == 1 ]]; then
+        exec "$@"
+    fi
+    while IFS=$'\t' read -r node _; do
+        # Only a node that is there: bubblewrap would try to make a missing one.
+        if [[ -e $DEV/$node ]]; then
+            binds+=(--dev-bind /dev/null "$DEV/$node")
+        fi
+    done < <(hide_scan)
+    if (( ${#binds[@]} == 0 )); then
+        exec "$@"
+    fi
+    if [[ ! -x $TOOLS/bwrap ]]; then
+        hide_log "bubblewrap is missing: $1 sees every camera node"
+        exec "$@"
+    fi
+    # A dry run with the same mounts: where bubblewrap cannot make them (no
+    # user namespaces, a mount it may not copy), COMMAND runs as is rather
+    # than not at all.
+    if ! "$TOOLS/bwrap" --dev-bind / / "${binds[@]}" -- "$TOOLS/true" </dev/null >/dev/null 2>&1; then
+        hide_log "bubblewrap failed a dry run: $1 sees every camera node"
+        exec "$@"
+    fi
+    exec "$TOOLS/bwrap" --dev-bind / / "${binds[@]}" -- "$@"
+}
+
+if (( $# == 0 )); then
+    hide_usage >&2
+    exit 2
+fi
+case $1 in
+    --list)
+        if (( $# > 1 )); then
+            hide_usage >&2
+            exit 2
+        fi
+        hide_list
+        exit 0
+        ;;
+    --help)
+        hide_usage
+        exit 0
+        ;;
+    --)
+        shift
+        ;;
+esac
+if (( $# == 0 )); then
+    hide_usage >&2
+    exit 2
+fi
+hide_run "$@"

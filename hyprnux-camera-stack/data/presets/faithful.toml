@@ -1,0 +1,10 @@
+# Hyprnux camera preset. Package file: an update replaces it. To change it,
+# copy it into ~/.config/hyprnux/camera/presets/ under another name.
+# The old page's "Faithful" style (p2): the published colour matrices at
+# full strength (the old "ov08x40-v1" tuning: matrix 2 on the shipped
+# matrices gives 2 x shipped - identity).
+label = "Faithful"
+label-fr = "Fidèle"
+contrast = 1
+saturation = 1
+matrix = 2

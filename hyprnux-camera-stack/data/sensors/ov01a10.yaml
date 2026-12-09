@@ -1,0 +1,61 @@
+# OmniVision OV01A10 (colour), straight on an IPU6 CSI2 receiver (no
+# bridge). Sources: the mainline driver drivers/media/i2c/ov01a10.c at
+# kernel v7.3.4, each value labelled [ov01a10.c v7.3.4 l.N]; [derived] is
+# arithmetic on such values; [assumption] is a neutral value the driver
+# does not give, the same one the stack assumes for a sensor without a
+# file (README, "Refining a sensor"). Colour is neutral: no per-sensor
+# TOML until a tester sends real data. The same driver binds the
+# monochrome OV01A1B under its own entity name, ov01a1b
+# [ov01a10.c v7.3.4 l.1015-1016, 1105-1111]: this file never names it.
+schema: hyprnux-camera-sensor/1
+sensor: {name: ov01a10, kind: color}
+modes:
+  # The sizes are free from 2x2 to 1292x812 [ov01a10.c v7.3.4 l.698-715];
+  # this file takes the driver's default, 1280x800
+  # [ov01a10.c v7.3.4 l.39-40, 677-679], centred in the 1296x816 array
+  # [ov01a10.c v7.3.4 l.37-38, 224-229, 653-660]. The code is SBGGR10_1X10
+  # [ov01a10.c v7.3.4 l.1097]; HFLIP and VFLIP shift the window by one
+  # pixel, so the order stays SBGGR10 [ov01a10.c v7.3.4 l.1089-1103,
+  # 330-360].
+  - id: full
+    bus_code: SBGGR10_1X10
+    size: {w: 1280, h: 800}
+    # The whole frame: the output is the crop, unscaled
+    # [ov01a10.c v7.3.4 l.531-540], and the default crop is 1280x800
+    # [ov01a10.c v7.3.4 l.224-229, 728-730].
+    active_area: {x: 0, y: 0, w: 1280, h: 800}
+    # HTS 1488 [ov01a10.c v7.3.4 l.46] at the pixel rate of 80 MHz
+    # [ov01a10.c v7.3.4 l.25, 451-453]: 18600 ns [derived].
+    line_time_ns: 18600
+    # VTS 0x380..0xffff, default 0x700 [ov01a10.c v7.3.4 l.43-45]; VBLANK
+    # step 1 [ov01a10.c v7.3.4 l.455-460].
+    frame_length: {min_lines: 896, max_lines: 65535, step_lines: 1}
+    # Minimum 4, step 1, at most the frame length minus 8
+    # [ov01a10.c v7.3.4 l.50-52, 371-376].
+    exposure: {min_lines: 4, step_lines: 1, margin_lines: 8}
+# [assumption] 64 at 10 bits: the driver neither sets nor states a black
+# level.
+black_level: {bits: 10, r: 64, gr: 64, gb: 64, b: 64}
+# Codes 0x100..0x3fff, step 1, default 0x100 [ov01a10.c v7.3.4 l.55-58,
+# 467-469]. unity_code [assumption]: the smallest code is 1x, the gain
+# linear in the code.
+analogue_gain: {min_code: 256, max_code: 16383, unity_code: 256, step_code: 1}
+# The driver's range is 0..0x3fff, default 1024 [ov01a10.c v7.3.4 l.65-68,
+# 470-472]. The file's codes start at 1 and its smallest code is the 1x
+# the stack can ask for, so the floor is the default, 1024 [assumption]:
+# the stack writes the default at each start, never a code below it.
+digital_gain: {min_code: 1024, max_code: 16383, driver_default: 1024}
+# [assumption] two frames for the exposure and the analogue gain, two for
+# the frame length (it must not land after the exposure).
+delays: {exposure: 2, analogue_gain: 2, vertical_blanking: 2}
+# [assumption] half a period.
+latch: {deadline_fraction: 0.5}
+# The driver writes no hold register [ov01a10.c v7.3.4 l.363-422]: no
+# group hold.
+group_hold: false
+# [assumption] the OV08X40's noise model, at the largest analogue code and
+# the held digital code.
+noise: {k_dn_per_e: 2.93, read_dn2: 13.81, at: {analogue: 16383, digital: 1024}}
+# Menu: 0 Disabled, 1 Color Bar, 2 and 3 darker bars
+# [ov01a10.c v7.3.4 l.206-211].
+test_pattern: {colour_bars: 1}

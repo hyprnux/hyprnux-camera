@@ -1,0 +1,2 @@
+# Face authentication stays off until it is turned on for this machine.
+disable gazed.service

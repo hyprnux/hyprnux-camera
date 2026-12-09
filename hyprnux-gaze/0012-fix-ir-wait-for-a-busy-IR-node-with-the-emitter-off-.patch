@@ -1,0 +1,939 @@
+From f09d3943a2e08ff25b8031abf73fa75ecfcd85dc Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Wed, 18 Nov 2026 12:55:56 +0100
+Subject: [PATCH] fix(ir): wait for a busy IR node with the emitter off;
+ emitter off at start
+
+An IR capture now waits up to 2.5 s, on inotify close events, for another
+program to let go of the IR node before the emitter or the sensor controls
+are touched. Still held, the request fails with "Infrared camera busy" and
+PAM falls back to the password. At start, gazed sets the emitter off unless
+another program streams the node.
+---
+ crates/gaze-vision/src/camera/mod.rs         |   2 +
+ crates/gaze-vision/src/camera/node_wait.rs   | 415 +++++++++++++++++++
+ crates/gaze-vision/src/camera/v4l2_direct.rs |  32 +-
+ crates/gazed/src/daemon/interface.rs         |  18 +
+ crates/gazed/src/daemon/mod.rs               | 273 ++++++++++++
+ crates/gazed/src/daemon/verify.rs            |  11 +
+ crates/gazed/src/main.rs                     |   1 +
+ packaging/hyprnux/README.md                  |   3 +-
+ 8 files changed, 753 insertions(+), 2 deletions(-)
+ create mode 100644 crates/gaze-vision/src/camera/node_wait.rs
+
+diff --git a/crates/gaze-vision/src/camera/mod.rs b/crates/gaze-vision/src/camera/mod.rs
+index 94dfb80..505c29b 100644
+--- a/crates/gaze-vision/src/camera/mod.rs
++++ b/crates/gaze-vision/src/camera/mod.rs
+@@ -12,10 +12,12 @@ use tracing::{error, info, warn};
+ 
+ mod enumerate;
+ mod media;
++mod node_wait;
+ mod source;
+ mod v4l2_direct;
+ 
+ pub use enumerate::*;
++pub use node_wait::{NodeWait, capture_node_held, wait_for_free_capture_node};
+ pub use source::*;
+ pub use v4l2_direct::IrRawStats;
+ 
+diff --git a/crates/gaze-vision/src/camera/node_wait.rs b/crates/gaze-vision/src/camera/node_wait.rs
+new file mode 100644
+index 0000000..bce189a
+--- /dev/null
++++ b/crates/gaze-vision/src/camera/node_wait.rs
+@@ -0,0 +1,415 @@
++// SPDX-FileCopyrightText: 2026 Gundu Labs
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//! Waiting for a V4L2 capture node that another program streams from.
++//!
++//! Any number of processes can open a capture node; the one that requests buffers owns its
++//! queue until it frees them or closes it, and every other REQBUFS or STREAMON fails with
++//! EBUSY. V4L2 has no event for the owner letting go. The kernel does report the last close
++//! of an open file as an inotify close event on the device file, so the wait sleeps on
++//! inotify and asks the queue again on each close (`queue_held_elsewhere`: REQBUFS for zero
++//! buffers). That event is sent just before the driver's release frees the queue, so a
++//! close that still finds the queue owned asks once more `CLOSE_SETTLE` later. An owner that
++//! frees its buffers but keeps the node open sends no event: the queue is asked a last time
++//! at the deadline. The wait holds its own descriptor for the whole time, so its asks send no
++//! close event to itself.
++
++use std::ffi::CString;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::{Duration, Instant};
++
++use tracing::warn;
++
++use super::v4l2_direct::{open_node, queue_held_elsewhere};
++
++/// After a close event, how long until the queue is asked again when it still had an owner:
++/// the release that frees it runs right after the event, under the queue's lock.
++const CLOSE_SETTLE: Duration = Duration::from_millis(50);
++/// How often the caller's stop flag is read, as `Camera::next_interruptible` does.
++const STOP_CHECK: Duration = Duration::from_millis(100);
++/// Only when inotify cannot watch the node: how often the queue is asked instead.
++const UNWATCHED_ASK_INTERVAL: Duration = Duration::from_millis(250);
++
++/// How a wait for a capture node ended.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum NodeWait {
++    /// No other program owns the node's buffers: a capture can open it.
++    Free,
++    /// Another program still owned them when the wait ran out.
++    Busy,
++    /// The caller's stop flag was raised first.
++    Stopped,
++}
++
++/// True when another program owns the buffers of the capture `node` right now. A node that
++/// cannot be opened, or is not a V4L2 capture node, is not held.
++pub fn capture_node_held(node: &str) -> bool {
++    match open_node(node) {
++        Ok(file) => queue_held_elsewhere(&file),
++        Err(err) => err.raw_os_error() == Some(libc::EBUSY),
++    }
++}
++
++/// Waits up to `timeout` for no other program to own the buffers of the capture `node`, for
++/// as long as `stop` stays down. Returns at once when the node is free (or not a capture
++/// node). Sleeps on inotify close events of the node, never on a timer: see the module.
++pub fn wait_for_free_capture_node(node: &str, timeout: Duration, stop: &AtomicBool) -> NodeWait {
++    // Watched before the first ask, so a close between the two is not missed.
++    let closes = CloseWatch::new(node);
++    let mut probe = QueueProbe::new(node);
++    // Dropped before `probe`, whose close then reaches no watch.
++    let closes = match closes {
++        Ok(watch) => Some(watch),
++        Err(_) if !probe.held() => return NodeWait::Free,
++        Err(err) => {
++            warn!(
++                "Cannot watch {node} for closes ({err}); asking it every {:?} instead",
++                UNWATCHED_ASK_INTERVAL
++            );
++            None
++        }
++    };
++    wait_until_free(closes.as_ref(), timeout, stop, || probe.held())
++}
++
++/// Asks one node's queue through a descriptor opened once and kept.
++struct QueueProbe {
++    node: String,
++    file: Option<std::fs::File>,
++}
++
++impl QueueProbe {
++    fn new(node: &str) -> Self {
++        Self {
++            node: node.to_string(),
++            file: None,
++        }
++    }
++
++    fn held(&mut self) -> bool {
++        if self.file.is_none() {
++            match open_node(&self.node) {
++                Ok(file) => self.file = Some(file),
++                // A driver that allows one open at a time answers EBUSY here instead.
++                Err(err) => return err.raw_os_error() == Some(libc::EBUSY),
++            }
++        }
++        self.file.as_ref().is_some_and(queue_held_elsewhere)
++    }
++}
++
++/// An inotify watch for the last close of any open file of one path.
++pub(super) struct CloseWatch(OwnedFd);
++
++impl CloseWatch {
++    pub(super) fn new(path: &str) -> std::io::Result<Self> {
++        // SAFETY: plain syscall; the descriptor is owned right below.
++        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
++        if fd < 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        // SAFETY: `fd` was just returned open and is owned by nothing else.
++        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
++        let path = CString::new(path)?;
++        // SAFETY: `path` is a valid C string for the duration of the call.
++        let watch = unsafe {
++            libc::inotify_add_watch(
++                fd.as_raw_fd(),
++                path.as_ptr(),
++                libc::IN_CLOSE_WRITE | libc::IN_CLOSE_NOWRITE,
++            )
++        };
++        if watch < 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        Ok(Self(fd))
++    }
++
++    /// Sleeps until a close event or `timeout`; true when at least one close came. Every
++    /// pending event is read, so a burst of closes counts once.
++    fn wait(&self, timeout: Duration) -> bool {
++        let mut poll = libc::pollfd {
++            fd: self.0.as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        };
++        // Rounded up: a remaining 0.4 ms must not spin through zero-timeout polls.
++        let millis = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
++        // SAFETY: one valid pollfd for the duration of the call.
++        if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
++            return false;
++        }
++        let mut events = [0u8; 4096];
++        let mut any = false;
++        loop {
++            // SAFETY: reads at most `events.len()` bytes into the buffer it borrows.
++            let read = unsafe {
++                libc::read(
++                    self.0.as_raw_fd(),
++                    events.as_mut_ptr().cast::<libc::c_void>(),
++                    events.len(),
++                )
++            };
++            if read <= 0 {
++                return any;
++            }
++            any = true;
++        }
++    }
++}
++
++/// The wait itself: `held` asks the queue, `closes` (when inotify could watch the node) wakes
++/// it on each close. `held` is asked first, on a close, `CLOSE_SETTLE` after a close that
++/// still found the queue owned, and at the deadline; without `closes`, every
++/// `UNWATCHED_ASK_INTERVAL`.
++pub(super) fn wait_until_free(
++    closes: Option<&CloseWatch>,
++    timeout: Duration,
++    stop: &AtomicBool,
++    mut held: impl FnMut() -> bool,
++) -> NodeWait {
++    if !held() {
++        return NodeWait::Free;
++    }
++    let deadline = Instant::now() + timeout;
++    let mut ask_at = closes
++        .is_none()
++        .then(|| Instant::now() + UNWATCHED_ASK_INTERVAL);
++    loop {
++        if stop.load(Ordering::Relaxed) {
++            return NodeWait::Stopped;
++        }
++        let now = Instant::now();
++        if now >= deadline {
++            return if held() {
++                NodeWait::Busy
++            } else {
++                NodeWait::Free
++            };
++        }
++        let mut wake = deadline.min(now + STOP_CHECK);
++        if let Some(at) = ask_at {
++            wake = wake.min(at);
++        }
++        let closed = match closes {
++            Some(watch) => watch.wait(wake.saturating_duration_since(now)),
++            None => {
++                std::thread::sleep(wake.saturating_duration_since(now));
++                false
++            }
++        };
++        let now = Instant::now();
++        let due = ask_at.is_some_and(|at| now >= at);
++        if !closed && !due {
++            continue;
++        }
++        if stop.load(Ordering::Relaxed) {
++            return NodeWait::Stopped;
++        }
++        if !held() {
++            return NodeWait::Free;
++        }
++        ask_at = if closed {
++            Some(now + CLOSE_SETTLE)
++        } else if closes.is_none() {
++            Some(now + UNWATCHED_ASK_INTERVAL)
++        } else {
++            None
++        };
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Arc;
++    use std::sync::atomic::AtomicUsize;
++
++    /// A file to watch, removed on drop. The tests stand it in for a device node: inotify
++    /// reports closes the same way for both.
++    struct WatchedFile(std::path::PathBuf);
++
++    impl WatchedFile {
++        fn new(name: &str) -> Self {
++            static NEXT: AtomicUsize = AtomicUsize::new(0);
++            let path = std::env::temp_dir().join(format!(
++                "gaze-node-wait-{}-{}-{name}",
++                std::process::id(),
++                NEXT.fetch_add(1, Ordering::Relaxed)
++            ));
++            std::fs::write(&path, b"").unwrap();
++            Self(path)
++        }
++
++        fn path(&self) -> &str {
++            self.0.to_str().unwrap()
++        }
++
++        /// Another program closing the node: one open and close of the file.
++        fn close_once(&self) {
++            drop(std::fs::File::open(&self.0).unwrap());
++        }
++    }
++
++    impl Drop for WatchedFile {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_file(&self.0);
++        }
++    }
++
++    #[test]
++    fn a_free_node_is_asked_once_and_not_waited_on() {
++        let stop = AtomicBool::new(false);
++        let mut asks = 0;
++        let started = Instant::now();
++        let result = wait_until_free(None, Duration::from_secs(5), &stop, || {
++            asks += 1;
++            false
++        });
++        assert_eq!(result, NodeWait::Free);
++        assert_eq!(asks, 1);
++        assert!(started.elapsed() < Duration::from_millis(50));
++    }
++
++    #[test]
++    fn a_node_held_past_the_wait_is_busy_and_asked_only_twice() {
++        let file = WatchedFile::new("held");
++        let watch = CloseWatch::new(file.path()).unwrap();
++        let stop = AtomicBool::new(false);
++        let mut asks = 0;
++        let started = Instant::now();
++        let result = wait_until_free(Some(&watch), Duration::from_millis(400), &stop, || {
++            asks += 1;
++            true
++        });
++        let waited = started.elapsed();
++        assert_eq!(
++            result,
++            NodeWait::Busy,
++            "a held node must not be reported free"
++        );
++        assert!(
++            waited >= Duration::from_millis(400),
++            "returned after {waited:?}"
++        );
++        assert!(
++            waited < Duration::from_millis(900),
++            "returned after {waited:?}"
++        );
++        // First and at the deadline: no close came, so no ask in between.
++        assert_eq!(asks, 2);
++    }
++
++    #[test]
++    fn the_owner_closing_ends_the_wait_at_once() {
++        let file = Arc::new(WatchedFile::new("closed"));
++        let watch = CloseWatch::new(file.path()).unwrap();
++        let released = Arc::new(AtomicBool::new(false));
++        let owner = {
++            let (file, released) = (file.clone(), released.clone());
++            std::thread::spawn(move || {
++                std::thread::sleep(Duration::from_millis(150));
++                released.store(true, Ordering::SeqCst);
++                file.close_once();
++            })
++        };
++        let stop = AtomicBool::new(false);
++        let mut asks = 0;
++        let started = Instant::now();
++        let result = wait_until_free(Some(&watch), Duration::from_secs(5), &stop, || {
++            asks += 1;
++            !released.load(Ordering::SeqCst)
++        });
++        let waited = started.elapsed();
++        owner.join().unwrap();
++        assert_eq!(result, NodeWait::Free);
++        assert!(
++            waited >= Duration::from_millis(150),
++            "returned after {waited:?}"
++        );
++        assert!(waited < Duration::from_secs(2), "returned after {waited:?}");
++        assert_eq!(asks, 2, "asked first, then on the close only");
++    }
++
++    #[test]
++    fn a_close_that_still_finds_an_owner_is_asked_again_shortly() {
++        let file = Arc::new(WatchedFile::new("settle"));
++        let watch = CloseWatch::new(file.path()).unwrap();
++        let closer = {
++            let file = file.clone();
++            std::thread::spawn(move || {
++                std::thread::sleep(Duration::from_millis(100));
++                file.close_once();
++            })
++        };
++        let stop = AtomicBool::new(false);
++        let mut asks = 0;
++        let started = Instant::now();
++        // Held when first asked and when the close comes; free on the ask after the settle.
++        let result = wait_until_free(Some(&watch), Duration::from_secs(5), &stop, || {
++            asks += 1;
++            asks < 3
++        });
++        let waited = started.elapsed();
++        closer.join().unwrap();
++        assert_eq!(result, NodeWait::Free);
++        assert_eq!(asks, 3);
++        assert!(
++            waited >= Duration::from_millis(100) + CLOSE_SETTLE,
++            "returned after {waited:?}"
++        );
++        assert!(waited < Duration::from_secs(2), "returned after {waited:?}");
++    }
++
++    #[test]
++    fn a_raised_stop_flag_ends_the_wait() {
++        let file = WatchedFile::new("stop");
++        let watch = CloseWatch::new(file.path()).unwrap();
++        let stop = Arc::new(AtomicBool::new(false));
++        let raiser = {
++            let stop = stop.clone();
++            std::thread::spawn(move || {
++                std::thread::sleep(Duration::from_millis(150));
++                stop.store(true, Ordering::Relaxed);
++            })
++        };
++        let started = Instant::now();
++        let result = wait_until_free(Some(&watch), Duration::from_secs(5), &stop, || true);
++        raiser.join().unwrap();
++        assert_eq!(result, NodeWait::Stopped);
++        assert!(started.elapsed() < Duration::from_secs(1));
++    }
++
++    #[test]
++    fn without_a_watch_the_node_is_asked_at_spaced_intervals_until_the_deadline() {
++        let stop = AtomicBool::new(false);
++        let mut asks = 0;
++        let started = Instant::now();
++        let result = wait_until_free(None, Duration::from_millis(600), &stop, || {
++            asks += 1;
++            true
++        });
++        assert_eq!(result, NodeWait::Busy);
++        assert!(started.elapsed() >= Duration::from_millis(600));
++        // First, at 250 and 500 ms, and at the deadline.
++        assert_eq!(asks, 4);
++    }
++
++    #[test]
++    fn a_file_that_is_not_a_capture_node_is_never_held() {
++        let stop = AtomicBool::new(false);
++        let started = Instant::now();
++        assert!(!capture_node_held("/dev/null"));
++        assert!(!capture_node_held("/dev/gaze-no-such-node"));
++        assert_eq!(
++            wait_for_free_capture_node("/dev/null", Duration::from_secs(5), &stop),
++            NodeWait::Free
++        );
++        assert_eq!(
++            wait_for_free_capture_node("/dev/gaze-no-such-node", Duration::from_secs(5), &stop),
++            NodeWait::Free
++        );
++        assert!(started.elapsed() < Duration::from_millis(100));
++    }
++}
+diff --git a/crates/gaze-vision/src/camera/v4l2_direct.rs b/crates/gaze-vision/src/camera/v4l2_direct.rs
+index 14db070..36e9520 100644
+--- a/crates/gaze-vision/src/camera/v4l2_direct.rs
++++ b/crates/gaze-vision/src/camera/v4l2_direct.rs
+@@ -66,8 +66,10 @@ const VIDIOC_STREAMON: libc::c_ulong = iow::<libc::c_int>(b'V', 18);
+ const VIDIOC_STREAMOFF: libc::c_ulong = iow::<libc::c_int>(b'V', 19);
+ 
+ const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
++const V4L2_CAP_VIDEO_CAPTURE_MPLANE: u32 = 0x0000_1000;
+ const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
+ const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
++const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
+ const V4L2_MEMORY_MMAP: u32 = 1;
+ const V4L2_FIELD_NONE: u32 = 1;
+ const V4L2_BUF_FLAG_ERROR: u32 = 0x0000_0040;
+@@ -515,7 +517,7 @@ fn grey_to_bgr(grey: &[u8], width: usize, height: usize, flip: Option<i32>) -> a
+     Ok(bgr)
+ }
+ 
+-fn open_node(node: &str) -> std::io::Result<File> {
++pub(super) fn open_node(node: &str) -> std::io::Result<File> {
+     std::fs::OpenOptions::new()
+         .read(true)
+         .write(true)
+@@ -523,6 +525,34 @@ fn open_node(node: &str) -> std::io::Result<File> {
+         .open(node)
+ }
+ 
++/// True when another descriptor owns the buffer queue of the capture node open as `file`, so
++/// its REQBUFS or STREAMON would fail with EBUSY. Asks for zero buffers: on a free queue that
++/// frees nothing (a queue with buffers has an owner) and takes no ownership, on an owned one
++/// the kernel answers EBUSY before touching it. A file that is not a V4L2 capture node, or an
++/// ioctl failing any other way, does not count as held: the capture's own open says why.
++pub(super) fn queue_held_elsewhere(file: &File) -> bool {
++    let Ok(caps) = device_caps(file) else {
++        return false;
++    };
++    let type_ = if caps & V4L2_CAP_VIDEO_CAPTURE != 0 {
++        V4L2_BUF_TYPE_VIDEO_CAPTURE
++    } else if caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE != 0 {
++        V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
++    } else {
++        return false;
++    };
++    let mut request = V4l2RequestBuffers {
++        count: 0,
++        type_,
++        memory: V4L2_MEMORY_MMAP,
++        ..V4l2RequestBuffers::default()
++    };
++    matches!(
++        ioctl(file.as_raw_fd(), VIDIOC_REQBUFS, &mut request),
++        Err(err) if err.raw_os_error() == Some(libc::EBUSY)
++    )
++}
++
+ fn device_caps(file: &File) -> std::io::Result<u32> {
+     let mut caps = V4l2Capability {
+         _driver: [0; 16],
+diff --git a/crates/gazed/src/daemon/interface.rs b/crates/gazed/src/daemon/interface.rs
+index 332a37d..0950971 100644
+--- a/crates/gazed/src/daemon/interface.rs
++++ b/crates/gazed/src/daemon/interface.rs
+@@ -672,9 +672,18 @@ impl AuthDaemon {
+                                 continue;
+                             }
+ 
++                            let free = match ir_node_free(&ir_node_clone, &stop_clone) {
++                                Ok(free) => free,
++                                Err(IrNodeHeld::Stopped) => return,
++                                Err(IrNodeHeld::Busy(reason)) => {
++                                    let _ = tx.blocking_send(EnrollMsg::Error(reason));
++                                    return;
++                                }
++                            };
+                             // Realtek switches mode before the exact IR stream format is
+                             // negotiated; changing format afterwards silently restores RGB.
+                             let mut emitter = EmitterGuard::engage(
++                                free,
+                                 &CameraKind::Ir { source: ir_device_clone.clone(), node: ir_node_clone.clone() },
+                                 emitter_enabled,
+                                 config_clone.cameras.ir_emitter_subdev(),
+@@ -759,7 +768,16 @@ impl AuthDaemon {
+                         }
+                     }
+ 
++                    let free = match ir_node_free(&ir_node_clone, &stop_clone) {
++                        Ok(free) => free,
++                        Err(IrNodeHeld::Stopped) => return,
++                        Err(IrNodeHeld::Busy(reason)) => {
++                            let _ = tx.blocking_send(EnrollMsg::Error(reason));
++                            return;
++                        }
++                    };
+                     let mut emitter = EmitterGuard::engage(
++                        free,
+                         &CameraKind::Ir { source: ir_device_clone.clone(), node: ir_node_clone.clone() },
+                         emitter_enabled,
+                         config_clone.cameras.ir_emitter_subdev(),
+diff --git a/crates/gazed/src/daemon/mod.rs b/crates/gazed/src/daemon/mod.rs
+index 4479521..7bee580 100644
+--- a/crates/gazed/src/daemon/mod.rs
++++ b/crates/gazed/src/daemon/mod.rs
+@@ -75,6 +75,13 @@ const VERIFY_NO_USABLE_TIMEOUT: Duration = Duration::from_secs(8);
+ /// Brio). Caps the RGB phase so it yields to IR even without a match. See `verify_start`.
+ const VERIFY_SERIAL_RGB_BUDGET: Duration = Duration::from_secs(4);
+ const VERIFY_WATCHDOG_POLL: Duration = Duration::from_millis(250);
++/// How long an IR capture waits, emitter off, for another program to let go of the IR node
++/// before the request gives up and PAM falls back to the password. Short on purpose: it
++/// covers a program closing the node (a preview stopping, PipeWire releasing it) but not one
++/// that keeps streaming, for which the password comes sooner than a camera that cannot
++/// stream. pam_gaze gives the whole camera try `CAMERA_AUTH_TIMEOUT_SECS` (12 s) and a face
++/// gets up to `VERIFY_NO_USABLE_TIMEOUT` (8 s) from its stream start: 2.5 s fits before it.
++const IR_NODE_BUSY_WAIT: Duration = Duration::from_millis(2500);
+ const LID_SLEEP_WAIT: Duration = Duration::from_secs(3);
+ const SSH_PROC_CHAIN_MAX_DEPTH: usize = 16;
+ 
+@@ -403,6 +410,165 @@ impl Drop for SensorGuard {
+     }
+ }
+ 
++/// The wait on the IR node that comes before every IR capture's emitter.
++mod ir_gate {
++    use super::*;
++    use gaze_vision::camera::NodeWait;
++
++    /// Made only here, once no other program held the IR node. `EmitterGuard::engage` takes
++    /// one, so no capture path can light the emitter or write the sensor controls without
++    /// waiting first, and never during the wait.
++    pub(in crate::daemon) struct IrNodeFree(());
++
++    #[cfg(test)]
++    impl IrNodeFree {
++        pub(in crate::daemon) fn for_tests() -> Self {
++            Self(())
++        }
++    }
++
++    #[derive(Debug, PartialEq, Eq)]
++    pub(in crate::daemon) enum IrNodeHeld {
++        /// Still in use by another program after `IR_NODE_BUSY_WAIT`: the text for the
++        /// journal and the client.
++        Busy(String),
++        /// The capture was stopped during the wait.
++        Stopped,
++    }
++
++    /// Waits up to `IR_NODE_BUSY_WAIT` for the IR capture `node` to have no other user,
++    /// emitter untouched. An empty `node` (not resolved to a V4L2 node) is not waited on:
++    /// the capture's own open reports it.
++    pub(in crate::daemon) fn ir_node_free(
++        node: &str,
++        stop: &AtomicBool,
++    ) -> Result<IrNodeFree, IrNodeHeld> {
++        ir_node_free_with(
++            node,
++            stop,
++            gaze_vision::camera::capture_node_held,
++            gaze_vision::camera::wait_for_free_capture_node,
++        )
++    }
++
++    pub(super) fn ir_node_free_with(
++        node: &str,
++        stop: &AtomicBool,
++        held: impl FnOnce(&str) -> bool,
++        wait: impl FnOnce(&str, Duration, &AtomicBool) -> NodeWait,
++    ) -> Result<IrNodeFree, IrNodeHeld> {
++        if node.is_empty() || !held(node) {
++            return Ok(IrNodeFree(()));
++        }
++        info!(
++            "IR node {node} is in use by another program; waiting up to {:.1} s, IR emitter off",
++            IR_NODE_BUSY_WAIT.as_secs_f32()
++        );
++        let started = Instant::now();
++        match wait(node, IR_NODE_BUSY_WAIT, stop) {
++            NodeWait::Free => {
++                info!(
++                    "IR node {node} free after {} ms",
++                    started.elapsed().as_millis()
++                );
++                Ok(IrNodeFree(()))
++            }
++            NodeWait::Stopped => Err(IrNodeHeld::Stopped),
++            NodeWait::Busy => {
++                warn!(
++                    "IR node {node} still in use after {:.1} s; the IR emitter stayed off",
++                    IR_NODE_BUSY_WAIT.as_secs_f32()
++                );
++                Err(IrNodeHeld::Busy(ir_node_busy_message(node)))
++            }
++        }
++    }
++
++    pub(super) fn ir_node_busy_message(node: &str) -> String {
++        format!("Infrared camera busy: another program is using {node}")
++    }
++}
++
++use ir_gate::{IrNodeFree, IrNodeHeld, ir_node_free};
++
++/// What the start-up emitter reset did.
++#[derive(Debug, PartialEq, Eq)]
++enum StartReset {
++    NoEmitter,
++    /// Another program streams the IR node: the emitter is its own.
++    LeftToOtherProgram,
++    Off,
++    Failed(String),
++}
++
++fn reset_at_start_with<L>(
++    led: Option<&L>,
++    node_held: impl FnOnce() -> bool,
++    set_off: impl FnOnce(&L) -> anyhow::Result<()>,
++) -> StartReset {
++    let Some(led) = led else {
++        return StartReset::NoEmitter;
++    };
++    if node_held() {
++        return StartReset::LeftToOtherProgram;
++    }
++    match set_off(led) {
++        Ok(()) => StartReset::Off,
++        Err(e) => StartReset::Failed(format!("{e:#}")),
++    }
++}
++
++/// Puts the configured IR emitter off when gazed starts. No capture of this daemon runs yet,
++/// so an emitter left on can only come from a gazed stopped mid-capture (killed, crashed):
++/// a sub-device control goes back to 0, the value `EmitterGuard::engage` arms from, and a
++/// UVC or I2C emitter gets the off sequence a capture ends with. Skipped while another
++/// program streams the IR node, whose emitter is then that program's. A node or sub-device
++/// not there yet is left to the first capture, whose `EmitterGuard::engage` resets it too.
++pub fn reset_ir_emitter_at_start(cameras: &gaze_core::config::CameraConfig) {
++    if !cameras.emitter_enabled {
++        return;
++    }
++    let node = gaze_vision::camera::resolve_ir_source(cameras)
++        .map(|(_, node)| node)
++        .unwrap_or_default();
++    let led = match cameras.ir_emitter_subdev() {
++        Some((device, control)) => match IrLed::for_subdev(device, control) {
++            Ok(led) => Some(led),
++            Err(e) => {
++                info!("IR emitter not reset at start, its sub-device is not usable yet: {e:#}");
++                None
++            }
++        },
++        None if !node.is_empty() => IrLed::for_path(&node),
++        None => None,
++    };
++    let outcome = reset_at_start_with(
++        led.as_ref(),
++        || !node.is_empty() && gaze_vision::camera::capture_node_held(&node),
++        |led| led.set(false),
++    );
++    let Some(led) = led else {
++        return;
++    };
++    match outcome {
++        StartReset::NoEmitter => {}
++        StartReset::LeftToOtherProgram => info!(
++            "IR node {node} is streaming in another program at start; IR emitter {} left as it is",
++            led.device_name()
++        ),
++        StartReset::Off => info!(
++            "IR emitter {} on {} set off at start",
++            led.device_name(),
++            led.node()
++        ),
++        StartReset::Failed(e) => warn!(
++            "IR emitter {} on {} could not be set off at start: {e}",
++            led.device_name(),
++            led.node()
++        ),
++    }
++}
++
+ static EMITTER_USERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, usize>>> =
+     std::sync::OnceLock::new();
+ 
+@@ -417,7 +583,10 @@ impl EmitterGuard {
+     /// `subdev` is `cameras.ir_emitter_subdev()`: the V4L2 sub-device and control that switch
+     /// the emitter. Without one, the emitter is looked up from the IR capture node.
+     /// `sensor_controls` is `cameras.ir_sensor_controls()`, set whether or not the emitter is.
++    /// `IrNodeFree` comes from `ir_node_free`: nothing is written while another program
++    /// holds the IR node.
+     fn engage(
++        _free: IrNodeFree,
+         kind: &CameraKind,
+         enabled: bool,
+         subdev: Option<(&str, Option<&str>)>,
+@@ -1269,6 +1438,107 @@ mod tests {
+         assert!(eyes_from_kpss(&ndarray::Array3::zeros((1, 5, 1))).is_none());
+     }
+ 
++    #[test]
++    fn an_ir_node_held_past_the_wait_fails_the_capture_as_busy() {
++        use super::ir_gate::ir_node_free_with;
++        use gaze_vision::camera::NodeWait;
++
++        let stop = AtomicBool::new(false);
++        let result = ir_node_free_with(
++            "/dev/video9",
++            &stop,
++            |node| {
++                assert_eq!(node, "/dev/video9");
++                true
++            },
++            |node, timeout, _| {
++                assert_eq!(node, "/dev/video9");
++                assert_eq!(timeout, IR_NODE_BUSY_WAIT);
++                NodeWait::Busy
++            },
++        );
++        let Err(IrNodeHeld::Busy(message)) = result else {
++            panic!("a held IR node must fail the capture before its emitter");
++        };
++        assert_eq!(
++            message,
++            "Infrared camera busy: another program is using /dev/video9"
++        );
++        // The bound leaves a face its full time within pam_gaze's camera budget (12 s).
++        assert!(IR_NODE_BUSY_WAIT + VERIFY_NO_USABLE_TIMEOUT < Duration::from_secs(12));
++        assert!(IR_NODE_BUSY_WAIT >= Duration::from_secs(2));
++    }
++
++    #[test]
++    fn an_ir_node_freed_during_the_wait_or_never_held_lets_the_capture_go_on() {
++        use super::ir_gate::ir_node_free_with;
++        use gaze_vision::camera::NodeWait;
++
++        let stop = AtomicBool::new(false);
++        assert!(
++            ir_node_free_with("/dev/video9", &stop, |_| true, |_, _, _| NodeWait::Free).is_ok()
++        );
++        assert!(
++            ir_node_free_with(
++                "/dev/video9",
++                &stop,
++                |_| false,
++                |_, _, _| panic!("a free node is not waited on")
++            )
++            .is_ok()
++        );
++        // Not resolved to a V4L2 node: nothing to ask, the capture's open reports it.
++        assert!(
++            ir_node_free_with(
++                "",
++                &stop,
++                |_| panic!("an empty node is not asked"),
++                |_, _, _| panic!("an empty node is not waited on")
++            )
++            .is_ok()
++        );
++        assert!(matches!(
++            ir_node_free_with("/dev/video9", &stop, |_| true, |_, _, _| NodeWait::Stopped),
++            Err(IrNodeHeld::Stopped)
++        ));
++    }
++
++    #[test]
++    fn the_start_reset_puts_the_emitter_off_unless_another_program_streams() {
++        let calls = std::cell::Cell::new(0);
++        let off = |_: &()| {
++            calls.set(calls.get() + 1);
++            Ok(())
++        };
++        assert_eq!(
++            reset_at_start_with(Some(&()), || false, off),
++            StartReset::Off
++        );
++        assert_eq!(calls.get(), 1);
++        assert_eq!(
++            reset_at_start_with(
++                Some(&()),
++                || true,
++                |_: &()| -> anyhow::Result<()> {
++                    panic!("another program's emitter is not written")
++                }
++            ),
++            StartReset::LeftToOtherProgram
++        );
++        assert_eq!(
++            reset_at_start_with(
++                None::<&()>,
++                || panic!("no emitter, nothing to ask"),
++                |_| Ok(())
++            ),
++            StartReset::NoEmitter
++        );
++        assert_eq!(
++            reset_at_start_with(Some(&()), || false, |_| Err(anyhow::anyhow!("EIO"))),
++            StartReset::Failed("EIO".to_string())
++        );
++    }
++
+     #[test]
+     fn emitter_guard_is_inert_for_rgb_and_when_disabled() {
+         use super::EmitterGuard;
+@@ -1276,6 +1546,7 @@ mod tests {
+ 
+         assert!(
+             EmitterGuard::engage(
++                super::IrNodeFree::for_tests(),
+                 &CameraKind::Rgb {
+                     source: "primary".to_string()
+                 },
+@@ -1288,6 +1559,7 @@ mod tests {
+         );
+         assert!(
+             EmitterGuard::engage(
++                super::IrNodeFree::for_tests(),
+                 &CameraKind::Ir {
+                     source: "primary".to_string(),
+                     node: "/dev/null".to_string()
+@@ -1307,6 +1579,7 @@ mod tests {
+         use gaze_vision::camera::CameraKind;
+ 
+         let guard = EmitterGuard::engage(
++            super::IrNodeFree::for_tests(),
+             &CameraKind::Ir {
+                 source: "name:gaze no such entity".to_string(),
+                 node: String::new(),
+diff --git a/crates/gazed/src/daemon/verify.rs b/crates/gazed/src/daemon/verify.rs
+index 934d248..2f31590 100644
+--- a/crates/gazed/src/daemon/verify.rs
++++ b/crates/gazed/src/daemon/verify.rs
+@@ -967,7 +967,18 @@ impl AuthDaemon {
+                             }
+                         }
+ 
++                        // Another program streaming the IR node would fail the open; the emitter
++                        // and sensor controls stay untouched until it lets go.
++                        let free = match ir_node_free(&ir_node_clone, &stop_clone) {
++                            Ok(free) => free,
++                            Err(IrNodeHeld::Stopped) => return,
++                            Err(IrNodeHeld::Busy(reason)) => {
++                                let _ = tx.blocking_send(VerifyMsg::Unavailable(Spectrum::Ir, reason));
++                                return;
++                            }
++                        };
+                         let mut emitter = EmitterGuard::engage(
++                            free,
+                             &CameraKind::Ir { source: ir_device_clone.clone(), node: ir_node_clone.clone() },
+                             emitter_enabled,
+                             config_clone.cameras.ir_emitter_subdev(),
+diff --git a/crates/gazed/src/main.rs b/crates/gazed/src/main.rs
+index f4edbb9..63f7534 100644
+--- a/crates/gazed/src/main.rs
++++ b/crates/gazed/src/main.rs
+@@ -378,6 +378,7 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
+     db.use_recognizer(security.recognizer())?;
+ 
+     warn_on_ir_misconfig(&config.cameras);
++    daemon::reset_ir_emitter_at_start(&config.cameras);
+ 
+     let resume_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+     let resume_seen = Arc::new(std::sync::atomic::AtomicBool::new(
+diff --git a/packaging/hyprnux/README.md b/packaging/hyprnux/README.md
+index 5400cc9..9004633 100644
+--- a/packaging/hyprnux/README.md
++++ b/packaging/hyprnux/README.md
+@@ -27,7 +27,8 @@ Hyprnux repository installs them, with the model weights.
+ | Size | source caps free, or forced by `ir_frame_width/height`; frames come out `height=480`, PAR 1/1 | one mode, 648x368, so 845x480 |
+ | Pipeline setup | direct path, at every open: the topology is walked from the capture node to its sensor (`MEDIA_IOC_G_TOPOLOGY`, `camera/media.rs`), the receiver-to-node link enabled and the receiver pads given the sensor's format, only where they differ; other chains are never touched | media links and subdev formats must be set first (media controller); none persists across a reboot |
+ | Exposure | `ir_sensor_controls` (`name=value` controls on `ir_emitter_device`, checked against their range), set before each stream start, put back as found when capture ends; unset, the driver's values | no auto exposure; `EXPOSURE` (2..720, 180 by default), `ANALOGUE_GAIN`, `DIGITAL_GAIN` by hand |
+-| Emitter | UVC extension unit, I2C profile, or a control on a V4L2 sub-device (`ir_emitter_device`, `ir_emitter_control`), written once the stream runs, 0 at the end; a stream restarts before `MAX_LIT_STREAM` (9 s) | `illuminator_1` on the sensor sub-device, lit only while a stream runs, cut about 10 s into it until the next stream start |
++| Emitter | UVC extension unit, I2C profile, or a control on a V4L2 sub-device (`ir_emitter_device`, `ir_emitter_control`), written once the stream runs, 0 at the end and at gazed start (unless another program streams the node); a stream restarts before `MAX_LIT_STREAM` (9 s) | `illuminator_1` on the sensor sub-device, lit only while a stream runs, cut about 10 s into it until the next stream start |
++| Busy node | before the emitter or the sensor controls are touched, an IR capture waits up to 2.5 s for another program streaming the node to let go: woken by inotify close events on the node, it asks the queue with REQBUFS for 0 buffers (`camera/node_wait.rs`); still held, the request fails with "Infrared camera busy" and PAM falls back to the password | one stream at a time: another program's REQBUFS or STREAMON gets EBUSY |
+ | Orientation | `ir_rotation` (0, 180) then `ir_mirror`, before the selfie mirror | init table sets mirror + flip: 180 degrees |
+ 
+ Model inputs on that frame (648x368 from the sensor, about 845x480 BGR in
+-- 
+2.56.1
+

@@ -1,0 +1,85 @@
+From d207a7fb1241ea088b747e89e8af4d275157c5fb Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@wikodit.fr>
+Date: Sun, 15 Nov 2026 12:09:52 +0100
+Subject: [PATCH 1/7] libcamera: camera_sensor_properties: Add OmniVision
+ OV08X40
+
+The OV08X40 has a CameraSensorHelper in libipa but no entry in the
+static properties database. Each camera start logs that no static
+properties are available, and CameraSensorLegacy falls back to the
+unverified default delays, with a gain delay of 1 frame.
+
+Add the entry:
+
+- The unit cell size is 0.702um x 0.702um, from the OmniVision OV08X
+  product brief.
+
+- The driver test pattern menu is "Disabled" followed by "Vertical Color
+  Bar Type 1" to "Type 4". On hardware, index 2 replaces the image with
+  full-height colour bars and index 1 leaves the live image, as reported
+  in the review of the v3 OV08X40 properties patch on the list. Map index
+  0 to TestPatternModeOff and index 2 to TestPatternModeColorBars.
+
+- Intel's IPU6 camera HAL configures this sensor with exposureLag,
+  gainLag and digitalGainLag of 2 frames (config/linux/ipu6epmtl/sensors/
+  ov08x40-uf.xml in github.com/intel/ipu6-camera-hal). The driver writes
+  exposure (0x3500, 24 bits) and analogue gain (0x3508, 16 bits) from the
+  same set_ctrl handler, without group hold. Use 2 frames for the
+  exposure and gain delays. No source gives the VBLANK delay; use 2, as
+  the ov5647, ov64a40, ov7251 and ov9281 entries do. HBLANK is read-only
+  in the driver.
+
+The delays were also measured on an OV08X40 behind an IPU6, with the
+raw frames of a stream at 28.57 fps: halving or doubling the exposure or
+the analogue gain while streaming changed the frame level 2 frames after
+the control was set, for all four steps.
+
+DelayedControls writes a control with a shorter delay later, so that all
+controls land on the same frame. With the default gain delay of 1, the
+gain is written one frame after the exposure. If the sensor latches it
+2 frames later, the gain lands one frame late, and the sensor controls
+given to the IPA with the statistics of a frame report a gain that the
+frame did not get yet.
+---
+ .../sensor/camera_sensor_properties.cpp       | 25 +++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 28043150..ce779964 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -335,6 +335,31 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 3
+ 			},
+ 		} },
++		{ "ov08x40", {
++			.unitCellSize = { 702, 702 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeColorBars, 2 },
++				/*
++				 * No corresponding test pattern mode for:
++				 * 1: "Vertical Color Bar Type 1"
++				 * 3: "Vertical Color Bar Type 3"
++				 * 4: "Vertical Color Bar Type 4"
++				 */
++			},
++			/*
++			 * Exposure and gain delays from the ov08x40 configuration of
++			 * Intel's IPU6 camera HAL (exposureLag = 2, gainLag = 2). No
++			 * source gives the VBLANK delay, use the exposure delay. HBLANK
++			 * is read-only in the driver.
++			 */
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "ov2685", {
+ 			.unitCellSize = { 1750, 1750 },
+ 			.testPatternModes = {
+-- 
+2.56.1
+

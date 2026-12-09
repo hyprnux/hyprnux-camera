@@ -1,0 +1,48 @@
+# OmniVision OV08X40 behind the Intel CVS. Sources: docs/design/camera-rust-stack.md,
+# "Hardware and platform facts" and section 4; each value carries its label
+# there. A value nobody has measured yet is a neutral working value marked
+# "to measure at the calibration step".
+schema: hyprnux-camera-sensor/1
+sensor: {name: ov08x40, kind: color}
+modes:
+  # The one mode the CVS passes: SGRBG10 3856x2176 [measured]; image area
+  # (2, 0, 3852, 2176) [said].
+  - id: full
+    bus_code: SGRBG10_1X10
+    size: {w: 3856, h: 2176}
+    active_area: {x: 2, y: 0, w: 3852, h: 2176}
+    # HTS 672, 14.0 us per line [said]; 2500 lines = 35.0 ms [measured].
+    line_time_ns: 14000
+    # 2500..32767 lines, step 4 [said; range measured].
+    frame_length: {min_lines: 2500, max_lines: 32767, step_lines: 4}
+    # Minimum 4 lines [measured]; at most frame length - 4, 2496 at 2500
+    # [measured]. step_lines: to measure at the calibration step.
+    exposure: {min_lines: 4, step_lines: 1, margin_lines: 4}
+# 64 at 10 bits [said], every channel until the dark frames.
+black_level: {bits: 10, r: 64, gr: 64, gb: 64, b: 64}
+# Codes 128..1984 [measured]. unity_code 128 is the design's 1x (1984 = 15.5x)
+# and step_code 1: to measure at the calibration step.
+analogue_gain: {min_code: 128, max_code: 1984, unity_code: 128, step_code: 1}
+# 1024..4095, driver default 2560 [measured]; the stack holds the default.
+digital_gain: {min_code: 1024, max_code: 4095, driver_default: 2560}
+# Exposure 2, analogue gain 2, VBLANK 1 frame [measured].
+delays: {exposure: 2, analogue_gain: 2, vertical_blanking: 1}
+# D = 0.5 period until the phase-3 latch map: to measure at the calibration step.
+latch: {deadline_fraction: 0.5}
+# No group hold in the driver [measured].
+group_hold: false
+# K 2.93 DN/e-, read noise 13.81 DN2 at maximum analogue gain [said]; K bounded
+# 2.1..6.4 until the per-level fit [bounds measured]. The digital code is the
+# driver default the sensor runs at [deduced].
+noise: {k_dn_per_e: 2.93, read_dn2: 13.81, at: {analogue: 1984, digital: 2560}}
+# V4L2_CID_TEST_PATTERN menu index 2 is the colour bars [said].
+test_pattern: {colour_bars: 2}
+# The 16 positions of the 4x4 cell differ in gain, slowly over the frame (a
+# line pattern at full size and 720p): node gains 0.784..1.197, static over
+# frames within 0.0017 [measured, burst raw-20261119-1237]. The ISP
+# measures the field live per zone. A zone with a colour under min_level_dn
+# is filled from its neighbours; the first warm_up estimates are averaged,
+# then each moves the field by ema, at most cap per update; the ratios stay
+# in [bound, 1/bound]. ema 0.25 and min_level_dn 8 [tested on that burst];
+# warm_up, cap and bound: working values that hold the measured range.
+quad_field: {min_level_dn: 8, warm_up: 4, ema: 0.25, cap: 0.01, bound: 0.75}

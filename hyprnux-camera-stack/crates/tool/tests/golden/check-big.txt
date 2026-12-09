@@ -1,0 +1,1 @@
+~/.config/hyprnux/camera/big.toml: not read (over 64 KiB); the file is ignored, its last good version stays

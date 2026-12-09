@@ -1,0 +1,605 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@wikodit.fr>
+Date: Mon, 16 Nov 2026 02:50:37 +0100
+Subject: [PATCH] libcamera: pipeline: simple: Read a floor of the processed
+ output sizes from the ISP settings
+
+Why:
+
+The software ISP can scale its output down to a few pixels, and the
+stream formats offer every common size of that range, from 160x120 up.
+Clients that pick the size closest to a small default, or the first size
+offered, end up with a small image even though the sensor delivers far
+more.
+
+What changes:
+
+Add a min-size setting to the ISP settings file, "<width>x<height>" (1
+to 16384 each) or "off", with the LIBCAMERA_SOFTISP_MIN_SIZE variable
+over it as for the other settings. The simple pipeline handler reads it
+each time it generates a configuration with a processed stream and the
+software ISP in use, and raises the minimum of the processed output size
+ranges to the floor, on the step grid of each range: smaller sizes are
+neither offered in the stream formats nor accepted by validate(), which
+adjusts a smaller requested size up to the floor. A floor larger than a
+range keeps the largest size of that range only: at least one size
+always stays. The default size, the largest one, does not change. A
+process that generates its configuration once (the PipeWire plugin does
+it when the node is created) keeps the floor it read then.
+
+The settings reader now builds with the software ISP whether or not the
+GPU debayer is built, and so does its test, which gains cases for
+min-size, for the grid rounding, for the edges of the range and for a
+floor larger than every size.
+
+What does not change:
+
+Without the setting, or with "off", the floor is null and the sizes are
+exactly the ones offered before; the settings file is only read, with
+the warnings of the other settings. Raw streams and the converter path
+are not affected. A floor that is not a size, in the file or in the
+variable, is ignored with a warning, as the other settings are. The
+product turns the floor on by a line in the settings file of the tuning
+package, not in this code.
+---
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -48,6 +48,8 @@
+ #include "libcamera/internal/v4l2_subdevice.h"
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
++#include "software_isp/isp_settings.h"
++
+ namespace libcamera {
+ 
+ LOG_DEFINE_CATEGORY(SimplePipeline)
+@@ -393,6 +395,8 @@
+ 	bool needConversion() const { return needConversion_; }
+ 	const Transform &combinedTransform() const { return combinedTransform_; }
+ 
++	void setSizeFloor(const Size &floor) { sizeFloor_ = floor; }
++
+ private:
+ 	static constexpr unsigned int kNumBuffersDefault = 4;
+ 	static constexpr unsigned int kNumBuffersMax = 32;
+@@ -408,6 +412,12 @@
+ 	const SimpleCameraData::Configuration *pipeConfig_;
+ 	bool needConversion_;
+ 	Transform combinedTransform_;
++
++	/*
++	 * The floor of the processed output sizes, read once when the
++	 * configuration is generated, null for none
++	 */
++	Size sizeFloor_;
+ };
+ 
+ class SimplePipelineHandler : public PipelineHandler
+@@ -1247,6 +1257,24 @@
+ 		.grownBy(supportedSizes.min);
+ }
+ 
++/*
++ * Raise the minimum of a range of processed output sizes to the size floor,
++ * on the step grid of the range: the floored range only contains sizes of the
++ * original range, and keeps at least its largest size. A null floor leaves the
++ * range unchanged.
++ */
++SizeRange applySizeFloor(const SizeRange &sizes, const Size &floor)
++{
++	SizeRange floored = sizes;
++
++	floored.min.width = IspSettings::raiseMinimum(sizes.min.width, sizes.max.width,
++						      sizes.hStep, floor.width);
++	floored.min.height = IspSettings::raiseMinimum(sizes.min.height, sizes.max.height,
++						       sizes.vStep, floor.height);
++
++	return floored;
++}
++
+ } /* namespace */
+ 
+ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+@@ -1356,6 +1384,9 @@
+ 	if (!pipeConfig_)
+ 		pipeConfig_ = maxPipeConfig;
+ 
++	/* The processed output sizes, above the floor read with the settings. */
++	const SizeRange outputSizes = applySizeFloor(pipeConfig_->outputSizes, sizeFloor_);
++
+ 	LOG(SimplePipeline, Debug)
+ 		<< "Picked "
+ 		<< V4L2SubdeviceFormat{ pipeConfig_->code, pipeConfig_->sensorSize, {} }
+@@ -1450,7 +1481,7 @@
+ 			}
+ 		}
+ 
+-		if (!raw && !pipeConfig_->outputSizes.contains(cfg.size)) {
++		if (!raw && !outputSizes.contains(cfg.size)) {
+ 			Size adjustedSize = pipeConfig_->captureSize;
+ 			/*
+ 			 * The converter (when present) may not be able to output
+@@ -1458,8 +1489,8 @@
+ 			 * not guaranteed to be a valid output size. In such cases, use
+ 			 * the smaller valid output size closest to the requested.
+ 			 */
+-			if (!pipeConfig_->outputSizes.contains(adjustedSize))
+-				adjustedSize = adjustSize(cfg.size, pipeConfig_->outputSizes);
++			if (!outputSizes.contains(adjustedSize))
++				adjustedSize = adjustSize(cfg.size, outputSizes);
+ 			LOG(SimplePipeline, Debug)
+ 				<< "Adjusting size from " << cfg.size
+ 				<< " to " << adjustedSize;
+@@ -1526,7 +1557,7 @@
+ SimplePipelineHandler::generateConfiguration(Camera *camera, Span<const StreamRole> roles)
+ {
+ 	SimpleCameraData *data = cameraData(camera);
+-	std::unique_ptr<CameraConfiguration> config =
++	std::unique_ptr<SimpleCameraConfiguration> config =
+ 		std::make_unique<SimpleCameraConfiguration>(camera, data);
+ 
+ 	if (roles.empty())
+@@ -1546,6 +1577,29 @@
+ 			processedRequested = true;
+ 		}
+ 
++	/*
++	 * Read the floor of the processed output sizes from the settings of the
++	 * software ISP, each time a configuration is generated. Sizes below
++	 * the floor are neither offered nor accepted for the processed streams
++	 * of this configuration. Without the setting, the sizes are unchanged.
++	 */
++	Size sizeFloor;
++	if (data->swIsp_ && processedRequested) {
++		IspSettings settings = IspSettings::load(utils::secure_getenv);
++		for (const std::string &warning : settings.warnings)
++			LOG(SimplePipeline, Warning) << warning;
++
++		if (settings.minWidth && settings.minHeight) {
++			sizeFloor = Size(settings.minWidth, settings.minHeight);
++			LOG(SimplePipeline, Info)
++				<< "Processed output sizes from " << sizeFloor
++				<< " (" << IspSettings::sourceText(settings.minSizeSource)
++				<< ", file " << settings.path << " "
++				<< settings.fileState << ")";
++		}
++	}
++	config->setSizeFloor(sizeFloor);
++
+ 	/* Create the formats maps. */
+ 	std::map<PixelFormat, std::vector<SizeRange>> processedFormats;
+ 	std::map<PixelFormat, std::vector<SizeRange>> rawFormats;
+@@ -1553,7 +1607,8 @@
+ 	for (const SimpleCameraData::Configuration &cfg : data->configs_) {
+ 		rawFormats[cfg.captureFormat].push_back(cfg.captureSize);
+ 		for (PixelFormat format : cfg.outputFormats)
+-			processedFormats[format].push_back(cfg.outputSizes);
++			processedFormats[format].push_back(applySizeFloor(cfg.outputSizes,
++									  sizeFloor));
+ 	}
+ 
+ 	if (processedRequested && processedFormats.empty()) {
+--- a/src/libcamera/software_isp/isp_settings.cpp
++++ b/src/libcamera/software_isp/isp_settings.cpp
+@@ -11,7 +11,9 @@
+ #include <sstream>
+ #include <string.h>
+ #include <sys/stat.h>
++#include <tuple>
+ #include <unistd.h>
++#include <utility>
+ 
+ /**
+  * \file isp_settings.h
+@@ -24,11 +26,15 @@
+  *   a reduced output averages the sensor pixels
+  * - denoise: "off" or "on" ("0" or "1"), the spatial denoise pass
+  * - temporal: "off" ("0"), "t1", "t2" or "t3", the temporal denoise pass
++ * - min-size: "off" ("0"), or "<width>x<height>" in pixels, from 1 to 16384
++ *   each, the smallest processed output size that the simple pipeline handler
++ *   offers to applications
+  *
+  * For each setting, a valid value of its environment variable,
+- * LIBCAMERA_SOFTISP_REDUCTION, LIBCAMERA_SOFTISP_DENOISE or
+- * LIBCAMERA_SOFTISP_TEMPORAL, comes first, then the last valid line of the
+- * file, then the default: "even-nearest", "off" and "off". An empty variable
++ * LIBCAMERA_SOFTISP_REDUCTION, LIBCAMERA_SOFTISP_DENOISE,
++ * LIBCAMERA_SOFTISP_TEMPORAL or LIBCAMERA_SOFTISP_MIN_SIZE, comes first, then
++ * the last valid line of the file, then the default: "even-nearest", "off",
++ * "off" and "off". An empty variable
+  * counts as unset. A missing file, a file that cannot be read, an unknown key
+  * or value, in the file or in a variable, never fail: the setting falls back
+  * to the next source, with a warning except for a missing file.
+@@ -44,6 +50,9 @@
+ /* Ignored lines reported one by one, the others counted */
+ constexpr unsigned int kMaxLineWarnings = 5;
+ 
++/* The largest width or height of the min-size setting */
++constexpr unsigned int kMaxMinSize = 16384;
++
+ std::string trim(const std::string &text)
+ {
+ 	const char *blanks = " \t\r";
+@@ -93,6 +102,43 @@
+ 	return std::nullopt;
+ }
+ 
++/* A decimal number from 1 to kMaxMinSize, digits only */
++std::optional<unsigned int> parseDimension(const std::string &text)
++{
++	if (text.empty() || text.size() > 5)
++		return std::nullopt;
++
++	unsigned int value = 0;
++	for (char c : text) {
++		if (c < '0' || c > '9')
++			return std::nullopt;
++		value = value * 10 + (c - '0');
++	}
++
++	if (value < 1 || value > kMaxMinSize)
++		return std::nullopt;
++
++	return value;
++}
++
++/* "off" or "0" for no floor, or "<width>x<height>" */
++std::optional<std::pair<unsigned int, unsigned int>> parseMinSize(const std::string &value)
++{
++	if (value == "off" || value == "0")
++		return std::pair<unsigned int, unsigned int>(0, 0);
++
++	size_t x = value.find('x');
++	if (x == std::string::npos)
++		return std::nullopt;
++
++	std::optional<unsigned int> width = parseDimension(value.substr(0, x));
++	std::optional<unsigned int> height = parseDimension(value.substr(x + 1));
++	if (!width || !height)
++		return std::nullopt;
++
++	return std::pair<unsigned int, unsigned int>(*width, *height);
++}
++
+ const char *sourceName(IspSettings::Source source)
+ {
+ 	switch (source) {
+@@ -144,12 +190,56 @@
+ 	     << (denoise ? "on" : "off")
+ 	     << " (" << sourceName(denoiseSource) << "), temporal "
+ 	     << (temporal.empty() ? "off" : temporal)
+-	     << " (" << sourceName(temporalSource) << "); file " << path
++	     << " (" << sourceName(temporalSource) << "), min-size ";
++	if (minWidth && minHeight)
++		text << minWidth << "x" << minHeight;
++	else
++		text << "off";
++	text << " (" << sourceName(minSizeSource) << "); file " << path
+ 	     << " " << fileState;
+ 
+ 	return text.str();
+ }
+ 
++/**
++ * \brief The name of a source of a setting, for the log
++ * \param[in] source The source
++ * \return "environment", "file" or "default"
++ */
++const char *IspSettings::sourceText(Source source)
++{
++	return sourceName(source);
++}
++
++/**
++ * \brief Raise the minimum of a range of sizes to a floor, on its step grid
++ * \param[in] min The minimum of the range, in pixels
++ * \param[in] max The maximum of the range, in pixels
++ * \param[in] step The step of the range, 0 for any value
++ * \param[in] floor The floor, in pixels
++ *
++ * The new minimum is the smallest value of the grid min + k * step that is not
++ * below the floor, so that the raised range contains no value that the
++ * original range doesn't contain. A floor above the largest value of the grid
++ * gives that largest value: the range keeps at least one value. A floor at or
++ * below the minimum leaves the minimum unchanged.
++ *
++ * \return The new minimum
++ */
++unsigned int IspSettings::raiseMinimum(unsigned int min, unsigned int max,
++				       unsigned int step, unsigned int floor)
++{
++	if (floor <= min || max <= min)
++		return min;
++
++	unsigned int grid = step ? step : 1;
++	unsigned int top = min + (max - min) / grid * grid;
++	if (floor >= top)
++		return top;
++
++	return min + (floor - min + grid - 1) / grid * grid;
++}
++
+ void IspSettings::readFile()
+ {
+ 	/* O_NONBLOCK: a FIFO must not block the configuration */
+@@ -272,6 +362,15 @@
+ 
+ 			temporal = *variant;
+ 			temporalSource = Source::File;
++		} else if (key == "min-size") {
++			auto size = parseMinSize(value);
++			if (!size) {
++				ignore("unknown min-size " + quote(value));
++				continue;
++			}
++
++			std::tie(minWidth, minHeight) = *size;
++			minSizeSource = Source::File;
+ 		} else {
+ 			ignore("unknown key " + quote(key));
+ 		}
+@@ -319,6 +418,18 @@
+ 					   quote(value) + ", ignored");
+ 		}
+ 	}
++
++	value = getEnv("LIBCAMERA_SOFTISP_MIN_SIZE");
++	if (value && *value) {
++		auto size = parseMinSize(value);
++		if (size) {
++			std::tie(minWidth, minHeight) = *size;
++			minSizeSource = Source::Environment;
++		} else {
++			warnings.push_back("LIBCAMERA_SOFTISP_MIN_SIZE: unknown min-size " +
++					   quote(value) + ", ignored");
++		}
++	}
+ }
+ 
+ } /* namespace libcamera */
+--- a/src/libcamera/software_isp/isp_settings.h
++++ b/src/libcamera/software_isp/isp_settings.h
+@@ -8,6 +8,10 @@
+  * the file takes effect the next time an application starts the camera, even
+  * in a process that keeps the library loaded.
+  *
++ * The simple pipeline handler also reads the floor of the processed output
++ * sizes each time it generates a configuration, with the CPU and the GPU
++ * software ISP alike.
++ *
+  * isp_settings.h and isp_settings.cpp use the C and C++ standard libraries
+  * only: the caller logs the warnings and the summary.
+  */
+@@ -36,6 +40,11 @@
+ 
+ 	static IspSettings load(GetEnv getEnv);
+ 
++	static const char *sourceText(Source source);
++
++	static unsigned int raiseMinimum(unsigned int min, unsigned int max,
++					 unsigned int step, unsigned int floor);
++
+ 	std::string summary() const;
+ 
+ 	/* "even-nearest", "even-floor", "even-ceil" or "footprint" */
+@@ -44,10 +53,14 @@
+ 	bool denoise = false;
+ 	/* "t1", "t2" or "t3", or empty for no temporal denoise pass */
+ 	std::string temporal;
++	/* The floor of the processed output sizes, 0 x 0 for none */
++	unsigned int minWidth = 0;
++	unsigned int minHeight = 0;
+ 
+ 	Source reductionSource = Source::Default;
+ 	Source denoiseSource = Source::Default;
+ 	Source temporalSource = Source::Default;
++	Source minSizeSource = Source::Default;
+ 
+ 	/* The file, and "read", "not found" or "not read" */
+ 	std::string path;
+--- a/src/libcamera/software_isp/meson.build
++++ b/src/libcamera/software_isp/meson.build
+@@ -23,6 +23,7 @@
+     'benchmark.cpp',
+     'debayer.cpp',
+     'debayer_cpu.cpp',
++    'isp_settings.cpp',
+     'software_isp.cpp',
+     'swstats_cpu.cpp',
+ ])
+@@ -32,7 +33,6 @@
+     libcamera_internal_sources += files([
+         '../egl.cpp',
+         'debayer_egl.cpp',
+-        'isp_settings.cpp',
+     ])
+     libcamera_deps += [
+         libegl,
+--- a/test/software_isp/meson.build
++++ b/test/software_isp/meson.build
+@@ -1,11 +1,11 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+-if not is_variable('mesa_works') or not mesa_works
++if not is_variable('softisp_enabled') or not softisp_enabled
+     subdir_done()
+ endif
+ 
+-# The ISP settings that DebayerEGL reads, built without the library: no
+-# camera, no GPU
++# The ISP settings that DebayerEGL and the simple pipeline handler read, built
++# without the library: no camera, no GPU
+ softisp_settings = executable('softisp-settings',
+                               ['softisp_settings.cpp',
+                                '../../src/libcamera/software_isp/isp_settings.cpp'],
+@@ -14,6 +14,10 @@
+ 
+ test('softisp-settings', softisp_settings, suite : 'software_isp')
+ 
++if not is_variable('mesa_works') or not mesa_works
++    subdir_done()
++endif
++
+ libgbm = dependency('gbm', required : false)
+ if not libgbm.found()
+     subdir_done()
+--- a/test/software_isp/softisp_settings.cpp
++++ b/test/software_isp/softisp_settings.cpp
+@@ -116,6 +116,24 @@
+ 	return settings;
+ }
+ 
++/* Load, print what the library would log, check the min-size setting */
++void runMinSize(const std::string &title, unsigned int width, unsigned int height,
++		IspSettings::Source source, unsigned int warnings)
++{
++	std::cout << "== " << title << std::endl;
++
++	IspSettings settings = IspSettings::load(testGetEnv);
++	for (const std::string &warning : settings.warnings)
++		std::cout << "  WARN " << warning << std::endl;
++	std::cout << "  INFO " << settings.summary() << std::endl;
++
++	check("min-size " + std::to_string(width) + "x" + std::to_string(height) +
++		      " (" + sourceText(source) + ")",
++	      settings.minWidth == width && settings.minHeight == height &&
++		      settings.minSizeSource == source);
++	check(std::to_string(warnings) + " warning(s)", settings.warnings.size() == warnings);
++}
++
+ } /* namespace */
+ 
+ int main()
+@@ -257,6 +275,132 @@
+ 		  << "  INFO " << fixed.summary() << std::endl;
+ 	check(std::string("path ") + IspSettings::kPath, fixed.path == IspSettings::kPath);
+ 
++	/* 13. min-size: off without the key, from the file, from the variable */
++	testEnvironment = { { settingsFile, file.path() } };
++	file.write(product);
++	runMinSize("13a. min-size without the key", 0, 0, Source::Default, 0);
++	file.write(product + "min-size = 1280x720\n");
++	runMinSize("13b. min-size in the file", 1280, 720, Source::File, 0);
++	file.write(product + "min-size = 1280x720\nmin-size = off  # the last valid line wins\n");
++	runMinSize("13c. min-size off in the file", 0, 0, Source::File, 0);
++	file.write(product + "\tmin-size\t=\t1920x1080\r\n");
++	runMinSize("13d. min-size with blanks", 1920, 1080, Source::File, 0);
++	testEnvironment = {
++		{ settingsFile, file.path() },
++		{ "LIBCAMERA_SOFTISP_MIN_SIZE", "off" },
++	};
++	runMinSize("13e. variable off over the file", 0, 0, Source::Environment, 0);
++	testEnvironment = {
++		{ settingsFile, file.path() },
++		{ "LIBCAMERA_SOFTISP_MIN_SIZE", "640x480" },
++	};
++	runMinSize("13f. variable over the file", 640, 480, Source::Environment, 0);
++	testEnvironment = {
++		{ settingsFile, file.path() },
++		{ "LIBCAMERA_SOFTISP_MIN_SIZE", "" },
++	};
++	runMinSize("13g. empty variable", 1920, 1080, Source::File, 0);
++
++	/* 14. min-size: values that are not sizes, the file value stays */
++	testEnvironment = {
++		{ settingsFile, file.path() },
++		{ "LIBCAMERA_SOFTISP_MIN_SIZE", "720p" },
++	};
++	file.write("min-size = 1280x720\n"
++		   "min-size = 1280X720\n"
++		   "min-size = 1280*720\n"
++		   "min-size = 0x720\n"
++		   "min-size = 1280x\n"
++		   "min-size = -1280x720\n"
++		   "min-size = 16385x720\n"
++		   "min-size = 1280 x 720\n");
++	runMinSize("14. unknown min-size values", 1280, 720, Source::File, 7);
++
++	/* 15. The other settings are unchanged by min-size */
++	testEnvironment = { { settingsFile, file.path() } };
++	file.write(product + "min-size = 1280x720\n");
++	run("15. other settings with min-size", "even-ceil", Source::File, true,
++	    Source::File, "t3", Source::File, "read", 0);
++
++	/* 16. raiseMinimum() on the output sizes of the GPU ISP for the sensor */
++	std::cout << "== 16. raiseMinimum" << std::endl;
++	check("width 2..3852 step 2, floor 1280 -> 1280",
++	      IspSettings::raiseMinimum(2, 3852, 2, 1280) == 1280);
++	check("height 2..2176 step 2, floor 720 -> 720",
++	      IspSettings::raiseMinimum(2, 2176, 2, 720) == 720);
++	check("odd floor stays on the grid: 2..3852 step 2, floor 1281 -> 1282",
++	      IspSettings::raiseMinimum(2, 3852, 2, 1281) == 1282);
++	check("grid from the minimum: 3..100 step 4, floor 10 -> 11",
++	      IspSettings::raiseMinimum(3, 100, 4, 10) == 11);
++	check("floor above the range: 2..2176 step 2, floor 4000 -> 2176",
++	      IspSettings::raiseMinimum(2, 2176, 2, 4000) == 2176);
++	check("maximum off the grid: 2..101 step 4, floor 200 -> 98",
++	      IspSettings::raiseMinimum(2, 101, 4, 200) == 98);
++	check("floor below the minimum: 160..3852 step 2, floor 100 -> 160",
++	      IspSettings::raiseMinimum(160, 3852, 2, 100) == 160);
++	check("no floor: 2..3852 step 2, floor 0 -> 2",
++	      IspSettings::raiseMinimum(2, 3852, 2, 0) == 2);
++	check("step 0: 2..3852, floor 1281 -> 1281",
++	      IspSettings::raiseMinimum(2, 3852, 0, 1281) == 1281);
++	check("fixed size: 640..640, floor 1280 -> 640",
++	      IspSettings::raiseMinimum(640, 640, 0, 1280) == 640);
++
++	/* 17. raiseMinimum() at the edges of the range */
++	std::cout << "== 17. raiseMinimum at the edges" << std::endl;
++	check("floor at the minimum: 160..3852 step 2, floor 160 -> 160",
++	      IspSettings::raiseMinimum(160, 3852, 2, 160) == 160);
++	check("floor one above the minimum: 2..3852 step 2, floor 3 -> 4",
++	      IspSettings::raiseMinimum(2, 3852, 2, 3) == 4);
++	check("floor at the maximum: 2..2176 step 2, floor 2176 -> 2176",
++	      IspSettings::raiseMinimum(2, 2176, 2, 2176) == 2176);
++	check("step larger than the range: 2..3 step 4, floor 3 -> 2",
++	      IspSettings::raiseMinimum(2, 3, 4, 3) == 2);
++	check("maximum below the minimum: 640..320 step 2, floor 1280 -> 640",
++	      IspSettings::raiseMinimum(640, 320, 2, 1280) == 640);
++
++	/*
++	 * 18. A floor larger than every size keeps one size: the largest of the
++	 * range, in both directions
++	 */
++	std::cout << "== 18. floor larger than every size" << std::endl;
++	unsigned int keptWidth = IspSettings::raiseMinimum(2, 3852, 2, 16384);
++	unsigned int keptHeight = IspSettings::raiseMinimum(2, 2176, 2, 16384);
++	check("floor 16384x16384 on 2x2..3852x2176 step 2x2 keeps 3852x2176",
++	      keptWidth == 3852 && keptHeight == 2176);
++	check("the kept size is in the range: on the grid, not above the maximum",
++	      keptWidth <= 3852 && keptHeight <= 2176 &&
++		      (keptWidth - 2) % 2 == 0 && (keptHeight - 2) % 2 == 0);
++
++	/* 19. min-size: more values, the summary without the key */
++	testEnvironment = { { settingsFile, file.path() } };
++	file.write(product);
++	IspSettings noKey = IspSettings::load(testGetEnv);
++	std::cout << "== 19a. summary without the key" << std::endl
++		  << "  INFO " << noKey.summary() << std::endl;
++	check("summary says min-size off (default)",
++	      noKey.summary().find("min-size off (default)") != std::string::npos);
++	testEnvironment = {
++		{ settingsFile, file.path() },
++		{ "LIBCAMERA_SOFTISP_MIN_SIZE", "1280" },
++	};
++	runMinSize("19b. unknown variable, no key in the file", 0, 0, Source::Default, 1);
++	file.write(product + "min-size = 1280x720\n");
++	testEnvironment = {
++		{ settingsFile, file.path() },
++		{ "LIBCAMERA_SOFTISP_MIN_SIZE", "0" },
++	};
++	runMinSize("19c. variable 0 over the file", 0, 0, Source::Environment, 0);
++	testEnvironment = { { settingsFile, file.path() } };
++	file.write("min-size = 1x1  # the smallest floor\n");
++	runMinSize("19d. smallest floor with a comment", 1, 1, Source::File, 0);
++	file.write("min-size = 16384x16384\n"
++		   "min-size = 012800x720\n"
++		   "min-size = 1280x720x2\n"
++		   "min-size = x720\n"
++		   "min-size = 1280x0\n");
++	runMinSize("19e. largest floor, then values that are not sizes", 16384, 16384,
++		   Source::File, 4);
++
+ 	std::cout << (failures ? "RESULT: FAIL " : "RESULT: PASS ")
+ 		  << failures << " failure(s)" << std::endl;
+ 

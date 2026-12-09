@@ -1,0 +1,219 @@
+Hyprnux: media: i2c: ov08x40: Fix the exposure maximum and the pixel rate
+
+The vertical blanking and exposure controls count lines of
+(HTS << exposure_shift) / SCLK: the VTS and exposure registers count
+periods of HTS / SCLK, and in the modes with an exposure_shift of 1 a line
+lasts two of them. Two values the driver gives userspace do not follow
+that unit.
+
+The exposure maximum. When the vertical blanking changes, the driver sets
+the exposure maximum to ((height + vblank) << exposure_shift) - margin,
+the frame length in register units (half lines when exposure_shift is 1),
+while the control counts lines. With the default vertical blanking of the
+3856x2176 modes, the maximum becomes 4992 lines for a frame of 2500 lines.
+Every exposure above 2496 asks the sensor for more than the frame and
+gives the image of 2496, so an exposure loop has a dead upper half. At
+probe the driver sets yet another value, vts_def - margin = 2492, with the
+margin taken in lines. Compute the maximum in lines in both places, with
+the mode's margin in register units:
+
+	(((height + vblank) << exposure_shift) - margin) >> exposure_shift
+
+which is 2496 for the 3856x2176 and 3856x2416 modes at their default
+vertical blanking. The default exposure still follows the maximum.
+
+The pixel rate. Userspace computes the line time as
+(width + hblank) / pixel_rate. The driver derives the pixel rate from the
+link frequency, always for four lanes: 320 MHz at 400 MHz, and 599.2 MHz
+at 749 MHz, which the control range clamps to 320 MHz. The 2-lane
+3856x2176 mode at 749 MHz programs an HTS of 0x2a0, not 0x280: its line
+lasts 2 * 672 / 96 MHz = 14.0 us, but userspace reads 4266 / 320 MHz =
+13.33 us, so frame durations and exposure times come out 5 % short
+(30 fps reported, 28.57 fps measured). Give each mode the pixel rate of
+its own line timing instead:
+
+	pixel_rate = llp * SCLK / (HTS << exposure_shift)
+
+that is 304714285 Hz for the 2-lane 3856x2176 mode, 319950000 Hz for the
+4-lane 3856x2416 and 3856x2176 modes (llp 0x10aa is 4266.67 rounded down),
+and 320000000 Hz for the 4-lane 1928x1208 mode. The new hts field of each
+mode holds the HTS its register lists program (0x380c-0x380d). The link
+frequency control does not change: it is what CSI-2 receivers read.
+OV08X40_DATA_LANES and link_freq_to_pixel_rate() have no user left and go.
+
+Measured on a 2-lane module at the default vertical blanking: frames
+35.0 ms apart (VTS 5000 half lines of 7.0 us), and an exposure step from
+4992 to 2496 lines changes the raw signal by less than 1 % while an
+analogue gain step of one half halves it.
+
+Applies after 0001 and 0002, on ov08x40.c of Linux 7.3.4. Upstream, this
+would be two patches, and the 2-lane 1928x1088 mode, which 0001 removes
+here, would need its hts (0x2f0) too.
+---
+--- a/ov08x40.c
++++ b/ov08x40.c
+@@ -151,6 +151,9 @@
+ 	/* Line Length Pixels */
+ 	u32 llp;
+ 
++	/* HTS, as the register lists program it (0x380c-0x380d) */
++	u32 hts;
++
+ 	/* Index of Link frequency config to be used */
+ 	u32 link_freq_index;
+ 	/* Default register values */
+@@ -1194,18 +1197,41 @@
+ #define OV08X40_LINK_FREQ_749MHZ	749000000ULL
+ #define OV08X40_SCLK_96MHZ		96000000ULL
+ #define OV08X40_XVCLK			19200000
+-#define OV08X40_DATA_LANES		4
+ 
+ /*
+- * pixel_rate = link_freq * data-rate * nr_of_lanes / bits_per_sample
+- * data rate => double data rate; number of lanes => 4; bits per pixel => 10
++ * The sensor counts the line length, HTS, in periods of SCLK, and its VTS and
++ * exposure registers in periods of HTS / SCLK. In the modes with an
++ * exposure_shift of 1 a line lasts two such periods, and the vertical
++ * blanking and exposure controls count lines. So in every mode
++ *
++ *	tline = (HTS << exposure_shift) / SCLK
++ *
++ * Userspace computes the line time as (width + hblank) / pixel_rate, that is
++ * llp / pixel_rate. The pixel rate that gives the real line time is then
++ *
++ *	pixel_rate = llp * SCLK / (HTS << exposure_shift)
++ *
++ * This is not the CSI-2 data rate, which V4L2_CID_LINK_FREQ reports: the
++ * width pixels of a line only have to fit on the link within tline.
+  */
+-static u64 link_freq_to_pixel_rate(u64 f)
++static u64 ov08x40_pixel_rate(const struct ov08x40_mode *mode)
+ {
+-	f *= 2 * OV08X40_DATA_LANES;
+-	do_div(f, 10);
++	u64 rate = (u64)mode->llp * OV08X40_SCLK_96MHZ;
++
++	do_div(rate, mode->hts << mode->exposure_shift);
++
++	return rate;
++}
+ 
+-	return f;
++/*
++ * The largest exposure, in lines like the exposure control, for a vertical
++ * blanking of vblank lines: the frame length in register units, less the
++ * mode's margin, shifted back to lines.
++ */
++static u32 ov08x40_exposure_max(const struct ov08x40_mode *mode, u32 vblank)
++{
++	return (((mode->height + vblank) << mode->exposure_shift) -
++		mode->exposure_margin) >> mode->exposure_shift;
+ }
+ 
+ /* Menu items for LINK_FREQ V4L2 control */
+@@ -1238,6 +1264,7 @@
+ 		.vts_def = OV08X40_VTS_30FPS,
+ 		.vts_min = OV08X40_VTS_30FPS,
+ 		.llp = 0x10aa, /* in normal mode, tline time = 2 * HTS / SCLK */
++		.hts = OV08X40_HTS_30FPS,
+ 		.lanes = 4,
+ 		.reg_list = {
+ 			.num_of_regs = ARRAY_SIZE(mode_3856x2416_regs),
+@@ -1259,6 +1286,7 @@
+ 		.vts_def = OV08X40_VTS_30FPS,
+ 		.vts_min = OV08X40_VTS_30FPS,
+ 		.llp = 0x10aa, /* in normal mode, tline time = 2 * HTS / SCLK */
++		.hts = OV08X40_HTS_30FPS,
+ 		.lanes = 4,
+ 		.reg_list = {
+ 			.num_of_regs = ARRAY_SIZE(mode_3856x2176_regs_800mbps),
+@@ -1281,6 +1309,7 @@
+ 		.vts_def = OV08X40_VTS_BIN_30FPS,
+ 		.vts_min = OV08X40_VTS_BIN_30FPS,
+ 		.llp = 0x960,
++		.hts = 0x2d0,
+ 		.lanes = 4,
+ 		.reg_list = {
+ 			.num_of_regs = ARRAY_SIZE(mode_1928x1208_regs),
+@@ -1302,6 +1331,7 @@
+ 		.vts_def = OV08X40_VTS_30FPS,
+ 		.vts_min = OV08X40_VTS_30FPS,
+ 		.llp = 0x10aa, /* in normal mode, tline time = 2 * HTS / SCLK */
++		.hts = 0x2a0,
+ 		.lanes = 2,
+ 		.reg_list = {
+ 			.num_of_regs = ARRAY_SIZE(mode_3856x2176_regs_1500mbps),
+@@ -1706,14 +1736,7 @@
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_VBLANK:
+ 		/* Update max exposure while meeting expected vblanking */
+-		/*
+-		 * because in normal mode, 1 HTS = 0.5 tline
+-		 * fps = sclk / hts / vts
+-		 * so the vts value needs to be double
+-		 */
+-		max = ((ov08x->cur_mode->height + ctrl->val) <<
+-			ov08x->cur_mode->exposure_shift) -
+-			ov08x->cur_mode->exposure_margin;
++		max = ov08x40_exposure_max(ov08x->cur_mode, ctrl->val);
+ 
+ 		__v4l2_ctrl_modify_range(ov08x->exposure,
+ 					 ov08x->exposure->minimum,
+@@ -1879,7 +1902,6 @@
+ 	s32 vblank_min;
+ 	s64 h_blank;
+ 	s64 pixel_rate;
+-	s64 link_freq;
+ 	u64 steps;
+ 
+ 	mutex_lock(&ov08x->mutex);
+@@ -1902,8 +1924,7 @@
+ 	} else {
+ 		ov08x->cur_mode = mode;
+ 		__v4l2_ctrl_s_ctrl(ov08x->link_freq, mode->link_freq_index);
+-		link_freq = link_freq_menu_items[mode->link_freq_index];
+-		pixel_rate = link_freq_to_pixel_rate(link_freq);
++		pixel_rate = ov08x40_pixel_rate(mode);
+ 		__v4l2_ctrl_s_ctrl_int64(ov08x->pixel_rate, pixel_rate);
+ 
+ 		/* Update limits and set FPS to default */
+@@ -2154,6 +2175,7 @@
+ 	s64 pixel_rate_min;
+ 	s64 pixel_rate_max;
+ 	const struct ov08x40_mode *mode;
++	unsigned int i;
+ 	int ret;
+ 
+ 	ctrl_hdlr = &ov08x->ctrl_handler;
+@@ -2172,15 +2194,19 @@
+ 	if (ov08x->link_freq)
+ 		ov08x->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 
+-	pixel_rate_max = link_freq_to_pixel_rate(link_freq_menu_items[0]);
++	/* A range that holds the pixel rate of every mode */
++	pixel_rate_max = 0;
++	for (i = 0; i < ARRAY_SIZE(supported_modes); i++)
++		pixel_rate_max = max_t(s64, pixel_rate_max,
++				       ov08x40_pixel_rate(&supported_modes[i]));
+ 	pixel_rate_min = 0;
++	mode = ov08x->cur_mode;
+ 	/* By default, PIXEL_RATE is read only */
+ 	ov08x->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &ov08x40_ctrl_ops,
+ 					      V4L2_CID_PIXEL_RATE,
+ 					      pixel_rate_min, pixel_rate_max,
+-					      1, pixel_rate_max);
++					      1, ov08x40_pixel_rate(mode));
+ 
+-	mode = ov08x->cur_mode;
+ 	vblank_def = mode->vts_def - mode->height;
+ 	vblank_min = mode->vts_min - mode->height;
+ 	ov08x->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &ov08x40_ctrl_ops,
+@@ -2197,7 +2223,7 @@
+ 	if (ov08x->hblank)
+ 		ov08x->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 
+-	exposure_max = mode->vts_def - OV08X40_EXPOSURE_MAX_MARGIN;
++	exposure_max = ov08x40_exposure_max(mode, vblank_def);
+ 	ov08x->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &ov08x40_ctrl_ops,
+ 					    V4L2_CID_EXPOSURE,
+ 					    OV08X40_EXPOSURE_MIN,

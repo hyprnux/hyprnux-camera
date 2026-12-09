@@ -1,0 +1,307 @@
+From 2da6435097ab6411e164080f882bb9c2415ce803 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Mon, 16 Nov 2026 17:05:08 +0100
+Subject: [PATCH] feat(packaging): Hyprnux unit opens only V4L2 and TPM nodes,
+ pins the system bus
+
+The unbuilt models package goes: the Hyprnux package now ships the weights.
+---
+ crates/gazed/tests/hyprnux_packaging.rs | 74 +++++++++----------------
+ packaging/hyprnux/README.md             | 17 +++---
+ packaging/hyprnux/config.toml           |  6 +-
+ packaging/hyprnux/gaze-models/NOTICE    | 25 ---------
+ packaging/hyprnux/gaze-models/PKGBUILD  | 59 --------------------
+ packaging/hyprnux/gazed.service         |  9 +++
+ 6 files changed, 46 insertions(+), 144 deletions(-)
+ delete mode 100644 packaging/hyprnux/gaze-models/NOTICE
+ delete mode 100644 packaging/hyprnux/gaze-models/PKGBUILD
+
+diff --git a/crates/gazed/tests/hyprnux_packaging.rs b/crates/gazed/tests/hyprnux_packaging.rs
+index d900689..ac47867 100644
+--- a/crates/gazed/tests/hyprnux_packaging.rs
++++ b/crates/gazed/tests/hyprnux_packaging.rs
+@@ -41,13 +41,20 @@ fn the_hardened_unit_drops_the_download_retry_loop() {
+ 
+ #[test]
+ fn the_hardened_unit_keeps_every_other_upstream_setting() {
+-    // Only the network lines may differ; everything else must match upstream.
+-    let hyprnux_only = ["IPAddressDeny", "ReadOnlyPaths", "CacheDirectoryMode"];
++    // Only the network, device and bus lines may differ; everything else must match upstream.
++    let hyprnux_only = [
++        "IPAddressDeny",
++        "ReadOnlyPaths",
++        "CacheDirectoryMode",
++        "DevicePolicy",
++        "DeviceAllow",
++    ];
+     let changed = ["RestrictAddressFamilies", "StartLimitIntervalSec"];
+     let settings = |unit: &str| -> Vec<String> {
+         unit.lines()
+             .map(str::trim)
+             .filter(|line| !line.is_empty() && !line.starts_with('#'))
++            .filter(|line| *line != SYSTEM_BUS_LINE)
+             .filter(|line| {
+                 let key = line.split_once('=').map_or(*line, |(k, _)| k.trim());
+                 !hyprnux_only.contains(&key) && !changed.contains(&key)
+@@ -58,56 +65,29 @@ fn the_hardened_unit_keeps_every_other_upstream_setting() {
+     assert_eq!(settings(HARDENED_UNIT), settings(UPSTREAM_UNIT));
+ }
+ 
+-const MODELS_PKGBUILD: &str = include_str!("../../../packaging/hyprnux/gaze-models/PKGBUILD");
+-const MODELS_SOURCE: &str = include_str!("../src/models.rs");
+-
+-/// The `const <name>: &str = "<sha256>";` value pinned in models.rs.
+-fn pinned(name: &str) -> &'static str {
+-    let start = MODELS_SOURCE
+-        .find(&format!("const {name}: &str ="))
+-        .unwrap_or_else(|| panic!("{name} is not pinned in models.rs"));
+-    let rest = &MODELS_SOURCE[start..];
+-    let open = rest.find('"').unwrap() + 1;
+-    let close = open + rest[open..].find('"').unwrap();
+-    &rest[open..close]
+-}
++const SYSTEM_BUS_LINE: &str =
++    "Environment=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket";
+ 
+ #[test]
+-fn the_models_package_ships_exactly_the_pinned_free_weights() {
+-    for (file, constant) in [
+-        ("minifasnet_v2.onnx", "LIVENESS_MODEL_SHA256"),
+-        ("flir_ir_liveness.onnx", "IR_LIVENESS_MODEL_SHA256"),
+-        ("open_closed_eye.onnx", "EYE_STATE_MODEL_SHA256"),
+-    ] {
+-        let sha = pinned(constant);
+-        assert_eq!(sha.len(), 64, "{constant}");
+-        assert!(
+-            MODELS_PKGBUILD.contains(&format!("\"{file}::")),
+-            "{file} source"
+-        );
+-        assert!(MODELS_PKGBUILD.contains(&format!("'{sha}'")), "{file} sum");
+-    }
++fn the_hardened_unit_opens_only_video_and_tpm_devices() {
++    assert_eq!(unit_values(HARDENED_UNIT, "DevicePolicy"), ["closed"]);
++    assert_eq!(
++        unit_values(HARDENED_UNIT, "DeviceAllow"),
++        ["char-video4linux rw", "/dev/tpmrm0 rw"]
++    );
++    assert!(unit_values(HARDENED_UNIT, "PrivateDevices").is_empty());
+ }
+ 
+ #[test]
+-fn the_models_package_leaves_the_recognition_slot_empty() {
+-    // InsightFace weights are non-commercial: nothing ships until the licence is decided.
+-    for constant in [
+-        "DET_500M_SHA256",
+-        "W600K_MBF_SHA256",
+-        "DET_10G_SHA256",
+-        "W600K_R50_SHA256",
+-    ] {
+-        assert!(!MODELS_PKGBUILD.contains(pinned(constant)), "{constant}");
+-    }
+-    let sources = MODELS_PKGBUILD
+-        .lines()
+-        .filter(|line| !line.trim_start().starts_with('#'))
+-        .collect::<Vec<_>>()
+-        .join("\n");
+-    for forbidden in ["insightface", "buffalo", "w600k", "det_500m", "det_10g"] {
+-        assert!(!sources.contains(forbidden), "{forbidden}");
+-    }
++fn the_hardened_unit_pins_the_system_bus_socket() {
++    assert_eq!(
++        HARDENED_UNIT
++            .lines()
++            .filter(|line| line.trim() == SYSTEM_BUS_LINE)
++            .count(),
++        1
++    );
++    assert!(!UPSTREAM_UNIT.contains("DBUS_SYSTEM_BUS_ADDRESS"));
+ }
+ 
+ const HYPRNUX_CONFIG: &str = concat!(
+diff --git a/packaging/hyprnux/README.md b/packaging/hyprnux/README.md
+index 1e5649f..c878349 100644
+--- a/packaging/hyprnux/README.md
++++ b/packaging/hyprnux/README.md
+@@ -1,19 +1,16 @@
+-# Hyprnux packaging of Gaze (not built yet)
++# Hyprnux packaging of Gaze
+ 
+-Files here are Hyprnux's, not upstream's. They go to `packages/gaze/` and
+-`packages/gaze-models/` in the Hyprnux repository.
++Files here are Hyprnux's, not upstream's. The `hyprnux-gaze` package of the
++Hyprnux repository installs them, with the model weights.
+ 
+ - `gazed.service`: unit for `gazed` built with `--no-default-features`. No
+-  `AF_INET`/`AF_INET6`, `IPAddressDeny=any`, default start limit.
++  `AF_INET`/`AF_INET6`, `IPAddressDeny=any`, default start limit, only V4L2
++  and `/dev/tpmrm0` among device nodes, system bus pinned to its socket.
+   `crates/gazed/tests/hyprnux_packaging.rs` checks it against upstream's unit.
+-- `gaze-models/`: package, not built yet, of the free weights (MiniFASNet-V2 Apache-2.0,
+-  FLIR IR liveness MIT, open-closed-eye Apache-2.0), with the sums pinned in
+-  `crates/gazed/src/models.rs`. The detection and recognition slot is empty
+-  until the licence is decided; without it `gazed` does not start.
+ - `config.toml`: `/etc/gaze/config.toml`, IR only (`rgb = ""`), `ir_model = true`,
+   `host_key_fallback = true` (no TPM: root-only key file, the daemon reports
+   `StorageProtection = "host-key"` for Settings to warn).
+-  `cameras.ir` is filled in by the camera work.
++  `cameras.ir` is set per machine.
+ 
+ ## IR input: what Gaze expects and what the IR sensor gives
+ 
+@@ -24,7 +21,7 @@ Files here are Hyprnux's, not upstream's. They go to `packages/gaze/` and
+ | Size | source caps free, or forced by `ir_frame_width/height`; the appsink then asks `height=480`, PAR 1/1, so `videoscale` rescales | one mode, 648x368, so about 845x480 after `videoscale` |
+ | Pipeline setup | opens the node only | media links and subdev formats must be set first (media controller) |
+ | Exposure | none (Gaze never sets it) | no auto exposure; `EXPOSURE`, `ANALOGUE_GAIN`, `DIGITAL_GAIN` by hand |
+-| Emitter | UVC extension unit only | driven by the sensor stack |
++| Emitter | UVC extension unit only | driven by the sensor stack |
+ 
+ Model inputs on that frame (648x368 from the sensor, about 845x480 BGR in
+ Gaze, from `camera_pipeline` and the appsink caps in
+diff --git a/packaging/hyprnux/config.toml b/packaging/hyprnux/config.toml
+index 0b1b80d..251fb41 100644
+--- a/packaging/hyprnux/config.toml
++++ b/packaging/hyprnux/config.toml
+@@ -10,14 +10,14 @@ execution_provider = "cpu"
+ device = "cpu"
+ 
+ [security]
+-# Hyprnux: the preset's detector and recognizer are InsightFace weights, which no
+-# Hyprnux package ships yet. The level stays upstream's default.
++# Hyprnux: "medium" loads det_500m.onnx and w600k_mbf.onnx, the InsightFace weights
++# the Hyprnux package ships. "high" and "maximum" need weights it does not ship.
+ level = "medium"
+ 
+ [cameras]
+ # Hyprnux: IR only. The RGB camera never authenticates.
+ rgb = ""
+-# Hyprnux: the IR node is filled in by the camera work. Two shapes:
++# Hyprnux: the IR node is set per machine. Two shapes:
+ #   direct ISYS capture node:   ir = "/dev/videoN"
+ #   privileged relay (v4l2loopback) of that node, with its root-owned marker:
+ #     ir = "/dev/videoM"
+diff --git a/packaging/hyprnux/gaze-models/NOTICE b/packaging/hyprnux/gaze-models/NOTICE
+deleted file mode 100644
+index 25b28ff..0000000
+--- a/packaging/hyprnux/gaze-models/NOTICE
++++ /dev/null
+@@ -1,25 +0,0 @@
+-gaze-models (Hyprnux) - to complete before the first build
+-
+-Weights shipped unchanged under /usr/share/gaze/models. Hyprnux changes nothing
+-in them; only the file names follow Gaze's pinned names.
+-
+-minifasnet_v2.onnx
+-  Origin: huggingface.co/garciafido/minifasnet-v2-anti-spoofing-onnx
+-          (ONNX export of MiniFASNet-V2, Silent-Face-Anti-Spoofing)
+-  Licence: Apache-2.0 (full text: /usr/share/licenses/spdx/Apache-2.0.txt)
+-  sha256: d7b3cd9ba8a7ceb13baa8c4720902e27ca3112eff52f926c08804af6b6eecc7b
+-  Copyright line: TO CHECK on the model card before the first build.
+-
+-flir_ir_liveness.onnx
+-  Origin: modelscope.cn iic/cv_manual_face-liveness_flir,
+-          revision 2553744d053a9b2046421e1e7b7e9acac18cace6, file model.onnx
+-  Licence: MIT (full text and copyright line to copy here from the model page)
+-  sha256: df80cea7228b92562692e56aac965d35766c77399159798c552fb3c77b410c72
+-
+-open_closed_eye.onnx
+-  Origin: OpenVINO Open Model Zoo 2022.1, public/open-closed-eye-0001
+-  Licence: Apache-2.0 (full text: /usr/share/licenses/spdx/Apache-2.0.txt)
+-  sha256: 4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593
+-
+-Not shipped: InsightFace detection and recognition weights (buffalo_sc,
+-buffalo_l), licensed for non-commercial research only.
+diff --git a/packaging/hyprnux/gaze-models/PKGBUILD b/packaging/hyprnux/gaze-models/PKGBUILD
+deleted file mode 100644
+index 6e0fb7d..0000000
+--- a/packaging/hyprnux/gaze-models/PKGBUILD
++++ /dev/null
+@@ -1,59 +0,0 @@
+-# Maintainer: Hyprnux Team
+-
+-# Not built, not published. Copy to packages/gaze-models/ in Hyprnux.
+-#
+-# Built from an export of one commit (scripts/build-package.sh, or
+-# hyprnux-repo release), never in a git checkout: its working tree can hold
+-# uncommitted work that would ship in the package.
+-_d=${startdir:-}
+-while [[ -n $_d && $_d != / ]]; do
+-    if [[ -e $_d/.git ]]; then
+-        printf '==> ERROR: %s\n' "build from a commit: scripts/build-package.sh ${startdir##*/}" >&2
+-        exit 1
+-    fi
+-    _d=${_d%/*}
+-done
+-unset _d
+-
+-# The weights a gazed built without model-download loads read-only from
+-# /usr/share/gaze/models. Only freely licensed models ship here. File names and
+-# sha256 sums are the ones pinned in gaze crates/gazed/src/models.rs: gazed refuses
+-# any other bytes, so a sum changed here without the code breaks face auth.
+-#
+-# Recognition slot: EMPTY, waiting for the licence decision. gazed also needs a detector and a
+-# recognizer (today InsightFace SCRFD + ArcFace from buffalo_sc/buffalo_l, whose
+-# weights are licensed for non-commercial research only). Until it is decided, the options are:
+-#   a) free weights (e.g. YuNet + SFace): new model code in gaze-vision, new pinned
+-#      sums in models.rs, then a gaze-models-recognition package here;
+-#   b) Community only: a separate gaze-models-insightface package, never in Pro or
+-#      Enterprise repos, with det_500m.onnx / w600k_mbf.onnx and their pinned sums;
+-# gazed built without model-download does not start (it names this package).
+-
+-pkgname=gaze-models
+-pkgver=0.5.1
+-pkgrel=1
+-pkgdesc="Free liveness and eye-state models for Gaze face authentication"
+-arch=('any')
+-url="https://github.com/GunduLabs/gaze"
+-license=('Apache-2.0' 'MIT')
+-depends=('licenses')
+-# Same names as gazed's pinned files; the ModelScope URL needs a local name.
+-source=("minifasnet_v2.onnx::https://huggingface.co/garciafido/minifasnet-v2-anti-spoofing-onnx/resolve/main/minifasnet_v2.onnx"
+-        "flir_ir_liveness.onnx::https://modelscope.cn/api/v1/models/iic/cv_manual_face-liveness_flir/repo?Revision=2553744d053a9b2046421e1e7b7e9acac18cace6&FilePath=model.onnx"
+-        "open_closed_eye.onnx::https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx"
+-        'NOTICE')
+-sha256sums=('d7b3cd9ba8a7ceb13baa8c4720902e27ca3112eff52f926c08804af6b6eecc7b'
+-            'df80cea7228b92562692e56aac965d35766c77399159798c552fb3c77b410c72'
+-            '4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593'
+-            '570497106fb685b57797222e6097b2d90ce3ad31406eab74eb9f39bf82a65e30')
+-# NOTICE is unfinished: complete its copyright lines before the first build, then
+-# update its sum.
+-
+-package() {
+-    local model
+-    for model in minifasnet_v2.onnx flir_ir_liveness.onnx open_closed_eye.onnx; do
+-        # Root-owned, 0644, in a 0755 tree: gazed refuses group or world-writable files.
+-        install -Dm644 "$srcdir/$model" "$pkgdir/usr/share/gaze/models/$model"
+-    done
+-    install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
+-}
+diff --git a/packaging/hyprnux/gazed.service b/packaging/hyprnux/gazed.service
+index 5321f4c..3f14b00 100644
+--- a/packaging/hyprnux/gazed.service
++++ b/packaging/hyprnux/gazed.service
+@@ -32,6 +32,9 @@ RuntimeDirectoryMode=0700
+ # Keep resume history until reboot.
+ RuntimeDirectoryPreserve=yes
+ Environment=XDG_CACHE_HOME=/var/cache/gaze
++# Hyprnux: the system bus socket itself. zbus follows DBUS_SYSTEM_BUS_ADDRESS, so a tcp:
++# address set by a drop-in could never reach gazed's polkit and logind calls.
++Environment=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+ UMask=0077
+ LimitCORE=0
+ NoNewPrivileges=yes
+@@ -70,6 +73,12 @@ ReadWritePaths=-/etc/gaze -/etc/dconf/db
+ # The UVC emitter control ioctl needs read/write on the IR /dev/video* node, so /dev is left
+ # intact (no PrivateDevices) and the video group is added defensively for non-root setups.
+ SupplementaryGroups=video
++# Hyprnux: of the device nodes, only V4L2 capture nodes and the TPM resource manager open.
++# The config leaves cameras.rgb empty, so the only video node gazed captures from is
++# cameras.ir; the pseudo-devices (/dev/null, /dev/urandom...) stay open under "closed".
++DevicePolicy=closed
++DeviceAllow=char-video4linux rw
++DeviceAllow=/dev/tpmrm0 rw
+ 
+ [Install]
+ WantedBy=multi-user.target
+-- 
+2.56.1
+

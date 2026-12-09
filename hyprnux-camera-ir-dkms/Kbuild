@@ -1,0 +1,3 @@
+# Every driver of this package, one folder each (its own Kbuild):
+# - hm1092/: the Himax HM1092 infrared sensor driver (out of tree).
+obj-m += hm1092/

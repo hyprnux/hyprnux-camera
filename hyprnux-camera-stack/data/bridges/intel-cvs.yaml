@@ -1,0 +1,9 @@
+# The Intel CVS bridge between the OV08X40 and the IPU6 [said]. It passes
+# 3856x2176 linear and 1928x1088 sHDR [said]; only the linear size has a
+# sensor mode, so only it is listed. The driver name is the loaded module's
+# [measured]. The entity name is a FIXTURE until the media graph is read on
+# the machine: replace it before the first stream.
+schema: hyprnux-camera-bridge/1
+bridge: {name: intel-cvs, driver: intel_cvs, entity: "Intel CVS"}
+allow:
+  - {sensor: ov08x40, sizes: [{w: 3856, h: 2176}]}

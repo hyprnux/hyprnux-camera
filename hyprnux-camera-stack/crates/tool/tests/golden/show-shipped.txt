@@ -1,0 +1,41 @@
+key                value       from
+preset             "none"      built in
+treatment          "balanced"  /usr/share/hyprnux/camera/config.toml
+detail             "auto"      /usr/share/hyprnux/camera/config.toml (smooth, from treatment balanced)
+temporal           true        /usr/share/hyprnux/camera/config.toml
+temporal-strength  1           /usr/share/hyprnux/camera/config.toml
+denoise            1           /usr/share/hyprnux/camera/config.toml
+sharpness          0           /usr/share/hyprnux/camera/config.toml
+reduction          "auto"      /usr/share/hyprnux/camera/config.toml
+brightness         0.75        /usr/share/hyprnux/camera/config.toml
+contrast           1           /usr/share/hyprnux/camera/config.toml
+gamma              2.2         /usr/share/hyprnux/camera/config.toml
+saturation         1           /usr/share/hyprnux/camera/config.toml
+vibrance           0           /usr/share/hyprnux/camera/config.toml
+matrix             0           built in
+hue                0           /usr/share/hyprnux/camera/config.toml
+highlights         0.5         /usr/share/hyprnux/camera/config.toml
+even-light         "mild"      /usr/share/hyprnux/camera/config.toml
+site-pattern       true        /usr/share/hyprnux/camera/config.toml
+exposure           "auto"      /usr/share/hyprnux/camera/config.toml
+exposure-us        10000       /usr/share/hyprnux/camera/config.toml (read with manual only)
+gain               1           /usr/share/hyprnux/camera/config.toml (read with manual only)
+digital-gain       "sensor"    /usr/share/hyprnux/camera/config.toml
+white-balance      "auto"      /usr/share/hyprnux/camera/config.toml
+kelvin             5000        /usr/share/hyprnux/camera/config.toml (read with manual only)
+temperature        0           /usr/share/hyprnux/camera/config.toml
+tint               0           /usr/share/hyprnux/camera/config.toml
+red-gain           1           /usr/share/hyprnux/camera/config.toml
+blue-gain          1           /usr/share/hyprnux/camera/config.toml
+mix-rg             0           /usr/share/hyprnux/camera/config.toml
+mix-rb             0           /usr/share/hyprnux/camera/config.toml
+mix-gr             0           /usr/share/hyprnux/camera/config.toml
+mix-gb             0           /usr/share/hyprnux/camera/config.toml
+mix-br             0           /usr/share/hyprnux/camera/config.toml
+mix-bg             0           /usr/share/hyprnux/camera/config.toml
+awb-clip           true        /usr/share/hyprnux/camera/config.toml
+flicker            "auto"      /usr/share/hyprnux/camera/config.toml
+slow-in-dark       true        /usr/share/hyprnux/camera/config.toml
+min-size           "1280x720"  /usr/share/hyprnux/camera/config.toml
+
+A change reaches a running camera within a few images; min-size waits until no application uses the camera.

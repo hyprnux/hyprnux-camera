@@ -1,0 +1,32 @@
+[package]
+name = "hyprnux-camera-stack-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: this crate is a library others may reuse.
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "Socket protocol between the Hyprnux camera daemon and its per-user relay"
+
+[features]
+# The fake daemon and the fake relay (module `testing`), so each side is
+# developed and tested without the other. Dev-dependencies only; never in a
+# shipped build.
+test-support = []
+
+[dependencies]
+# Sockets without libc's raw signatures and without `unsafe`. `net`:
+# SOCK_SEQPACKET, sendmsg/recvmsg with SCM_RIGHTS, SO_PEERCRED. `fs`: the
+# listener's mode, and the memfds of the fake peers. `event`: poll() with no
+# timeout for the blocking helpers.
+rustix = { version = "1.1", features = ["net", "fs", "event", "std"] }
+# The library's error types: the guidelines' error crate for libraries.
+thiserror = "2"
+
+[dev-dependencies]
+# The integration tests (codec, flow, fuzz) use the fake peers and the
+# samples of `testing`.
+hyprnux-camera-stack-proto = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,9 @@
+# Hyprnux camera preset. Package file: an update replaces it. To change it,
+# copy it into ~/.config/hyprnux/camera/presets/ under another name.
+# The old page's "Vivid" style (p1): more colour, the sensor's shipped
+# colour matrices.
+label = "Vivid"
+label-fr = "Vif"
+contrast = 1
+saturation = 1.3
+matrix = 1

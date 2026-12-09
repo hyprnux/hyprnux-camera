@@ -1,0 +1,2 @@
+# The OV08X40 sensor driver: drivers/media/i2c/ov08x40.c, one object.
+obj-m := ov08x40.o

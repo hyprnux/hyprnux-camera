@@ -1,0 +1,23 @@
+[package]
+name = "hyprnux-camera-stack-aaa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: gazed links it.
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "The 3A loops of the Hyprnux camera stack (exposure, flicker, white balance, colour matrix and shading): a pure library, no I/O"
+
+[dependencies]
+# The sensor file, the frame view and the statistics the loops read.
+hyprnux-camera-stack-sensor = { path = "../sensor" }
+# The library's error types.
+thiserror = "2"
+
+[lints]
+workspace = true
+
+# The closed-loop scenario suite of design Stage 4 prints its own table.
+[[test]]
+name = "suite"
+harness = false

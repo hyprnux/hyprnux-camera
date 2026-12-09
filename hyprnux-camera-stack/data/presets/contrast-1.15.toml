@@ -1,0 +1,6 @@
+# Hyprnux camera preset. Package file: an update replaces it. To change it,
+# copy it into ~/.config/hyprnux/camera/presets/ under another name.
+# The old "contrast-1.15" capture script of the P3 colour view.
+label = "Contrast 1.15"
+label-fr = "Contraste 1,15"
+contrast = 1.15

@@ -1,0 +1,18 @@
+# Defaults for the OV02E10 camera, read after config.toml of this package and
+# before the computer's config.toml: your own files still win over it.
+# These values were tuned by eye, under one light, on one machine. They are
+# to be reviewed after a measurement.
+temporal = true
+digital-gain = "sensor"
+treatment = "balanced"
+site-pattern = true
+preset = "none"
+awb-clip = true
+temporal-strength = 1.7
+gamma = 2.7
+contrast = 1.2
+brightness = 0.65
+saturation = 1.4
+vibrance = 0.55
+temperature = -0.2
+tint = 0.05

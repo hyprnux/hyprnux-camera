@@ -1,0 +1,25 @@
+# Hyprnux (hyprnux-camera-tuning): the I2C buses of a camera are root only.
+#
+# i2c-tools' 45-i2c-tools.rules gives every /dev/i2c-N to the i2c group
+# (0660). On a camera bus that lets a member of that group drive the sensor
+# and the privacy LED's controller with raw I2C transfers, around the camera
+# drivers. These rules make such a node root:root 0600 without ACL; every
+# other bus keeps its rights (ddcutil's display buses keep their uaccess ACL).
+# They come after 45-i2c-tools and 60-ddcutil-i2c, and before 73-seat-late,
+# which turns the uaccess tag into an ACL. README.md, « Camera I2C buses: root
+# only », has the reasons and how to check.
+
+# 1. Intel's USB-IO bridge only carries the camera: closed from the start.
+SUBSYSTEM=="i2c-dev", KERNEL=="i2c-[0-9]*", ATTR{name}=="usbio-i2c.*", \
+  OWNER:="root", GROUP:="root", MODE:="0600", TAG-="uaccess"
+
+# 2. Any other bus with a camera already bound: a client of its adapter has a
+# V4L2 subdevice (a sensor or lens motor whose driver is loaded).
+SUBSYSTEM=="i2c-dev", KERNEL=="i2c-[0-9]*", ACTION!="remove", \
+  PROGRAM=="/usr/lib/hyprnux-camera/i2c-camera-bus %k", \
+  OWNER:="root", GROUP:="root", MODE:="0600", TAG-="uaccess"
+
+# 3. A camera bound after its bus node exists: when the sensor's V4L2
+# subdevice appears under an I2C client, close the node of its bus.
+SUBSYSTEM=="video4linux", KERNEL=="v4l-subdev*", ACTION=="add", SUBSYSTEMS=="i2c", \
+  RUN+="/usr/lib/hyprnux-camera/i2c-camera-bus --lock %p"

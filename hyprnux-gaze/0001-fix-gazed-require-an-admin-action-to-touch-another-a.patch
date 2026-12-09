@@ -1,0 +1,372 @@
+From 5452375221e5369f24c454f661e819297d229abf Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Sun, 15 Nov 2026 12:23:00 +0100
+Subject: [PATCH 1/5] fix(gazed): require an admin action to touch another
+ account's faces
+
+A non-root caller writing faces passed the same manage-faces check for
+any target account. A polkit rule that relaxes manage-faces for
+self-service enrollment then let one user replace, rename or delete
+another user's faces, or clear their duress lockout.
+
+Writes, claims and cross-account reads now pick the action from the
+caller and target uids: root needs none, the owner keeps manage-faces
+or clear-duress, anyone else needs the new manage-other-users action
+(auth_admin, never kept). Polkit details now carry the target user and
+uid.
+---
+ crates/gazed/src/daemon/access.rs          | 172 ++++++++++++++++++---
+ crates/gazed/src/daemon/interface.rs       |  19 ++-
+ crates/gazed/src/daemon/mod.rs             |   3 +
+ docs/src/guide/cli.md                      |   2 +-
+ packaging/config/com.gundulabs.gaze.policy |  11 ++
+ 5 files changed, 179 insertions(+), 28 deletions(-)
+
+diff --git a/crates/gazed/src/daemon/access.rs b/crates/gazed/src/daemon/access.rs
+index 5c1b6dd..7b396ca 100644
+--- a/crates/gazed/src/daemon/access.rs
++++ b/crates/gazed/src/daemon/access.rs
+@@ -350,22 +350,44 @@ impl AuthDaemon {
+         ))
+     }
+ 
+-    pub(super) async fn ensure_user_access(
+-        header: &Header<'_>,
+-        username: &str,
+-        action_id: &str,
+-    ) -> fdo::Result<()> {
++    /// Reads another account's face list only with the admin action, without prompting.
++    pub(super) async fn ensure_user_access(header: &Header<'_>, username: &str) -> fdo::Result<()> {
+         let caller_uid = Self::caller_uid(header).await?;
+         let target_uid = Self::username_uid(username)?;
+-        if caller_uid == 0 || caller_uid == target_uid {
+-            return Ok(());
++        match Self::cross_account_action(caller_uid, target_uid) {
++            None => Ok(()),
++            Some(action_id) => {
++                Self::ensure_account_authorized(
++                    header,
++                    action_id,
++                    Interaction::Deny,
++                    username,
++                    target_uid,
++                )
++                .await
++            }
+         }
++    }
+ 
+-        Self::ensure_authorized_with(header, action_id, Interaction::Deny).await
++    /// The polkit action a non-root caller needs to act on `target_uid`'s data, if any.
++    /// Root and the account's owner need none here; anyone else is acting on another account.
++    pub(super) fn cross_account_action(caller_uid: u32, target_uid: u32) -> Option<&'static str> {
++        (caller_uid != 0 && caller_uid != target_uid).then_some(POLKIT_ACTION_MANAGE_OTHER_USERS)
+     }
+ 
+-    pub(super) fn face_write_needs_authorization(caller_uid: u32) -> bool {
+-        caller_uid != 0
++    /// The polkit action a face write needs. Root needs none. The account's owner goes through
++    /// `own_action`. A non-root caller writing someone else's account needs the admin-only
++    /// manage-other-users action, never `own_action`: relaxing self-service enrollment must not
++    /// let one user replace, rename or delete another user's faces.
++    pub(super) fn face_write_action(
++        caller_uid: u32,
++        target_uid: u32,
++        own_action: &str,
++    ) -> Option<&str> {
++        if caller_uid == 0 {
++            return None;
++        }
++        Some(Self::cross_account_action(caller_uid, target_uid).unwrap_or(own_action))
+     }
+ 
+     pub(super) fn benchmark_needs_authorization(caller_uid: u32) -> bool {
+@@ -377,12 +399,14 @@ impl AuthDaemon {
+         username: &str,
+         action_id: &str,
+     ) -> fdo::Result<()> {
+-        Self::username_uid(username)?;
+-        if !Self::face_write_needs_authorization(Self::caller_uid(header).await?) {
++        let target_uid = Self::username_uid(username)?;
++        let caller_uid = Self::caller_uid(header).await?;
++        let Some(action_id) = Self::face_write_action(caller_uid, target_uid, action_id) else {
+             return Ok(());
+-        }
++        };
+ 
+-        Self::ensure_authorized(header, action_id).await
++        Self::ensure_account_authorized(header, action_id, Interaction::Allow, username, target_uid)
++            .await
+     }
+ 
+     pub(super) async fn ensure_claim_camera_access(
+@@ -468,7 +492,6 @@ impl AuthDaemon {
+     pub(super) async fn ensure_user_query_access(
+         header: &Header<'_>,
+         username: &str,
+-        action_id: &str,
+     ) -> fdo::Result<()> {
+         let caller_uid = Self::caller_uid(header).await?;
+         let target_uid = Self::username_uid(username)?;
+@@ -479,7 +502,35 @@ impl AuthDaemon {
+             return Ok(());
+         }
+ 
+-        Self::ensure_authorized_with(header, action_id, Interaction::Deny).await
++        Self::ensure_account_authorized(
++            header,
++            POLKIT_ACTION_MANAGE_OTHER_USERS,
++            Interaction::Deny,
++            username,
++            target_uid,
++        )
++        .await
++    }
++
++    /// Polkit details naming the account an action touches, so rules and the
++    /// authentication dialog can tell whose faces are at stake.
++    pub(super) fn account_details<'a>(
++        username: &'a str,
++        target_uid: &'a str,
++    ) -> HashMap<&'a str, &'a str> {
++        HashMap::from([("user", username), ("uid", target_uid)])
++    }
++
++    pub(super) async fn ensure_account_authorized(
++        header: &Header<'_>,
++        action_id: &str,
++        interaction: Interaction,
++        username: &str,
++        target_uid: u32,
++    ) -> fdo::Result<()> {
++        let target_uid = target_uid.to_string();
++        let details = Self::account_details(username, &target_uid);
++        Self::check_polkit(header, action_id, interaction, &details).await
+     }
+ 
+     pub(super) fn signal_destination(sender: &str) -> fdo::Result<BusName<'static>> {
+@@ -488,13 +539,14 @@ impl AuthDaemon {
+     }
+ 
+     pub(super) async fn ensure_authorized(header: &Header<'_>, action_id: &str) -> fdo::Result<()> {
+-        Self::ensure_authorized_with(header, action_id, Interaction::Allow).await
++        Self::check_polkit(header, action_id, Interaction::Allow, &HashMap::new()).await
+     }
+ 
+-    pub(super) async fn ensure_authorized_with(
++    async fn check_polkit(
+         header: &Header<'_>,
+         action_id: &str,
+         interaction: Interaction,
++        details: &HashMap<&str, &str>,
+     ) -> fdo::Result<()> {
+         let conn = system_bus().await?;
+ 
+@@ -505,7 +557,6 @@ impl AuthDaemon {
+         let subject = gaze_core::polkit::Subject::for_message_header(header)
+             .map_err(|e| fdo::Error::Failed(format!("Failed to create polkit subject: {e}")))?;
+ 
+-        let details: HashMap<&str, &str> = HashMap::new();
+         let flags = match interaction {
+             Interaction::Allow => gaze_core::polkit::ALLOW_USER_INTERACTION,
+             Interaction::Deny => gaze_core::polkit::NO_INTERACTION,
+@@ -513,7 +564,7 @@ impl AuthDaemon {
+ 
+         let _admin_prompt = matches!(interaction, Interaction::Allow).then(AdminPromptGuard::new);
+         let result = authority
+-            .check_authorization(&subject, action_id, &details, flags, "")
++            .check_authorization(&subject, action_id, details, flags, "")
+             .await
+             .map_err(|e| fdo::Error::Failed(format!("PolicyKit CheckAuthorization failed: {e}")))?;
+ 
+@@ -1031,8 +1082,85 @@ mod tests {
+ 
+     #[test]
+     fn face_writes_need_authorization_even_for_the_owning_user() {
+-        assert!(AuthDaemon::face_write_needs_authorization(1000));
+-        assert!(!AuthDaemon::face_write_needs_authorization(0));
++        assert_eq!(
++            AuthDaemon::face_write_action(1000, 1000, POLKIT_ACTION_MANAGE_FACES),
++            Some(POLKIT_ACTION_MANAGE_FACES)
++        );
++        assert_eq!(
++            AuthDaemon::face_write_action(1000, 1000, POLKIT_ACTION_CLEAR_DURESS),
++            Some(POLKIT_ACTION_CLEAR_DURESS)
++        );
++        assert_eq!(
++            AuthDaemon::face_write_action(0, 1000, POLKIT_ACTION_MANAGE_FACES),
++            None
++        );
++        assert_eq!(
++            AuthDaemon::face_write_action(0, 0, POLKIT_ACTION_MANAGE_FACES),
++            None
++        );
++    }
++
++    #[test]
++    fn face_writes_on_another_account_never_use_the_self_service_action() {
++        // EnrollStart, DeleteFace, RenameFace and DeleteFaces pass manage-faces, ClearDuress
++        // passes clear-duress; neither may authorize a non-root caller on someone else.
++        for own in [POLKIT_ACTION_MANAGE_FACES, POLKIT_ACTION_CLEAR_DURESS] {
++            assert_eq!(
++                AuthDaemon::face_write_action(1001, 1000, own),
++                Some(POLKIT_ACTION_MANAGE_OTHER_USERS)
++            );
++            assert_eq!(
++                AuthDaemon::face_write_action(42, 0, own),
++                Some(POLKIT_ACTION_MANAGE_OTHER_USERS),
++                "a non-root caller must not write root's faces either"
++            );
++        }
++        assert_ne!(POLKIT_ACTION_MANAGE_OTHER_USERS, POLKIT_ACTION_MANAGE_FACES);
++        assert_ne!(POLKIT_ACTION_MANAGE_OTHER_USERS, POLKIT_ACTION_CLEAR_DURESS);
++    }
++
++    #[test]
++    fn cross_account_reads_and_claims_need_the_admin_action() {
++        assert_eq!(AuthDaemon::cross_account_action(0, 1000), None);
++        assert_eq!(AuthDaemon::cross_account_action(1000, 1000), None);
++        assert_eq!(
++            AuthDaemon::cross_account_action(1001, 1000),
++            Some(POLKIT_ACTION_MANAGE_OTHER_USERS)
++        );
++        assert_eq!(
++            AuthDaemon::cross_account_action(42, 0),
++            Some(POLKIT_ACTION_MANAGE_OTHER_USERS)
++        );
++    }
++
++    #[test]
++    fn polkit_details_name_the_target_account() {
++        let details = AuthDaemon::account_details("alice", "1000");
++        assert_eq!(details.get("user"), Some(&"alice"));
++        assert_eq!(details.get("uid"), Some(&"1000"));
++        assert_eq!(details.len(), 2);
++        assert!(
++            details.keys().all(|key| !key.starts_with("polkit.")),
++            "polkit.* detail keys are reserved by polkit"
++        );
++    }
++
++    #[test]
++    fn the_policy_file_declares_the_admin_only_other_users_action() {
++        let policy = include_str!("../../../../packaging/config/com.gundulabs.gaze.policy");
++        let start = policy
++            .find(&format!(
++                "<action id=\"{POLKIT_ACTION_MANAGE_OTHER_USERS}\">"
++            ))
++            .expect("manage-other-users must be declared in the polkit policy");
++        let action = &policy[start..];
++        let action = &action[..action.find("</action>").expect("closed action")];
++        for scope in ["allow_any", "allow_inactive", "allow_active"] {
++            assert!(
++                action.contains(&format!("<{scope}>auth_admin</{scope}>")),
++                "{scope} must be auth_admin without a kept authorization"
++            );
++        }
+     }
+ 
+     #[test]
+diff --git a/crates/gazed/src/daemon/interface.rs b/crates/gazed/src/daemon/interface.rs
+index f42f459..e3535cd 100644
+--- a/crates/gazed/src/daemon/interface.rs
++++ b/crates/gazed/src/daemon/interface.rs
+@@ -53,8 +53,17 @@ impl AuthDaemon {
+ 
+         let caller_uid = Self::caller_uid(&header).await?;
+         let target_uid = Self::username_uid(&username)?;
+-        if caller_uid != 0 && caller_uid != target_uid {
+-            Self::ensure_authorized(&header, POLKIT_ACTION_MANAGE_FACES).await?;
++        // A claim drives enrollment, verification and preview for `username`, so claiming
++        // another account needs the admin action, not the self-service one.
++        if let Some(action_id) = Self::cross_account_action(caller_uid, target_uid) {
++            Self::ensure_account_authorized(
++                &header,
++                action_id,
++                Interaction::Allow,
++                &username,
++                target_uid,
++            )
++            .await?;
+         }
+ 
+         if !Self::seat_camera_available(caller_uid, target_uid).await {
+@@ -1008,7 +1017,7 @@ impl AuthDaemon {
+         #[zbus(header)] header: Header<'_>,
+         username: String,
+     ) -> fdo::Result<Vec<(String, u32, bool, bool)>> {
+-        Self::ensure_user_access(&header, &username, POLKIT_ACTION_MANAGE_FACES).await?;
++        Self::ensure_user_access(&header, &username).await?;
+         let db = self.db.lock().await;
+         db.list_faces(&username).map_err(Self::map_user_db_error)
+     }
+@@ -1018,7 +1027,7 @@ impl AuthDaemon {
+         #[zbus(header)] header: Header<'_>,
+         username: String,
+     ) -> fdo::Result<bool> {
+-        Self::ensure_user_query_access(&header, &username, POLKIT_ACTION_MANAGE_FACES).await?;
++        Self::ensure_user_query_access(&header, &username).await?;
+         let db = self.db.lock().await;
+         db.has_enrolled_faces(&username)
+             .map_err(Self::map_user_db_error)
+@@ -1102,7 +1111,7 @@ impl AuthDaemon {
+         #[zbus(header)] header: Header<'_>,
+         username: String,
+     ) -> fdo::Result<bool> {
+-        Self::ensure_user_query_access(&header, &username, POLKIT_ACTION_MANAGE_FACES).await?;
++        Self::ensure_user_query_access(&header, &username).await?;
+         Ok(self.duress_lockout.is_locked(&username))
+     }
+ 
+diff --git a/crates/gazed/src/daemon/mod.rs b/crates/gazed/src/daemon/mod.rs
+index 19f9548..119e51c 100644
+--- a/crates/gazed/src/daemon/mod.rs
++++ b/crates/gazed/src/daemon/mod.rs
+@@ -55,6 +55,9 @@ const POLKIT_ACTION_MANAGE_FACES: &str = "com.gundulabs.gaze.manage-faces";
+ const POLKIT_ACTION_MANAGE_CONFIG: &str = "com.gundulabs.gaze.manage-config";
+ const POLKIT_ACTION_MANAGE_GDM_PROFILE: &str = "com.gundulabs.gaze.manage-gdm-profile";
+ const POLKIT_ACTION_CLEAR_DURESS: &str = "com.gundulabs.gaze.clear-duress";
++/// Acting on another account's faces or duress state. Kept apart from manage-faces so a
++/// polkit rule that relaxes self-service enrollment never opens other accounts.
++const POLKIT_ACTION_MANAGE_OTHER_USERS: &str = "com.gundulabs.gaze.manage-other-users";
+ const GDM_DCONF_OVERRIDE_CONTENT: &str =
+     "[org/gnome/shell/extensions/gaze]\nenable-face-authentication=true\n";
+ const CLAIM_TIMEOUT_SECS: u64 = 300;
+diff --git a/docs/src/guide/cli.md b/docs/src/guide/cli.md
+index 402c06f..5738b30 100644
+--- a/docs/src/guide/cli.md
++++ b/docs/src/guide/cli.md
+@@ -21,7 +21,7 @@ pass `-u root`.
+ 
+ `gaze list-faces`, `gaze doctor`, `gaze config --show`, and `gaze config get` are read-only and stay unprivileged. `gaze test` also stays unprivileged when testing your own account. `gaze config set` asks for privileges like the wizard does.
+ 
+-The `gazed` daemon enforces this independently of the CLI: a non-root DBus caller must pass a polkit check for `com.gundulabs.gaze.manage-faces` or `com.gundulabs.gaze.manage-config`. That is how the [GUI](/guide/gui) authorizes the same operations, and it means calling the DBus methods directly does not bypass the requirement. While one of these prompts is open, `gazed` refuses face authentication for the polkit dialog, so changing Gaze's faces or settings always takes a password.
++The `gazed` daemon enforces this independently of the CLI: a non-root DBus caller must pass a polkit check for `com.gundulabs.gaze.manage-faces` or `com.gundulabs.gaze.manage-config`. A non-root caller acting on another account's faces or duress state needs `com.gundulabs.gaze.manage-other-users` instead, which always asks for an administrator and is never kept; the polkit details carry the target `user` and `uid`. That is how the [GUI](/guide/gui) authorizes the same operations, and it means calling the DBus methods directly does not bypass the requirement. While one of these prompts is open, `gazed` refuses face authentication for the polkit dialog, so changing Gaze's faces or settings always takes a password.
+ 
+ ## Most common workflow
+ 
+diff --git a/packaging/config/com.gundulabs.gaze.policy b/packaging/config/com.gundulabs.gaze.policy
+index 2c3cfed..fdda56d 100644
+--- a/packaging/config/com.gundulabs.gaze.policy
++++ b/packaging/config/com.gundulabs.gaze.policy
+@@ -28,6 +28,17 @@
+     </defaults>
+   </action>
+ 
++  <!-- Never auth_admin_keep: a kept answer would cover every account until it expires. -->
++  <action id="com.gundulabs.gaze.manage-other-users">
++    <description>Manage another user's Gaze face data</description>
++    <message>Authentication is required to manage another user's Gaze faces.</message>
++    <defaults>
++      <allow_any>auth_admin</allow_any>
++      <allow_inactive>auth_admin</allow_inactive>
++      <allow_active>auth_admin</allow_active>
++    </defaults>
++  </action>
++
+   <action id="com.gundulabs.gaze.manage-config">
+     <description>Manage daemon configuration for Gaze</description>
+     <message>Authentication is required to change Gaze daemon configuration.</message>
+-- 
+2.56.1
+

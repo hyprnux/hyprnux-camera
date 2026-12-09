@@ -1,0 +1,19 @@
+[package]
+name = "hyprnux-camera-stack-kernel-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: this crate is a library others may reuse.
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "Build-time WGSL compilation (naga, validation, SPIR-V) shared by the kernel crates of the Hyprnux camera stack"
+
+[dependencies]
+# WGSL front end, validator and SPIR-V back end. This crate is only ever a
+# build dependency (and a test helper): the shipped binaries carry the SPIR-V
+# words, not the compiler. Exact pin: the kernels are validated against this
+# version's rules.
+naga = { version = "=27.0.3", features = ["wgsl-in", "spv-out"] }
+
+[lints]
+workspace = true

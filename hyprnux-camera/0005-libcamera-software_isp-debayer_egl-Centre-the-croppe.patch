@@ -1,0 +1,228 @@
+From 141f65bf21b7188a136a64896995306caa5a96c4 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@wikodit.fr>
+Date: Sun, 15 Nov 2026 16:08:05 +0100
+Subject: [PATCH 5/7] libcamera: software_isp: debayer_egl: Centre the cropped
+ area and the statistics window
+
+An output of another aspect ratio than the sensor reads the area of its
+aspect ratio from the first sensor pixel, not around the centre. The
+projection puts the first input pixel on the first output pixel, and the
+footprint average shader reads from the sensor origin. A 640x480 output
+of a 3856x2176 sensor reads columns 0 to 2901 and loses the 955 columns
+on the right side only. The centred window_ that configure() computes is
+not used by the GPU.
+
+The statistics use window_.size() from the start of the input buffer,
+which the GPU path passes whole: they measure the top-left corner of the
+sensor, of the output size in sensor pixels.
+
+Read the area of the output aspect ratio at the centre of the input, its
+origin rounded to a multiple of 4 sensor pixels to keep the Bayer phase
+and the phase of the even blocks on quad Bayer sensors. Translate the
+projection by that origin, pass it to the footprint average shader, and
+give the area to the statistics, as the CPU debayer does.
+---
+ src/libcamera/shaders/bayer_box.frag       | 16 +++---
+ src/libcamera/software_isp/debayer_egl.cpp | 66 +++++++++++++++++-----
+ src/libcamera/software_isp/debayer_egl.h   |  2 +
+ 3 files changed, 63 insertions(+), 21 deletions(-)
+
+diff --git a/src/libcamera/shaders/bayer_box.frag b/src/libcamera/shaders/bayer_box.frag
+index ebddb43b..8514a366 100644
+--- a/src/libcamera/shaders/bayer_box.frag
++++ b/src/libcamera/shaders/bayer_box.frag
+@@ -2,8 +2,8 @@
+ /*
+  * bayer_box.frag - Fragment shader for reduced outputs of raw Bayer formats
+  *
+- * Each output pixel covers a footprint of box_step x box_step sensor pixels.
+- * Average all the sensor pixels of the footprint per Bayer colour, each pixel
++ * Each output pixel covers a footprint of box_step x box_step sensor pixels,
++ * from the origin box_origin of the area that the output reads. Average all the sensor pixels of the footprint per Bayer colour, each pixel
+  * weighted by the part of its area that the footprint covers, then process
+  * the colour like the demosaic shaders do.
+  *
+@@ -54,6 +54,8 @@ uniform vec2 tex_texels;
+ uniform vec2 tex_bayer_first_red;
+ /* The footprint size in sensor pixels */
+ uniform vec2 box_step;
++/* The origin of the area that the output reads, in sensor pixels */
++uniform vec2 box_origin;
+ 
+ uniform vec3 awb;
+ uniform mat3 ccm;
+@@ -118,12 +120,12 @@ void main(void)
+ 
+ #if defined(BOX_EVEN)
+ 	/*
+-	 * The footprint is centred on gl_FragCoord * box_step. The corner of
+-	 * the block is the even position nearest to that centre minus half
+-	 * the block, kept inside the image on an even position.
++	 * The footprint is centred on gl_FragCoord * box_step + box_origin.
++	 * The corner of the block is the even position nearest to that centre
++	 * minus half the block, kept inside the image on an even position.
+ 	 */
+ 	float side = float(BOX_TAPS);
+-	vec2 centre = gl_FragCoord.xy * box_step;
++	vec2 centre = gl_FragCoord.xy * box_step + box_origin;
+ 	vec2 corner = 2.0 * floor((centre - 0.5 * side) * 0.5 + 0.5);
+ 	corner = clamp(corner, vec2(0.0), 2.0 * floor((tex_size - side) * 0.5));
+ 
+@@ -148,7 +150,7 @@ void main(void)
+ 	weight = vec4(side * side * 0.25);
+ #else
+ 	/* The footprint of the output pixel, in sensor pixels */
+-	vec2 p0 = (gl_FragCoord.xy - 0.5) * box_step;
++	vec2 p0 = (gl_FragCoord.xy - 0.5) * box_step + box_origin;
+ 	vec2 p1 = p0 + box_step;
+ 	vec2 first = floor(p0);
+ 	vec2 last = tex_size - 1.0;
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 905d53f4..b80e1b50 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -74,6 +74,25 @@ std::optional<unsigned int> reductionBlock(const std::string &reduction, float s
+ 	return std::nullopt;
+ }
+ 
++/*
++ * Origin, on one axis, of the area of length sensor pixels that the output
++ * reads at the centre of the size sensor pixels of the input: the centred
++ * origin rounded to the nearest multiple of 4, ties down, and kept inside the
++ * input.
++ *
++ * A multiple of 4 keeps the Bayer phase of the area, and keeps the even
++ * blocks of reduced outputs at the same phase on the 4x4 pattern of quad
++ * Bayer sensors as from the origin 0.
++ */
++unsigned int cropOrigin(unsigned int size, float length)
++{
++	float margin = std::max(0.0f, static_cast<float>(size) - length);
++	float origin = 4.0f * std::ceil(margin / 8.0f - 0.5f);
++
++	origin = std::min(origin, 4.0f * std::floor(margin / 4.0f));
++	return static_cast<unsigned int>(std::max(origin, 0.0f));
++}
++
+ } /* namespace */
+ 
+ /**
+@@ -176,6 +195,7 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	textureUniformProjMatrix_ = glGetUniformLocation(programId_, "proj_matrix");
+ 	textureUniformTexels_ = glGetUniformLocation(programId_, "tex_texels");
+ 	boxStepUniform_ = glGetUniformLocation(programId_, "box_step");
++	boxOriginUniform_ = glGetUniformLocation(programId_, "box_origin");
+ 
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+ 			    << " tex_y " << textureUniformBayerDataIn_
+@@ -190,7 +210,8 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 			    << " tex_bayer_first_red " << textureUniformBayerFirstRed_
+ 			    << " proj_matrix " << textureUniformProjMatrix_
+ 			    << " tex_texels " << textureUniformTexels_
+-			    << " box_step " << boxStepUniform_;
++			    << " box_step " << boxStepUniform_
++			    << " box_origin " << boxOriginUniform_;
+ 	return 0;
+ }
+ 
+@@ -427,22 +448,30 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 				   : "footprint average";
+ 	}
+ 
++	/*
++	 * The output reads the area of its aspect ratio at the centre of the
++	 * input, as the CPU debayer does.
++	 */
++	float readWidth = outputSize_.width * boxStep_;
++	float readHeight = outputSize_.height * boxStep_;
++	unsigned int originX = cropOrigin(width_, readWidth);
++	unsigned int originY = cropOrigin(height_, readHeight);
++
++	window_.x = originX;
++	window_.y = originY;
++	window_.width = std::min(width_ - originX, static_cast<unsigned int>(readWidth));
++	window_.height = std::min(height_ - originY, static_cast<unsigned int>(readHeight));
++
+ 	LOG(Debayer, Info)
+ 		<< "Output " << outputSize_ << " from " << nativeOutputSize_
+-		<< ": " << boxStep_ << " sensor pixels per output pixel, " << method;
+-
+-	window_.x = ((inputCfg.size.width - outputCfg.size.width) / 2) &
+-		    ~(inputConfig_.patternSize.width - 1);
+-	window_.y = ((inputCfg.size.height - outputCfg.size.height) / 2) &
+-		    ~(inputConfig_.patternSize.height - 1);
+-	window_.width = outputCfg.size.width;
+-	window_.height = outputCfg.size.height;
++		<< ": " << boxStep_ << " sensor pixels per output pixel, " << method
++		<< ", reading " << window_;
+ 
+ 	/*
+-	 * Don't pass x,y from window_ since process() already adjusts for it.
+-	 * But crop the window to 2/3 of its width and height for speedup.
++	 * The statistics read the whole input buffer: give them the area that
++	 * the output reads, in input pixels.
+ 	 */
+-	stats_->setWindow(Rectangle(window_.size()));
++	stats_->setWindow(window_);
+ 
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;
+@@ -507,15 +536,21 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	 * Scale the output size from the native size the algorithm produces for
+ 	 * the input size. Keep the aspect ratio and prefer cropping over black
+ 	 * bars.
++	 *
++	 * The viewport spans the input size. At the translation -(1 - scale),
++	 * the first input pixel lands on the first output pixel. Move the
++	 * image back by the origin of the area that the output reads, scaled
++	 * to the viewport, so that the output starts at that origin.
+ 	 */
+ 	GLfloat scale = std::max((GLfloat)outputSize_.width / nativeOutputSize_.width,
+ 				 (GLfloat)outputSize_.height / nativeOutputSize_.height);
+-	GLfloat trans = -(1.0f - scale);
++	GLfloat transX = -(1.0f - scale) - 2.0f * window_.x * scale / width_;
++	GLfloat transY = -(1.0f - scale) - 2.0f * window_.y * scale / height_;
+ 	GLfloat projMatrix[] = {
+ 		scale, 0, 0, 0,
+ 		0, scale, 0, 0,
+ 		0, 0, 1, 0,
+-		trans, trans, 0, 1
++		transX, transY, 0, 1
+ 	};
+ 	/* Static const coordinates */
+ 	static const GLfloat vcoordinates[4][2] = {
+@@ -574,8 +609,11 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	GLfloat texels[] = { static_cast<GLfloat>(inputConfig_.stride / bytesPerPixel_),
+ 			     static_cast<GLfloat>(height_) };
+ 	GLfloat boxStep[] = { boxStep_, boxStep_ };
++	GLfloat boxOrigin[] = { static_cast<GLfloat>(window_.x),
++				static_cast<GLfloat>(window_.y) };
+ 	glUniform2fv(textureUniformTexels_, 1, texels);
+ 	glUniform2fv(boxStepUniform_, 1, boxStep);
++	glUniform2fv(boxOriginUniform_, 1, boxOrigin);
+ 
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+ 			    << " tex_y " << textureUniformBayerDataIn_
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index 29870785..fb60df36 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -95,6 +95,7 @@ private:
+ 	GLint textureUniformProjMatrix_;
+ 	GLint textureUniformTexels_ = -1;
+ 	GLint boxStepUniform_ = -1;
++	GLint boxOriginUniform_ = -1;
+ 
+ 	/* Footprint of an output pixel, in sensor pixels per axis */
+ 	float boxStep_ = 1.0f;
+@@ -124,6 +125,7 @@ private:
+ 	GLint contrastExpUniformDataIn_;
+ 
+ 	Size nativeOutputSize_;
++	/* The area of the input that the output reads, in input pixels */
+ 	Rectangle window_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
+ 	eGL egl_;
+-- 
+2.56.1
+

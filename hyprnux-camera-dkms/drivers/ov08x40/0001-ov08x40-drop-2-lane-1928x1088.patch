@@ -1,0 +1,29 @@
+--- a/ov08x40.c
++++ b/ov08x40.c
+@@ -1282,21 +1282,11 @@
+ 		.exposure_shift = 1,
+ 		.exposure_margin = OV08X40_EXPOSURE_MAX_MARGIN,
+ 	},
+-	{
+-		.width = 1928,
+-		.height = 1088,
+-		.vts_def = OV08X40_VTS_BIN_30FPS,
+-		.vts_min = OV08X40_VTS_BIN_30FPS,
+-		.llp = 0x960,
+-		.lanes = 2,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1928x1088_regs_1500mbps),
+-			.regs = mode_1928x1088_regs_1500mbps,
+-		},
+-		.link_freq_index = OV08X40_LINK_FREQ_749MHZ_INDEX,
+-		.exposure_shift = 0,
+-		.exposure_margin = OV08X40_EXPOSURE_MAX_MARGIN,
+-	},
++	/*
++	 * Hyprnux: the 2-lane 1928x1088 binned mode is not exposed. Behind the
++	 * Intel CVS bridge it gives broken frames (top and bottom halves alike,
++	 * odd lines wrong, 3.6 fps instead of 30). All sizes then use 3856x2176.
++	 */
+ };
+ 
+ static const char * const ov08x40_supply_names[] = {

@@ -1,0 +1,41 @@
+# Hyprnux (hyprnux-camera-relay package): creates the "Hyprnux Camera"
+# virtual V4L2 device at boot, on machines with an Intel IPU6 or IPU7 only.
+# Installed as /usr/lib/systemd/system/hyprnux-camera-loopback.service
+# Enabled by the package: a link in /usr/lib/systemd/system/sysinit.target.wants/
+#
+# Root: the v4l2loopback control device is root only (crw------- root).
+# Before the udev coldplug, so the device usually gets /dev/video0, ahead of
+# the IPU6 nodes (the IPU6 driver loads from the coldplug), and the coldplug
+# then runs 72-hyprnux-camera-relay.rules on it.
+# The camera itself is opened by the user unit hyprnux-camera-relay.service,
+# only while an application reads the device.
+
+[Unit]
+Description=Hyprnux camera: virtual camera device for applications that read /dev/video
+Documentation=file:///usr/share/doc/hyprnux-camera-relay/README.md
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=systemd-udev-trigger.service sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Exit 1 (no Intel IPU6/IPU7): the service is skipped, nothing is loaded.
+ExecCondition=/usr/lib/hyprnux-camera-relay/camera-loopback check
+ExecStart=/usr/lib/hyprnux-camera-relay/camera-loopback add
+ExecStop=-/usr/lib/hyprnux-camera-relay/camera-loopback remove
+# Loads a module and talks to /dev/v4l2loopback: no ProtectKernelModules,
+# no PrivateDevices. It runs before most of the system is up: no mount
+# namespace either (ProtectSystem, ProtectHome, PrivateNetwork, which
+# implies one, systemd.exec(5)). No network all the same: only AF_UNIX
+# sockets can be made.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+LockPersonality=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=sysinit.target

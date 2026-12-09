@@ -1,0 +1,9 @@
+# Hyprnux camera preset. Package file: an update replaces it. To change it,
+# copy it into ~/.config/hyprnux/camera/presets/ under another name.
+# The old page's "Natural" style (r): neutral contrast and colour, the
+# sensor's shipped colour matrices.
+label = "Natural"
+label-fr = "Naturel"
+contrast = 1
+saturation = 1
+matrix = 1

@@ -1,0 +1,23 @@
+[package]
+name = "hyprnux-camera-stack-route"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "The path choice of the Hyprnux camera stack: which of the light path, the economy profile and the full pipeline runs a stream, decided on the CPU alone so the daemon and the offline tool make the same choice"
+
+[dependencies]
+# The light path's variants, geometry and constants: the plan it refuses or
+# accepts is made of them. Nothing here runs on the GPU.
+hyprnux-camera-stack-floor = { path = "../floor" }
+# The raw layout, the planner and its tables, the frame controls: the full
+# pipeline's side of the choice.
+hyprnux-camera-stack-isp = { path = "../isp" }
+# The relay's layout (format, size, planes) the choice is made against.
+hyprnux-camera-stack-proto = { path = "../proto" }
+# The settings, the sensor file and its per-sensor levels.
+hyprnux-camera-stack-sensor = { path = "../sensor" }
+
+[lints]
+workspace = true

@@ -1,0 +1,32 @@
+# hyprnux-camera-ir-dkms: dkms.conf builds the driver for 7.3.x kernels only
+# (BUILD_EXCLUSIVE_KERNEL, README « Kernel series »). pacman's DKMS hook
+# skips any other kernel without a word, so the infrared camera goes missing
+# after a kernel update with no reason given. This says it at each install
+# and update when no installed kernel is of that series, in plain words:
+# one sentence, French if LANG starts with fr, English otherwise. It only
+# reads /usr/lib/modules: no command, no write.
+
+# Keep in step with BUILD_EXCLUSIVE_KERNEL in dkms.conf.
+_kernel_series_re='^7\.3\.'
+
+_kernel_series_note() {
+    local dir release
+    for dir in /usr/lib/modules/*/; do
+        [[ -e ${dir}vmlinuz ]] || continue
+        release=${dir%/}
+        release=${release##*/}
+        [[ $release =~ $_kernel_series_re ]] && return 0
+    done
+    case "${LANG:-}" in
+        fr*) echo "Le correctif de la caméra infrarouge n'est pas encore prêt pour cette version du système"$'\302\240'": la caméra infrarouge reste éteinte. Hyprnux le corrigera dans une prochaine mise à jour." ;;
+        *) echo "The infrared camera fix is not ready for this system version yet, so the infrared camera stays off. Hyprnux will fix it in a coming update." ;;
+    esac
+}
+
+post_install() {
+    _kernel_series_note
+}
+
+post_upgrade() {
+    _kernel_series_note
+}

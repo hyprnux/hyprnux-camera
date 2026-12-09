@@ -1,0 +1,28 @@
+[package]
+name = "hyprnux-camera-stack-floor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "Research front of the Hyprnux camera stack: the cheapest complete ISP path, one compute pass from packed RAW10 to NV12, its CPU reference and its ladder of added stages"
+
+[dependencies]
+# The Vulkan compute device and its safe pass API; this crate has no unsafe.
+hyprnux-camera-stack-gpu = { path = "../gpu" }
+# The output layout (NV12 planes) and the OETF, shared with the full ISP;
+# its statistics slot, and its sensor domain as the statistics' reference.
+hyprnux-camera-stack-isp = { path = "../isp" }
+# The library's error type.
+thiserror = "2"
+
+[build-dependencies]
+# The stack's WGSL compilation rules (naga at build time only).
+hyprnux-camera-stack-kernel-build = { path = "../kernel-build" }
+
+[dev-dependencies]
+# spirv-val on the built kernels, by the same wrapper the build rules use.
+hyprnux-camera-stack-kernel-build = { path = "../kernel-build" }
+
+[lints]
+workspace = true

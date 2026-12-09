@@ -1,0 +1,20 @@
+# Hyprnux (hyprnux-camera-relay package): the "Hyprnux Camera" virtual
+# device gets a fixed name, /dev/hyprnux-camera.
+# Installed as /usr/lib/udev/rules.d/72-hyprnux-camera-relay.rules
+#
+# The relay (hyprnux-camera-relay.service) finds the device by this link,
+# whatever its number. The link does not start with "video": Chromium
+# (/dev/video*) and WebRTC (/dev/videoN) do not list the device twice.
+# Matches our device only (its name, set by camera-loopback): no camera, USB
+# webcam or other v4l2loopback device is touched. Rights stay those of
+# 50-udev-default.rules (group video) and 70-uaccess.rules (the user at the
+# seat), like any camera.
+
+ACTION=="remove", GOTO="hyprnux_camera_relay_end"
+SUBSYSTEM!="video4linux", GOTO="hyprnux_camera_relay_end"
+KERNEL!="video[0-9]*", GOTO="hyprnux_camera_relay_end"
+ATTR{name}!="Hyprnux Camera", GOTO="hyprnux_camera_relay_end"
+
+SYMLINK+="hyprnux-camera"
+
+LABEL="hyprnux_camera_relay_end"

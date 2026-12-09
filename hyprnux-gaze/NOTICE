@@ -1,0 +1,27 @@
+hyprnux-gaze
+
+Gaze (gazed, gaze, pam_gaze.so)
+  Author: Gundu Labs, https://github.com/GunduLabs/gaze
+  Terms: GNU General Public License v3.0 or later (LICENSE next to this file),
+  with the Hyprnux patches of the hyprnux-gaze package under the same terms.
+
+The weights in /usr/share/gaze/models:
+
+det_500m.onnx, w600k_mbf.onnx (InsightFace buffalo_sc, release v0.7)
+  Author: InsightFace, https://github.com/deepinsight/insightface
+  Terms: published for non-commercial research use only; Hyprnux distributes
+  them under a commercial licence from InsightFace.
+
+minifasnet_v2.onnx (MiniFASNet V2 face anti-spoofing, ONNX)
+  Author: Minivision AI (Beijing Mininglamp Vision Technology Co., Ltd.);
+  ONNX conversion: https://huggingface.co/garciafido/minifasnet-v2-anti-spoofing-onnx
+  Terms: Apache License 2.0, /usr/share/licenses/spdx/Apache-2.0.txt
+
+flir_ir_liveness.onnx (infrared face liveness, ModelScope
+  iic/cv_manual_face-liveness_flir, revision 2553744d053a9b2046421e1e7b7e9acac18cace6)
+  Author: Alibaba DAMO Academy (iic), https://modelscope.cn
+  Terms: MIT License, /usr/share/licenses/spdx/MIT.txt
+
+open_closed_eye.onnx (Open Model Zoo open-closed-eye-0001, 2022.1)
+  Author: Intel Corporation, https://github.com/openvinotoolkit/open_model_zoo
+  Terms: Apache License 2.0, /usr/share/licenses/spdx/Apache-2.0.txt

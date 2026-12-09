@@ -1,0 +1,4 @@
+2  treatment      ok
+3  brightness     ignored: 3 is not a number from -2 to 2
+4  contrst        ignored: unknown key
+5  flicker        ignored: 60 is not "auto", "50", "60" or "off" (a number, where text in quotes is expected)

@@ -1,0 +1,82 @@
+# SK hynix Hi-556, straight on an IPU6 CSI2 receiver (no bridge).
+# Sources: the mainline driver drivers/media/i2c/hi556.c at kernel v7.3.4,
+# each value labelled [hi556.c v7.3.4 l.N]; [derived] is arithmetic on
+# such values; [assumption] is a neutral value the driver does not give,
+# the same one the stack assumes for a sensor without a file (README,
+# "Refining a sensor"). Colour is neutral: no per-sensor TOML until a
+# tester sends real data. The driver has no flip and no orientation or
+# rotation control [hi556.c v7.3.4 l.848-912].
+schema: hyprnux-camera-sensor/1
+sensor: {name: hi556, kind: color}
+# The driver's four modes [hi556.c v7.3.4 l.553-626], all SGRBG10_1X10
+# [hi556.c v7.3.4 l.919, 1137-1152]. Each line is LLP 0x0b00 = 2816
+# pixels [hi556.c v7.3.4 l.565, 583, 601, 619, 882-886] at the pixel rate
+# of 437 MHz x 2 x 2 lanes / 10 = 174.8 MHz [hi556.c v7.3.4 l.22, 24-25,
+# 663-670]: 16109.8 ns [derived]. FLL from the mode's minimum to 0x7fff
+# [hi556.c v7.3.4 l.36-38], VBLANK step 1 [hi556.c v7.3.4 l.873-880].
+# Exposure from 6, step 1, at most the frame length minus 2
+# [hi556.c v7.3.4 l.45-47, 796-801, 896-901]. Each mode's output is its
+# crop, so the whole frame is image [hi556.c v7.3.4 l.553-626, 962-997].
+modes:
+  # Crop (0, 0, 2592, 1944), FLL 0x0814 [hi556.c v7.3.4 l.554-571].
+  - id: m2592x1944
+    bus_code: SGRBG10_1X10
+    size: {w: 2592, h: 1944}
+    active_area: {x: 0, y: 0, w: 2592, h: 1944}
+    line_time_ns: 16110
+    frame_length: {min_lines: 2068, max_lines: 32767, step_lines: 1}
+    exposure: {min_lines: 6, step_lines: 1, margin_lines: 2}
+  # Crop (0, 250, 2592, 1444), FLL 0x821 [hi556.c v7.3.4 l.572-589].
+  - id: m2592x1444
+    bus_code: SGRBG10_1X10
+    size: {w: 2592, h: 1444}
+    active_area: {x: 0, y: 0, w: 2592, h: 1444}
+    line_time_ns: 16110
+    frame_length: {min_lines: 2081, max_lines: 32767, step_lines: 1}
+    exposure: {min_lines: 6, step_lines: 1, margin_lines: 2}
+  # The 2592x1944 crop at half size, FLL 0x0814
+  # [hi556.c v7.3.4 l.590-607] (2x2 binning [derived]).
+  - id: m1296x972
+    bus_code: SGRBG10_1X10
+    size: {w: 1296, h: 972}
+    active_area: {x: 0, y: 0, w: 1296, h: 972}
+    line_time_ns: 16110
+    frame_length: {min_lines: 2068, max_lines: 32767, step_lines: 1}
+    exposure: {min_lines: 6, step_lines: 1, margin_lines: 2}
+  # The 2592x1444 crop at half size, FLL 0x0814
+  # [hi556.c v7.3.4 l.608-625] (2x2 binning [derived]).
+  - id: m1296x722
+    bus_code: SGRBG10_1X10
+    size: {w: 1296, h: 722}
+    active_area: {x: 0, y: 0, w: 1296, h: 722}
+    line_time_ns: 16110
+    frame_length: {min_lines: 2068, max_lines: 32767, step_lines: 1}
+    exposure: {min_lines: 6, step_lines: 1, margin_lines: 2}
+# [assumption] 64 at 10 bits: the driver neither sets nor states a black
+# level.
+black_level: {bits: 10, r: 64, gr: 64, gb: 64, b: 64}
+# The driver's codes are 0..240, step 1, default 0
+# [hi556.c v7.3.4 l.51-53, 890-892]. The file's codes start at 1, so the
+# range does too; unity_code [assumption]: the smallest code is 1x, the
+# gain linear in the code.
+analogue_gain: {min_code: 1, max_code: 240, unity_code: 1, step_code: 1}
+# The driver's range is 0..2048, default 256 [hi556.c v7.3.4 l.60-63,
+# 893-895], written to the four white-balance gains alike
+# [hi556.c v7.3.4 l.56-59, 739-760]. The file's smallest code is the 1x
+# the stack can ask for, so the floor is the default, 256 [assumption]:
+# the stack writes the default at each start, never a code below it.
+digital_gain: {min_code: 256, max_code: 2048, driver_default: 256}
+# [assumption] two frames for the exposure and the analogue gain, two for
+# the frame length (it must not land after the exposure).
+delays: {exposure: 2, analogue_gain: 2, vertical_blanking: 2}
+# [assumption] half a period.
+latch: {deadline_fraction: 0.5}
+# The driver writes no hold register [hi556.c v7.3.4 l.786-842]: no group
+# hold.
+group_hold: false
+# [assumption] the OV08X40's noise model, at the largest analogue code and
+# the held digital code.
+noise: {k_dn_per_e: 2.93, read_dn2: 13.81, at: {analogue: 240, digital: 256}}
+# Menu: 0 Disabled, 1 Solid Colour, 2 100% Colour Bars, 3..8 others
+# [hi556.c v7.3.4 l.528-538].
+test_pattern: {colour_bars: 2}

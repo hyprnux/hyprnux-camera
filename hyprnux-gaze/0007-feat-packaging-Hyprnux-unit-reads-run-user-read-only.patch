@@ -1,0 +1,65 @@
+From 073e4d1eed10f5d2fc1be1f0ebf94ad3c03856d2 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Mon, 16 Nov 2026 17:46:22 +0100
+Subject: [PATCH] feat(packaging): Hyprnux unit reads /run/user read-only
+
+ProtectHome=read-only keeps the user PipeWire sockets reachable for a pipewiresrc camera; PrivateNetwork stays off for the V4L2 device monitor's udev uevents.
+---
+ crates/gazed/tests/hyprnux_packaging.rs | 12 +++++++++++-
+ packaging/hyprnux/gazed.service         |  4 ++++
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/crates/gazed/tests/hyprnux_packaging.rs b/crates/gazed/tests/hyprnux_packaging.rs
+index ac47867..6b98ae4 100644
+--- a/crates/gazed/tests/hyprnux_packaging.rs
++++ b/crates/gazed/tests/hyprnux_packaging.rs
+@@ -41,13 +41,14 @@ fn the_hardened_unit_drops_the_download_retry_loop() {
+ 
+ #[test]
+ fn the_hardened_unit_keeps_every_other_upstream_setting() {
+-    // Only the network, device and bus lines may differ; everything else must match upstream.
++    // Only the network, device, home and bus lines may differ; everything else must match upstream.
+     let hyprnux_only = [
+         "IPAddressDeny",
+         "ReadOnlyPaths",
+         "CacheDirectoryMode",
+         "DevicePolicy",
+         "DeviceAllow",
++        "ProtectHome",
+     ];
+     let changed = ["RestrictAddressFamilies", "StartLimitIntervalSec"];
+     let settings = |unit: &str| -> Vec<String> {
+@@ -78,6 +79,15 @@ fn the_hardened_unit_opens_only_video_and_tpm_devices() {
+     assert!(unit_values(HARDENED_UNIT, "PrivateDevices").is_empty());
+ }
+ 
++#[test]
++fn the_hardened_unit_hides_homes_but_keeps_pipewire_sockets() {
++    assert_eq!(unit_values(HARDENED_UNIT, "InaccessiblePaths"), ["/home /root"]);
++    assert_eq!(unit_values(HARDENED_UNIT, "ProtectHome"), ["read-only"]);
++    // A private network namespace would cut the udev uevents GStreamer's
++    // V4L2 device monitor follows over netlink.
++    assert!(unit_values(HARDENED_UNIT, "PrivateNetwork").is_empty());
++}
++
+ #[test]
+ fn the_hardened_unit_pins_the_system_bus_socket() {
+     assert_eq!(
+diff --git a/packaging/hyprnux/gazed.service b/packaging/hyprnux/gazed.service
+index 3f14b00..516c21b 100644
+--- a/packaging/hyprnux/gazed.service
++++ b/packaging/hyprnux/gazed.service
+@@ -44,6 +44,10 @@ ProtectSystem=strict
+ # tree reaches gazed, which names the model package to install).
+ ReadOnlyPaths=-/usr/share/gaze/models
+ InaccessiblePaths=/home /root
++# Hyprnux: /run/user read-only as well. Not "yes" or "tmpfs": a pipewiresrc camera (a
++# libcamera sensor reaches gazed only through PipeWire) is read from the caller's
++# /run/user/<uid>/pipewire-0, and connecting to a socket needs no write access.
++ProtectHome=read-only
+ ProtectClock=yes
+ ProtectHostname=yes
+ ProtectKernelTunables=yes
+-- 
+2.56.1
+

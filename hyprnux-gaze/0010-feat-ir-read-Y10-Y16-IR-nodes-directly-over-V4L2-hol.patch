@@ -1,0 +1,3844 @@
+From b4fd045215bcfc41925ed3193195e51886bd7d68 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Mon, 16 Nov 2026 22:20:36 +0100
+Subject: [PATCH] feat(ir): read Y10/Y16 IR nodes directly over V4L2, hold
+ sensor controls during capture
+
+v4l2src cannot open the IPU6 ISYS IR node (Y10). Such nodes are now read
+with V4L2 ioctls after setting the media link and pads, lit frames are
+stretched, unlit ones stay dark for the gate. New file-only key
+cameras.ir_sensor_controls is set on the emitter sub-device before each
+stream start and put back after. Adds examples/ir_probe.
+---
+ crates/gaze-core/src/config/mod.rs           |   72 +-
+ crates/gaze-core/src/dbus.rs                 |   11 +
+ crates/gaze-core/src/ir/v4l2.rs              |  256 +++-
+ crates/gaze-vision/examples/ir_probe.rs      |  236 ++++
+ crates/gaze-vision/src/camera/media.rs       |  999 ++++++++++++++
+ crates/gaze-vision/src/camera/mod.rs         |  160 ++-
+ crates/gaze-vision/src/camera/source.rs      |    5 +
+ crates/gaze-vision/src/camera/v4l2_direct.rs | 1274 ++++++++++++++++++
+ crates/gazed/src/daemon/interface.rs         |   11 +
+ crates/gazed/src/daemon/mod.rs               |  129 +-
+ crates/gazed/src/daemon/verify.rs            |    1 +
+ crates/gazed/src/main.rs                     |    9 +-
+ crates/gazed/tests/hyprnux_packaging.rs      |    4 +-
+ packaging/hyprnux/README.md                  |   28 +-
+ packaging/hyprnux/config.toml                |    4 +
+ packaging/hyprnux/gazed.service              |    9 +-
+ 16 files changed, 3145 insertions(+), 63 deletions(-)
+ create mode 100644 crates/gaze-vision/examples/ir_probe.rs
+ create mode 100644 crates/gaze-vision/src/camera/media.rs
+ create mode 100644 crates/gaze-vision/src/camera/v4l2_direct.rs
+
+diff --git a/crates/gaze-core/src/config/mod.rs b/crates/gaze-core/src/config/mod.rs
+index a72d098..b96c8de 100644
+--- a/crates/gaze-core/src/config/mod.rs
++++ b/crates/gaze-core/src/config/mod.rs
+@@ -507,6 +507,10 @@ pub struct CameraConfig {
+     /// lines backwards. A sensor set to mirror and flip is `ir_rotation = 180` alone.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub ir_mirror: Option<bool>,
++    /// Controls set on `ir_emitter_device` for the length of an IR capture, as `name=value`
++    /// (`["exposure=720"]`): written before each stream start, put back as found afterwards.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub ir_sensor_controls: Vec<String>,
+     #[serde(default = "default_dark_luma_threshold")]
+     pub dark_luma_threshold: u8,
+     #[serde(default = "default_parallel_capture")]
+@@ -623,6 +627,13 @@ impl CameraConfig {
+         if self.ir_emitter_control.is_some() && self.ir_emitter_device.is_none() {
+             anyhow::bail!("cameras.ir_emitter_control requires cameras.ir_emitter_device");
+         }
++        for entry in &self.ir_sensor_controls {
++            crate::ir::v4l2::parse_sensor_control(entry)
++                .map_err(|err| anyhow::anyhow!("cameras.ir_sensor_controls: {err}"))?;
++        }
++        if !self.ir_sensor_controls.is_empty() && self.ir_emitter_device.is_none() {
++            anyhow::bail!("cameras.ir_sensor_controls requires cameras.ir_emitter_device");
++        }
+         Ok(())
+     }
+ 
+@@ -647,13 +658,22 @@ impl CameraConfig {
+             .map(|device| (device, self.ir_emitter_control.as_deref()))
+     }
+ 
+-    /// Copies the file-only emitter sub-device and rotation keys from `current`; D-Bus config
+-    /// updates cannot carry them.
++    /// The sub-device and the `name=value` controls to hold on it during an IR capture, when
++    /// set and valid.
++    pub fn ir_sensor_controls(&self) -> Option<(&str, &[String])> {
++        self.validate_ir_emitter_and_rotation().ok()?;
++        let device = self.ir_emitter_device.as_deref()?;
++        (!self.ir_sensor_controls.is_empty()).then_some((device, self.ir_sensor_controls.as_slice()))
++    }
++
++    /// Copies the file-only emitter sub-device, sensor control and rotation keys from
++    /// `current`; D-Bus config updates cannot carry them.
+     pub fn inherit_ir_emitter_and_rotation(&mut self, current: &CameraConfig) {
+         self.ir_emitter_device = current.ir_emitter_device.clone();
+         self.ir_emitter_control = current.ir_emitter_control.clone();
+         self.ir_rotation = current.ir_rotation;
+         self.ir_mirror = current.ir_mirror;
++        self.ir_sensor_controls = current.ir_sensor_controls.clone();
+     }
+ 
+     pub fn ir_bridge_source(&self) -> Option<BridgeSource<'_>> {
+@@ -973,12 +993,13 @@ impl Default for CameraConfig {
+             ir_emitter_control: None,
+             ir_rotation: None,
+             ir_mirror: None,
++            ir_sensor_controls: Vec::new(),
+             auto_rotate: true,
+         }
+     }
+ }
+ 
+-const OPTIONAL_CONFIG_KEYS: [(&str, &str); 8] = [
++const OPTIONAL_CONFIG_KEYS: [(&str, &str); 9] = [
+     ("cameras", "ir_frame_width"),
+     ("cameras", "ir_frame_height"),
+     ("cameras", "ir_source_marker"),
+@@ -987,9 +1008,10 @@ const OPTIONAL_CONFIG_KEYS: [(&str, &str); 8] = [
+     ("cameras", "ir_emitter_control"),
+     ("cameras", "ir_rotation"),
+     ("cameras", "ir_mirror"),
++    ("cameras", "ir_sensor_controls"),
+ ];
+ 
+-const FILE_ONLY_CONFIG_KEYS: [&str; 11] = [
++const FILE_ONLY_CONFIG_KEYS: [&str; 12] = [
+     "liveness.ir_model",
+     "liveness.ir_threshold",
+     "cameras.allow_nonphysical_rgb",
+@@ -1000,6 +1022,7 @@ const FILE_ONLY_CONFIG_KEYS: [&str; 11] = [
+     "cameras.ir_emitter_control",
+     "cameras.ir_rotation",
+     "cameras.ir_mirror",
++    "cameras.ir_sensor_controls",
+     "storage.host_key_fallback",
+ ];
+ const FILE_ONLY_CONFIG_SECTIONS: [&str; 1] = ["duress"];
+@@ -2409,6 +2432,7 @@ mod tests {
+                 ir_emitter_control: Some("illuminator_1".to_string()),
+                 ir_rotation: Some(180),
+                 ir_mirror: Some(true),
++                ir_sensor_controls: vec!["exposure=720".to_string()],
+             },
+             auth: AuthConfig {
+                 abort_if_ssh: true,
+@@ -2472,6 +2496,10 @@ mod tests {
+             loaded.cameras.ir_emitter_subdev(),
+             Some(("name:hm1092 17-0024", Some("illuminator_1")))
+         );
++        assert_eq!(
++            loaded.cameras.ir_sensor_controls(),
++            Some(("name:hm1092 17-0024", &["exposure=720".to_string()][..]))
++        );
+         assert!(loaded.auth.abort_if_ssh);
+         assert!(!loaded.auth.abort_if_lid_closed);
+         assert!(loaded.auth.abort_before_first_resume);
+@@ -3147,6 +3175,7 @@ level = "low""#,
+             ir_emitter_device: Some("name:hm1092 17-0024".to_string()),
+             ir_rotation: Some(180),
+             ir_mirror: Some(true),
++            ir_sensor_controls: vec!["exposure=720".to_string()],
+             ..CameraConfig::default()
+         };
+         let mut requested = CameraConfig::default();
+@@ -3154,6 +3183,7 @@ level = "low""#,
+         assert_eq!(requested.ir_emitter_device, current.ir_emitter_device);
+         assert_eq!(requested.ir_rotation(), 180);
+         assert!(requested.ir_mirror());
++        assert_eq!(requested.ir_sensor_controls, ["exposure=720"]);
+ 
+         let config = Config::default();
+         for key in [
+@@ -3161,11 +3191,45 @@ level = "low""#,
+             "cameras.ir_emitter_control",
+             "cameras.ir_rotation",
+             "cameras.ir_mirror",
++            "cameras.ir_sensor_controls",
+         ] {
+             assert!(config.with_key(key, "1").is_err(), "{key}");
+         }
+     }
+ 
++    #[test]
++    fn ir_sensor_controls_are_name_value_entries_on_the_emitter_subdev() {
++        let parse = |text: &str| toml_edit::de::from_str::<Config>(text).unwrap();
++        let config = parse(
++            "[cameras]\nir_emitter_device = \"name:hm1092\"\nir_sensor_controls = [\"exposure=720\"]\n",
++        );
++        config.cameras.validate().unwrap();
++        assert!(unknown_config_keys(&toml_edit::ser::to_string(&config).unwrap()).is_empty());
++        assert_eq!(
++            config.cameras.ir_sensor_controls(),
++            Some(("name:hm1092", &["exposure=720".to_string()][..]))
++        );
++        assert_eq!(
++            config.get_key("cameras.ir_sensor_controls").unwrap(),
++            "[\"exposure=720\"]"
++        );
++
++        // Unset or empty: nothing to hold, and the key is left out of a saved file.
++        let unset = parse("[cameras]\nir_emitter_device = \"name:hm1092\"\n");
++        assert!(unset.cameras.ir_sensor_controls().is_none());
++        assert!(!toml_edit::ser::to_string(&unset).unwrap().contains("ir_sensor_controls"));
++
++        for bad in [
++            "[cameras]\nir_emitter_device = \"name:hm1092\"\nir_sensor_controls = [\"exposure\"]\n",
++            "[cameras]\nir_emitter_device = \"name:hm1092\"\nir_sensor_controls = [\"exposure=high\"]\n",
++            "[cameras]\nir_sensor_controls = [\"exposure=720\"]\n",
++        ] {
++            let config = parse(bad);
++            assert!(config.cameras.validate().is_err(), "{bad}");
++            assert!(config.cameras.ir_sensor_controls().is_none(), "{bad}");
++        }
++    }
++
+     #[test]
+     fn ir_bridge_source_defaults_to_none() {
+         let config: Config = toml_edit::de::from_str("[cameras]\nir = \"/dev/video2\"").unwrap();
+diff --git a/crates/gaze-core/src/dbus.rs b/crates/gaze-core/src/dbus.rs
+index 601a4fb..0865203 100644
+--- a/crates/gaze-core/src/dbus.rs
++++ b/crates/gaze-core/src/dbus.rs
+@@ -227,6 +227,7 @@ impl From<DbusCameraConfig> for CameraConfig {
+             ir_emitter_control: None,
+             ir_rotation: None,
+             ir_mirror: None,
++            ir_sensor_controls: Vec::new(),
+             emitter_enabled: cameras.emitter_enabled,
+             dark_luma_threshold: cameras.dark_luma_threshold,
+             parallel_capture: cameras.parallel_capture,
+@@ -736,6 +737,15 @@ pub async fn load_config_with_keyring_from_daemon(
+             ));
+         }
+     }
++    match proxy.ir_sensor_controls().await {
++        Ok(controls) => config.cameras.ir_sensor_controls = controls,
++        Err(error) if dbus_is_unknown_method(&error) => {}
++        Err(error) => {
++            return Err(anyhow::anyhow!(
++                "Failed to read the IR sensor controls: {error}"
++            ));
++        }
++    }
+     Ok((
+         config,
+         KeyringSupport {
+@@ -987,6 +997,7 @@ pub trait Gaze {
+     async fn kwallet_enabled(&self) -> zbus::Result<bool>;
+     async fn ir_frame_size(&self) -> zbus::Result<(u32, u32)>;
+     async fn ir_sensor(&self) -> zbus::Result<(String, String, u16, bool)>;
++    async fn ir_sensor_controls(&self) -> zbus::Result<Vec<String>>;
+ 
+     #[zbus(allow_interactive_auth)]
+     async fn set_ir_frame_size(&self, width: u32, height: u32) -> zbus::Result<()>;
+diff --git a/crates/gaze-core/src/ir/v4l2.rs b/crates/gaze-core/src/ir/v4l2.rs
+index e8b2986..9636761 100644
+--- a/crates/gaze-core/src/ir/v4l2.rs
++++ b/crates/gaze-core/src/ir/v4l2.rs
+@@ -165,8 +165,9 @@ fn is_i2c_client_id(id: &str) -> bool {
+     })
+ }
+ 
+-// _IOWR('V', 36, struct v4l2_queryctrl) and _IOWR('V', 28, struct v4l2_control).
++// _IOWR('V', 36, struct v4l2_queryctrl), _IOWR('V', 27/28, struct v4l2_control).
+ const VIDIOC_QUERYCTRL: libc::c_ulong = 0xC044_5624;
++const VIDIOC_G_CTRL: libc::c_ulong = 0xC008_561B;
+ const VIDIOC_S_CTRL: libc::c_ulong = 0xC008_561C;
+ const V4L2_CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
+ const V4L2_CTRL_FLAG_DISABLED: u32 = 0x0001;
+@@ -200,13 +201,17 @@ pub struct ControlInfo {
+     pub name: String,
+     pub ctrl_type: u32,
+     pub flags: u32,
++    pub minimum: i32,
++    pub maximum: i32,
+ }
+ 
+-/// The two control ioctls the emitter needs, behind a trait so the lookup is testable.
++/// The control ioctls the emitter and the sensor settings need, behind a trait so the lookup
++/// is testable.
+ pub trait ControlDevice {
+     /// The first control with an id above `after` (`VIDIOC_QUERYCTRL` with
+     /// `V4L2_CTRL_FLAG_NEXT_CTRL`), or `None` past the last one.
+     fn next_control(&self, after: u32) -> std::io::Result<Option<ControlInfo>>;
++    fn get_control(&self, id: u32) -> std::io::Result<i32>;
+     fn set_control(&self, id: u32, value: i32) -> std::io::Result<()>;
+ }
+ 
+@@ -236,6 +241,11 @@ fn control_name_matches(control: &str, wanted: &str) -> bool {
+ /// Walks the device's controls and returns the id of the enabled one called `wanted`, matched
+ /// on the kernel name ("Illuminator 1") or its `v4l2-ctl` spelling (`illuminator_1`).
+ pub fn find_control(device: &dyn ControlDevice, wanted: &str) -> anyhow::Result<u32> {
++    find_control_info(device, wanted).map(|control| control.id)
++}
++
++/// As [`find_control`], with the control's type, flags and range.
++pub fn find_control_info(device: &dyn ControlDevice, wanted: &str) -> anyhow::Result<ControlInfo> {
+     let mut after = 0;
+     // A driver never lists anywhere near this many; the cap only stops a buggy one looping.
+     for _ in 0..4096 {
+@@ -251,7 +261,7 @@ pub fn find_control(device: &dyn ControlDevice, wanted: &str) -> anyhow::Result<
+             && control.flags & V4L2_CTRL_FLAG_DISABLED == 0
+             && control_name_matches(&control.name, wanted)
+         {
+-            return Ok(control.id);
++            return Ok(control);
+         }
+     }
+     anyhow::bail!("no control named {wanted:?}")
+@@ -298,9 +308,27 @@ impl ControlDevice for SubdevFile {
+             name: String::from_utf8_lossy(&query.name[..len]).into_owned(),
+             ctrl_type: query.ctrl_type,
+             flags: query.flags,
++            minimum: query.minimum,
++            maximum: query.maximum,
+         }))
+     }
+ 
++    fn get_control(&self, id: u32) -> std::io::Result<i32> {
++        let mut control = V4l2Control { id, value: 0 };
++        let ret = unsafe {
++            libc::ioctl(
++                self.0.as_raw_fd(),
++                VIDIOC_G_CTRL,
++                &mut control as *mut V4l2Control,
++            )
++        };
++        if ret < 0 {
++            Err(std::io::Error::last_os_error())
++        } else {
++            Ok(control.value)
++        }
++    }
++
+     fn set_control(&self, id: u32, value: i32) -> std::io::Result<()> {
+         let mut control = V4l2Control { id, value };
+         let ret = unsafe {
+@@ -369,6 +397,151 @@ impl SubdevEmitter {
+     }
+ }
+ 
++/// One `name=value` entry of `cameras.ir_sensor_controls`: a control name as
++/// [`find_control`] takes it and an integer.
++pub fn parse_sensor_control(entry: &str) -> anyhow::Result<(&str, i32)> {
++    let (name, value) = entry
++        .split_once('=')
++        .ok_or_else(|| anyhow::anyhow!("{entry:?} is not name=value"))?;
++    let name = name.trim();
++    anyhow::ensure!(!name.is_empty(), "{entry:?} has no control name");
++    let value = value
++        .trim()
++        .parse::<i32>()
++        .map_err(|_| anyhow::anyhow!("{entry:?}: the value must be an integer"))?;
++    Ok((name, value))
++}
++
++/// One resolved entry of `cameras.ir_sensor_controls`.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct SensorControl {
++    name: String,
++    id: u32,
++    value: i32,
++}
++
++/// Finds every entry's control on `device` and checks its value against the control's range.
++/// Writes nothing.
++fn resolve_sensor_controls(
++    device: &dyn ControlDevice,
++    entries: &[String],
++) -> anyhow::Result<Vec<SensorControl>> {
++    let mut controls: Vec<SensorControl> = Vec::with_capacity(entries.len());
++    for entry in entries {
++        let (name, value) = parse_sensor_control(entry)?;
++        let info = find_control_info(device, name)?;
++        anyhow::ensure!(
++            (info.minimum..=info.maximum).contains(&value),
++            "{name}={value} is out of the control's range {}..={}",
++            info.minimum,
++            info.maximum
++        );
++        anyhow::ensure!(
++            controls.iter().all(|control| control.id != info.id),
++            "{name} is set twice"
++        );
++        controls.push(SensorControl {
++            name: name.to_string(),
++            id: info.id,
++            value,
++        });
++    }
++    Ok(controls)
++}
++
++/// Sensor controls held during an IR capture (`cameras.ir_sensor_controls`), on the sub-device
++/// that also switches the emitter: set before each stream start, put back afterwards. The node
++/// and the control ids are resolved when built, and every value checked against its range.
++pub struct SensorControls {
++    spec: String,
++    node: String,
++    controls: Vec<SensorControl>,
++}
++
++impl SensorControls {
++    pub fn resolve(spec: &str, entries: &[String]) -> anyhow::Result<Self> {
++        let node = resolve_node(spec, NodeKind::Subdev)?;
++        let file = open_node(&node)?;
++        let controls = resolve_sensor_controls(&file, entries)
++            .map_err(|err| anyhow::anyhow!("{node} ({spec}): {err:#}"))?;
++        Ok(Self {
++            spec: spec.trim().to_string(),
++            node,
++            controls,
++        })
++    }
++
++    pub fn node(&self) -> &str {
++        &self.node
++    }
++
++    /// `exposure=720 on name:hm1092`.
++    pub fn describe(&self) -> String {
++        let values: Vec<String> = self
++            .controls
++            .iter()
++            .map(|control| format!("{}={}", control.name, control.value))
++            .collect();
++        format!("{} on {}", values.join(", "), self.spec)
++    }
++
++    /// The current value of every control, to give to [`SensorControls::restore`].
++    pub fn read(&self) -> anyhow::Result<Vec<(u32, i32)>> {
++        let file = open_node(&self.node)?;
++        self.controls
++            .iter()
++            .map(|control| {
++                file.get_control(control.id)
++                    .map(|value| (control.id, value))
++                    .map_err(|err| {
++                        anyhow::anyhow!("reading {} on {} failed: {err}", control.name, self.node)
++                    })
++            })
++            .collect()
++    }
++
++    /// Writes the configured values.
++    pub fn apply(&self) -> anyhow::Result<()> {
++        let values: Vec<(u32, i32)> = self
++            .controls
++            .iter()
++            .map(|control| (control.id, control.value))
++            .collect();
++        self.write(&values)
++    }
++
++    /// Writes back values [`SensorControls::read`] returned.
++    pub fn restore(&self, saved: &[(u32, i32)]) -> anyhow::Result<()> {
++        self.write(saved)
++    }
++
++    fn write(&self, values: &[(u32, i32)]) -> anyhow::Result<()> {
++        let file = open_node(&self.node)?;
++        write_controls(&file, values).map_err(|(id, err)| {
++            let name = self
++                .controls
++                .iter()
++                .find(|control| control.id == id)
++                .map_or("control", |control| control.name.as_str());
++            anyhow::anyhow!("setting {name} ({id:#x}) on {} failed: {err}", self.node)
++        })
++    }
++}
++
++/// Writes every value, going on past a failure; returns the first failure.
++fn write_controls(
++    device: &dyn ControlDevice,
++    values: &[(u32, i32)],
++) -> Result<(), (u32, std::io::Error)> {
++    let mut first_error = None;
++    for (id, value) in values {
++        if let Err(err) = device.set_control(*id, *value) {
++            first_error.get_or_insert((*id, err));
++        }
++    }
++    first_error.map_or(Ok(()), Err)
++}
++
+ fn open_node(node: &str) -> anyhow::Result<SubdevFile> {
+     std::fs::OpenOptions::new()
+         .read(true)
+@@ -561,6 +734,8 @@ mod tests {
+                         name: name.to_string(),
+                         ctrl_type: *ctrl_type,
+                         flags: *flags,
++                        minimum: 2,
++                        maximum: 720,
+                     })
+                     .collect(),
+                 writes: RefCell::new(Vec::new()),
+@@ -573,12 +748,80 @@ mod tests {
+             Ok(self.controls.iter().find(|c| c.id > after).cloned())
+         }
+ 
++        fn get_control(&self, id: u32) -> std::io::Result<i32> {
++            Ok(self
++                .writes
++                .borrow()
++                .iter()
++                .rev()
++                .find(|(written, _)| *written == id)
++                .map_or(180, |(_, value)| *value))
++        }
++
+         fn set_control(&self, id: u32, value: i32) -> std::io::Result<()> {
+             self.writes.borrow_mut().push((id, value));
+             Ok(())
+         }
+     }
+ 
++    fn entries(list: &[&str]) -> Vec<String> {
++        list.iter().map(|entry| entry.to_string()).collect()
++    }
++
++    #[test]
++    fn sensor_control_entries_are_name_equals_integer() {
++        assert_eq!(parse_sensor_control("exposure=720").unwrap(), ("exposure", 720));
++        assert_eq!(parse_sensor_control(" Exposure = -3 ").unwrap(), ("Exposure", -3));
++        for bad in ["exposure", "=720", "exposure=", "exposure=7.2", "exposure=high"] {
++            assert!(parse_sensor_control(bad).is_err(), "{bad} accepted");
++        }
++    }
++
++    #[test]
++    fn sensor_controls_are_checked_against_the_device_before_any_write() {
++        let device = FakeDevice::new(&[
++            (0x0098_0001, "User Controls", V4L2_CTRL_TYPE_CTRL_CLASS, 0),
++            (0x0098_0911, "Exposure", 1, 0),
++            (0x0098_0925, "Illuminator 1", 2, 0),
++        ]);
++        let resolved = resolve_sensor_controls(&device, &entries(&["exposure=720"])).unwrap();
++        assert_eq!(
++            resolved,
++            [SensorControl {
++                name: "exposure".into(),
++                id: 0x0098_0911,
++                value: 720
++            }]
++        );
++        let out_of_range = resolve_sensor_controls(&device, &entries(&["exposure=721"]));
++        assert!(
++            format!("{:#}", out_of_range.unwrap_err()).contains("out of the control's range 2..=720")
++        );
++        let unknown = resolve_sensor_controls(&device, &entries(&["analogue_gain=10"]));
++        assert!(format!("{:#}", unknown.unwrap_err()).contains("analogue_gain"));
++        assert!(resolve_sensor_controls(&device, &entries(&["exposure=700", "Exposure=720"])).is_err());
++        assert!(device.writes.borrow().is_empty(), "resolving never writes");
++    }
++
++    #[test]
++    fn sensor_controls_are_set_then_put_back_as_found() {
++        let device = FakeDevice::new(&[(0x0098_0911, "Exposure", 1, 0)]);
++        let controls = resolve_sensor_controls(&device, &entries(&["exposure=720"])).unwrap();
++        let saved: Vec<(u32, i32)> = controls
++            .iter()
++            .map(|control| (control.id, device.get_control(control.id).unwrap()))
++            .collect();
++        let values: Vec<(u32, i32)> = controls.iter().map(|c| (c.id, c.value)).collect();
++        write_controls(&device, &values).unwrap();
++        // Set again before a stream restart, then put back once the capture ends.
++        write_controls(&device, &values).unwrap();
++        write_controls(&device, &saved).unwrap();
++        assert_eq!(
++            *device.writes.borrow(),
++            [(0x0098_0911, 720), (0x0098_0911, 720), (0x0098_0911, 180)]
++        );
++    }
++
+     #[test]
+     fn a_control_is_found_by_name_past_classes_and_disabled_twins() {
+         let device = FakeDevice::new(&[
+@@ -609,8 +852,13 @@ mod tests {
+                     name: "Stuck".into(),
+                     ctrl_type: 1,
+                     flags: 0,
++                    minimum: 0,
++                    maximum: 1,
+                 }))
+             }
++            fn get_control(&self, _id: u32) -> std::io::Result<i32> {
++                Ok(0)
++            }
+             fn set_control(&self, _id: u32, _value: i32) -> std::io::Result<()> {
+                 Ok(())
+             }
+@@ -627,6 +875,7 @@ mod tests {
+             VIDIOC_QUERYCTRL,
+             iowr(36, std::mem::size_of::<V4l2Queryctrl>())
+         );
++        assert_eq!(VIDIOC_G_CTRL, iowr(27, std::mem::size_of::<V4l2Control>()));
+         assert_eq!(VIDIOC_S_CTRL, iowr(28, std::mem::size_of::<V4l2Control>()));
+     }
+ 
+@@ -636,6 +885,7 @@ mod tests {
+         assert!(file.next_control(0).is_err());
+         assert!(SubdevEmitter::resolve("/dev/v4l-subdev-absent", None).is_err());
+         assert!(SubdevEmitter::resolve("name:gaze no such entity", None).is_err());
++        assert!(SensorControls::resolve("name:gaze no such entity", &entries(&["exposure=720"])).is_err());
+     }
+ 
+     #[test]
+diff --git a/crates/gaze-vision/examples/ir_probe.rs b/crates/gaze-vision/examples/ir_probe.rs
+new file mode 100644
+index 0000000..260dbd7
+--- /dev/null
++++ b/crates/gaze-vision/examples/ir_probe.rs
+@@ -0,0 +1,236 @@
++//! IR capture probe: opens the IR camera of `/etc/gaze/config.toml` and its drop-ins exactly
++//! as gazed does (`cameras.ir_sensor_controls` set first, the emitter armed on the first frame,
++//! the stream restarted before the emitter's cut-off), runs for a few seconds and prints, per
++//! second, numbers only: frames, size, raw levels, lit frames and the mean after stretching.
++//! It never writes, sends or shows a frame. The sensor controls go back as found at the end.
++//!
++//! `cargo run -p gaze-vision --example ir_probe -- [seconds]` (12 by default).
++
++use std::sync::atomic::AtomicBool;
++use std::time::{Duration, Instant};
++
++use gaze_core::config::Config;
++use gaze_core::ir::led::IrLed;
++use gaze_core::ir::v4l2::{LitWindow, SensorControls};
++use gaze_vision::camera::{Camera, resolve_configured_sources};
++use opencv::core;
++use opencv::prelude::*;
++
++#[derive(Default)]
++struct Second {
++    frames: u32,
++    lit: u32,
++    size: (i32, i32),
++    bytes_used: u32,
++    raw_mean: f64,
++    raw_min: u16,
++    raw_max: u16,
++    out_lit: f64,
++    out_unlit: f64,
++}
++
++impl Second {
++    fn add(&mut self, frame: &core::Mat, stats: Option<gaze_vision::camera::IrRawStats>) {
++        let out = core::mean(frame, &core::no_array())
++            .map(|mean| mean[0])
++            .unwrap_or(f64::NAN);
++        if self.frames == 0 {
++            self.raw_min = u16::MAX;
++        }
++        self.frames += 1;
++        self.size = (frame.cols(), frame.rows());
++        let lit = stats.as_ref().is_some_and(|stats| stats.lit);
++        if let Some(stats) = stats {
++            self.bytes_used = stats.bytes_used;
++            self.raw_mean += f64::from(stats.mean);
++            self.raw_min = self.raw_min.min(stats.min);
++            self.raw_max = self.raw_max.max(stats.max);
++        }
++        if lit {
++            self.lit += 1;
++            self.out_lit += out;
++        } else {
++            self.out_unlit += out;
++        }
++    }
++
++    fn print(&self, second: u64, restarts: u32) {
++        let per = |sum: f64, n: u32| {
++            if n == 0 {
++                "-".to_string()
++            } else {
++                format!("{:.1}", sum / f64::from(n))
++            }
++        };
++        println!(
++            "t={second:>2}s frames={:>2} size={}x{} bytes={} raw10 mean={} min={} max={} | \
++             lit={:>2}/s stretched mean lit={} unlit={} all={} | restarts={restarts}",
++            self.frames,
++            self.size.0,
++            self.size.1,
++            self.bytes_used,
++            per(self.raw_mean, self.frames),
++            if self.frames == 0 { 0 } else { self.raw_min },
++            self.raw_max,
++            self.lit,
++            per(self.out_lit, self.lit),
++            per(self.out_unlit, self.frames - self.lit),
++            per(self.out_lit + self.out_unlit, self.frames),
++        );
++    }
++}
++
++fn main() -> anyhow::Result<()> {
++    let seconds: u64 = match std::env::args().nth(1) {
++        Some(arg) => arg.parse()?,
++        None => 12,
++    };
++    let config = Config::load()?;
++    let cameras = &config.cameras;
++    cameras.validate()?;
++    println!(
++        "config: ir={:?} emitter_enabled={} emitter={:?} sensor_controls={:?} rotation={} mirror={}",
++        cameras.ir,
++        cameras.emitter_enabled,
++        cameras.ir_emitter_subdev(),
++        cameras.ir_sensor_controls,
++        cameras.ir_rotation(),
++        cameras.ir_mirror()
++    );
++
++    // As gazed's SensorGuard: resolved and range-checked, read, then set before the stream.
++    let sensor = match cameras.ir_sensor_controls() {
++        Some((device, entries)) => {
++            let controls = SensorControls::resolve(device, entries)?;
++            let saved = controls.read()?;
++            controls.apply()?;
++            println!(
++                "sensor controls {} on {}: were {saved:?}, now {:?}",
++                controls.describe(),
++                controls.node(),
++                controls.read()?
++            );
++            Some((controls, saved))
++        }
++        None => None,
++    };
++    let result = capture(&config, seconds, sensor.as_ref().map(|(controls, _)| controls));
++    if let Some((controls, saved)) = &sensor {
++        match controls.restore(saved).and_then(|()| controls.read()) {
++            Ok(now) => println!("sensor controls put back: {now:?}"),
++            Err(e) => println!("!! sensor controls not put back: {e:#}"),
++        }
++    }
++    result
++}
++
++fn capture(config: &Config, seconds: u64, sensor: Option<&SensorControls>) -> anyhow::Result<()> {
++    let cameras = &config.cameras;
++    let sources = resolve_configured_sources(cameras);
++    println!("IR source {:?}, node {:?}", sources.ir, sources.ir_node);
++
++    // As gazed's EmitterGuard for a sub-device emitter: 0 before the stream, 1 on its first
++    // frame, and before the driver's cut-off 0, a stream restart, 1 on the new stream.
++    let led = match cameras.ir_emitter_subdev() {
++        Some((device, control)) if cameras.emitter_enabled => {
++            Some(IrLed::for_subdev(device, control)?)
++        }
++        _ => None,
++    };
++    let mut refresh_pending = false;
++    let mut window = None;
++    if let Some(led) = &led {
++        refresh_pending = led.needs_stream_refresh();
++        window = led.max_lit_stream().map(LitWindow::new);
++        if led.arms_after_stream() {
++            led.set(false)?;
++        }
++        println!("emitter {} on {}", led.device_name(), led.node());
++    }
++
++    let opened = Instant::now();
++    let mut cam = Camera::open_ir_privileged(
++        &sources.ir,
++        cameras.ir_frame_size(),
++        cameras.ir_bridge_source(),
++    )?
++    .with_sensor_mount(cameras.ir_rotation(), cameras.ir_mirror());
++    println!(
++        "opened in {} ms: {}",
++        opened.elapsed().as_millis(),
++        cam.capture_path()
++    );
++
++    let stop = AtomicBool::new(false);
++    let start = Instant::now();
++    let mut second = Second::default();
++    let mut current = 0;
++    let mut restarts = 0;
++    let mut restarted_at: Option<Instant> = None;
++    let (mut total_frames, mut total_lit) = (0u32, 0u32);
++    while start.elapsed() < Duration::from_secs(seconds) {
++        let Some(frame) = cam.next_interruptible(&stop) else {
++            anyhow::bail!(
++                "the stream ended: {}",
++                cam.take_stream_error().unwrap_or_default()
++            );
++        };
++        let now = Instant::now();
++        if let Some(at) = restarted_at.take() {
++            println!(
++                "first frame after the restart in {} ms",
++                now.duration_since(at).as_millis()
++            );
++        }
++        let elapsed = now.duration_since(start).as_secs();
++        if elapsed > current {
++            second.print(current + 1, restarts);
++            second = Second::default();
++            current = elapsed;
++        }
++        let stats = cam.ir_raw_stats();
++        total_frames += 1;
++        total_lit += u32::from(stats.as_ref().is_some_and(|stats| stats.lit));
++        second.add(&frame, stats);
++
++        let Some(led) = &led else { continue };
++        if let Some(lit) = &mut window
++            && lit.expired(now)
++        {
++            lit.closed();
++            led.set(false)?;
++            if let Some(sensor) = sensor {
++                sensor.apply()?;
++            }
++            cam.restart_stream()?;
++            restarts += 1;
++            restarted_at = Some(Instant::now());
++            println!(
++                "t={:.1}s stream restarted (emitter cut-off), sensor controls set again",
++                now.duration_since(start).as_secs_f64()
++            );
++            refresh_pending = true;
++            continue;
++        }
++        if std::mem::take(&mut refresh_pending) {
++            led.set(true)?;
++            if let Some(lit) = &mut window {
++                lit.lit(now);
++            }
++            println!(
++                "t={:.1}s emitter armed",
++                now.duration_since(start).as_secs_f64()
++            );
++        }
++    }
++    second.print(current + 1, restarts);
++    if let Some(led) = &led {
++        led.set(false)?;
++    }
++    drop(cam);
++    println!(
++        "total: {total_frames} frames, {total_lit} lit, {restarts} restart(s), {:.1} frames/s measured",
++        f64::from(total_frames) / start.elapsed().as_secs_f64()
++    );
++    Ok(())
++}
+diff --git a/crates/gaze-vision/src/camera/media.rs b/crates/gaze-vision/src/camera/media.rs
+new file mode 100644
+index 0000000..67de02e
+--- /dev/null
++++ b/crates/gaze-vision/src/camera/media.rs
+@@ -0,0 +1,999 @@
++// SPDX-FileCopyrightText: 2026 Gundu Labs
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//! The media-controller side of a direct IR capture: which sensor feeds a capture node, and the
++//! link and pad formats that pipeline needs before STREAMON.
++//!
++//! An Intel IPU6 ISYS capture node streams only what its CSI-2 receiver hands it, and only once
++//! the receiver-to-node link is enabled and every pad on the way carries the sensor's bus
++//! format; otherwise STREAMON fails with EPIPE. None of that is kept: a reboot drops the link
++//! and the formats, and any client may change them. So each open walks the topology
++//! (`MEDIA_IOC_G_TOPOLOGY`) from the capture node up to its sensor by entity, never by node
++//! number, and writes only what differs: the one link into this capture node and the
++//! receiver's two pads. The sensor's own format is read, never written: it is the format the
++//! chain takes. Links and pads of any other chain (an RGB sensor behind a relay) stay untouched.
++
++use std::fs::File;
++use std::os::fd::AsRawFd;
++use std::path::{Path, PathBuf};
++
++use tracing::info;
++
++use super::v4l2_direct::{ioctl, iowr};
++
++const MEDIA_IOC_G_TOPOLOGY: libc::c_ulong = iowr::<MediaV2Topology>(b'|', 4);
++const MEDIA_IOC_SETUP_LINK: libc::c_ulong = iowr::<MediaLinkDesc>(b'|', 3);
++const VIDIOC_SUBDEV_G_FMT: libc::c_ulong = iowr::<SubdevFormat>(b'V', 4);
++const VIDIOC_SUBDEV_S_FMT: libc::c_ulong = iowr::<SubdevFormat>(b'V', 5);
++const VIDIOC_SUBDEV_G_SELECTION: libc::c_ulong = iowr::<SubdevSelection>(b'V', 61);
++const VIDIOC_SUBDEV_S_SELECTION: libc::c_ulong = iowr::<SubdevSelection>(b'V', 62);
++
++const MEDIA_PAD_FL_SINK: u32 = 1 << 0;
++const MEDIA_PAD_FL_SOURCE: u32 = 1 << 1;
++const MEDIA_LNK_FL_ENABLED: u32 = 1 << 0;
++const MEDIA_LNK_FL_LINK_TYPE: u32 = 0xf << 28;
++const MEDIA_LNK_FL_DATA_LINK: u32 = 0;
++const MEDIA_LNK_FL_INTERFACE_LINK: u32 = 1 << 28;
++const MEDIA_INTF_T_V4L_VIDEO: u32 = 0x200;
++const MEDIA_INTF_T_V4L_SUBDEV: u32 = 0x203;
++const V4L2_SUBDEV_FORMAT_ACTIVE: u32 = 1;
++const V4L2_SEL_TGT_CROP: u32 = 0;
++
++#[repr(C)]
++#[derive(Default)]
++struct MediaV2Topology {
++    topology_version: u64,
++    num_entities: u32,
++    reserved1: u32,
++    ptr_entities: u64,
++    num_interfaces: u32,
++    reserved2: u32,
++    ptr_interfaces: u64,
++    num_pads: u32,
++    reserved3: u32,
++    ptr_pads: u64,
++    num_links: u32,
++    reserved4: u32,
++    ptr_links: u64,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct MediaV2Entity {
++    id: u32,
++    name: [u8; 64],
++    function: u32,
++    flags: u32,
++    reserved: [u32; 5],
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct MediaV2Interface {
++    id: u32,
++    intf_type: u32,
++    flags: u32,
++    reserved: [u32; 9],
++    /// `devnode.major`, `devnode.minor`, then the rest of the union.
++    raw: [u32; 16],
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct MediaV2Pad {
++    id: u32,
++    entity_id: u32,
++    flags: u32,
++    index: u32,
++    reserved: [u32; 4],
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct MediaV2Link {
++    id: u32,
++    source_id: u32,
++    sink_id: u32,
++    flags: u32,
++    reserved: [u32; 6],
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct MediaPadDesc {
++    entity: u32,
++    index: u16,
++    flags: u32,
++    reserved: [u32; 2],
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct MediaLinkDesc {
++    source: MediaPadDesc,
++    sink: MediaPadDesc,
++    flags: u32,
++    reserved: [u32; 2],
++}
++
++/// `struct v4l2_mbus_framefmt`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(super) struct MbusFramefmt {
++    pub width: u32,
++    pub height: u32,
++    pub code: u32,
++    pub field: u32,
++    pub colorspace: u32,
++    pub ycbcr_enc: u16,
++    pub quantization: u16,
++    pub xfer_func: u16,
++    pub flags: u16,
++    pub reserved: [u16; 10],
++}
++
++impl MbusFramefmt {
++    /// The part link validation compares: bus code and size.
++    fn same_frame(&self, other: &Self) -> bool {
++        (self.code, self.width, self.height) == (other.code, other.width, other.height)
++    }
++
++    fn describe(&self) -> String {
++        format!("{:#06x}/{}x{}", self.code, self.width, self.height)
++    }
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct SubdevFormat {
++    which: u32,
++    pad: u32,
++    format: MbusFramefmt,
++    stream: u32,
++    reserved: [u32; 7],
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct V4l2Rect {
++    left: i32,
++    top: i32,
++    width: u32,
++    height: u32,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct SubdevSelection {
++    which: u32,
++    pad: u32,
++    target: u32,
++    flags: u32,
++    r: V4l2Rect,
++    stream: u32,
++    reserved: [u32; 7],
++}
++
++const _: () = assert!(std::mem::size_of::<MediaV2Topology>() == 72);
++const _: () = assert!(std::mem::size_of::<MediaV2Entity>() == 96);
++const _: () = assert!(std::mem::size_of::<MediaV2Interface>() == 112);
++const _: () = assert!(std::mem::size_of::<MediaV2Pad>() == 32);
++const _: () = assert!(std::mem::size_of::<MediaV2Link>() == 40);
++const _: () = assert!(std::mem::size_of::<MediaLinkDesc>() == 52);
++const _: () = assert!(std::mem::size_of::<MbusFramefmt>() == 48);
++const _: () = assert!(std::mem::size_of::<SubdevFormat>() == 88);
++const _: () = assert!(std::mem::size_of::<SubdevSelection>() == 64);
++
++/// A media graph as `MEDIA_IOC_G_TOPOLOGY` reports it.
++#[derive(Clone, Debug, Default)]
++pub(super) struct Topology {
++    pub entities: Vec<Entity>,
++    pub interfaces: Vec<Interface>,
++    pub pads: Vec<Pad>,
++    pub links: Vec<Link>,
++}
++
++#[derive(Clone, Debug)]
++pub(super) struct Entity {
++    pub id: u32,
++    pub name: String,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub(super) struct Interface {
++    pub id: u32,
++    pub intf_type: u32,
++    /// Character device major and minor.
++    pub devnum: (u32, u32),
++}
++
++#[derive(Clone, Copy, Debug)]
++pub(super) struct Pad {
++    pub id: u32,
++    pub entity: u32,
++    pub flags: u32,
++    pub index: u32,
++}
++
++/// A data link joins two pad ids; an interface link joins an interface id to an entity id.
++#[derive(Clone, Copy, Debug)]
++pub(super) struct Link {
++    pub source: u32,
++    pub sink: u32,
++    pub flags: u32,
++}
++
++impl Link {
++    fn is_data(&self) -> bool {
++        self.flags & MEDIA_LNK_FL_LINK_TYPE == MEDIA_LNK_FL_DATA_LINK
++    }
++
++    fn is_interface(&self) -> bool {
++        self.flags & MEDIA_LNK_FL_LINK_TYPE == MEDIA_LNK_FL_INTERFACE_LINK
++    }
++
++    fn enabled(&self) -> bool {
++        self.flags & MEDIA_LNK_FL_ENABLED != 0
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct PadRef {
++    pub entity: u32,
++    pub index: u32,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct SubdevRef {
++    pub entity: u32,
++    pub name: String,
++    pub devnum: (u32, u32),
++}
++
++/// The pipeline in front of a capture node: sensor -> receiver -> capture.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct ChainPlan {
++    pub capture: String,
++    /// The receiver's source pad and the capture node's sink pad: the one link this node needs.
++    pub link_source: PadRef,
++    pub link_sink: PadRef,
++    pub link_enabled: bool,
++    pub receiver: SubdevRef,
++    pub receiver_sink_pad: u32,
++    pub sensor: SubdevRef,
++    pub sensor_pad: u32,
++}
++
++impl Topology {
++    fn entity_name(&self, id: u32) -> String {
++        self.entities
++            .iter()
++            .find(|entity| entity.id == id)
++            .map_or_else(|| format!("entity {id}"), |entity| entity.name.clone())
++    }
++
++    fn pad(&self, id: u32) -> Option<&Pad> {
++        self.pads.iter().find(|pad| pad.id == id)
++    }
++
++    fn pads_of(&self, entity: u32, flag: u32) -> impl Iterator<Item = &Pad> {
++        self.pads
++            .iter()
++            .filter(move |pad| pad.entity == entity && pad.flags & flag != 0)
++    }
++
++    /// The data links ending on one of `entity`'s sink pads.
++    fn links_into(&self, entity: u32) -> Vec<Link> {
++        let sinks: Vec<u32> = self
++            .pads_of(entity, MEDIA_PAD_FL_SINK)
++            .map(|pad| pad.id)
++            .collect();
++        self.links
++            .iter()
++            .filter(|link| link.is_data() && sinks.contains(&link.sink))
++            .copied()
++            .collect()
++    }
++
++    fn entity_of_interface(&self, intf: u32) -> Option<u32> {
++        self.links
++            .iter()
++            .find(|link| link.is_interface() && link.source == intf)
++            .map(|link| link.sink)
++    }
++
++    fn subdev_of(&self, entity: u32) -> Option<(u32, u32)> {
++        self.interfaces
++            .iter()
++            .filter(|intf| intf.intf_type == MEDIA_INTF_T_V4L_SUBDEV)
++            .find(|intf| self.entity_of_interface(intf.id) == Some(entity))
++            .map(|intf| intf.devnum)
++    }
++}
++
++/// Finds the sensor -> receiver -> capture chain of the capture node with device number
++/// `video`. `None` when this graph does not hold the node or nothing feeds it; an error when the
++/// graph is ambiguous, since guessing could reconfigure another camera's chain.
++pub(super) fn find_chain(
++    topology: &Topology,
++    video: (u32, u32),
++) -> anyhow::Result<Option<ChainPlan>> {
++    let Some(capture) = topology
++        .interfaces
++        .iter()
++        .find(|intf| intf.intf_type == MEDIA_INTF_T_V4L_VIDEO && intf.devnum == video)
++        .and_then(|intf| topology.entity_of_interface(intf.id))
++    else {
++        return Ok(None);
++    };
++    let capture_name = topology.entity_name(capture);
++
++    let inputs = topology.links_into(capture);
++    let link = match inputs.as_slice() {
++        [] => return Ok(None),
++        [only] => *only,
++        several => {
++            let enabled: Vec<&Link> = several.iter().filter(|link| link.enabled()).collect();
++            match enabled.as_slice() {
++                [only] => **only,
++                _ => anyhow::bail!(
++                    "{capture_name} has {} possible inputs and {} enabled; refusing to pick one",
++                    several.len(),
++                    enabled.len()
++                ),
++            }
++        }
++    };
++    let (Some(source_pad), Some(sink_pad)) = (topology.pad(link.source), topology.pad(link.sink))
++    else {
++        anyhow::bail!("{capture_name}: its input link names a pad the graph does not list");
++    };
++    let receiver = source_pad.entity;
++    let receiver_name = topology.entity_name(receiver);
++
++    let receiver_sink_pads: Vec<&Pad> = topology.pads_of(receiver, MEDIA_PAD_FL_SINK).collect();
++    let feeds: Vec<Link> = topology
++        .links_into(receiver)
++        .into_iter()
++        .filter(Link::enabled)
++        .collect();
++    let feed = match (receiver_sink_pads.as_slice(), feeds.as_slice()) {
++        // A capture node fed straight by a sensor, or a receiver with no sensor behind it.
++        ([], _) | (_, []) => return Ok(None),
++        (_, [only]) => *only,
++        (_, several) => anyhow::bail!(
++            "{receiver_name} is fed by {} enabled links; refusing to pick a sensor",
++            several.len()
++        ),
++    };
++    let (Some(sensor_pad), Some(receiver_sink)) =
++        (topology.pad(feed.source), topology.pad(feed.sink))
++    else {
++        anyhow::bail!("{receiver_name}: its input link names a pad the graph does not list");
++    };
++    let sensor = sensor_pad.entity;
++    let sensor_name = topology.entity_name(sensor);
++
++    let subdev = |entity: u32, name: &str| {
++        topology
++            .subdev_of(entity)
++            .ok_or_else(|| anyhow::anyhow!("{name} has no sub-device node to configure"))
++    };
++    Ok(Some(ChainPlan {
++        capture: capture_name,
++        link_source: PadRef {
++            entity: receiver,
++            index: source_pad.index,
++        },
++        link_sink: PadRef {
++            entity: capture,
++            index: sink_pad.index,
++        },
++        link_enabled: link.enabled(),
++        receiver: SubdevRef {
++            entity: receiver,
++            devnum: subdev(receiver, &receiver_name)?,
++            name: receiver_name,
++        },
++        receiver_sink_pad: receiver_sink.index,
++        sensor: SubdevRef {
++            entity: sensor,
++            devnum: subdev(sensor, &sensor_name)?,
++            name: sensor_name,
++        },
++        sensor_pad: sensor_pad.index,
++    }))
++}
++
++fn read_topology(media: &File) -> anyhow::Result<Topology> {
++    // A hot-plugged entity between the two calls changes the version; read again then.
++    for _ in 0..4 {
++        let mut counts = MediaV2Topology::default();
++        ioctl(media.as_raw_fd(), MEDIA_IOC_G_TOPOLOGY, &mut counts)?;
++        let zero_entity = MediaV2Entity {
++            id: 0,
++            name: [0; 64],
++            function: 0,
++            flags: 0,
++            reserved: [0; 5],
++        };
++        let zero_intf = MediaV2Interface {
++            id: 0,
++            intf_type: 0,
++            flags: 0,
++            reserved: [0; 9],
++            raw: [0; 16],
++        };
++        let mut entities = vec![zero_entity; counts.num_entities as usize];
++        let mut interfaces = vec![zero_intf; counts.num_interfaces as usize];
++        let mut pads = vec![MediaV2Pad::default(); counts.num_pads as usize];
++        let mut links = vec![MediaV2Link::default(); counts.num_links as usize];
++        let mut full = MediaV2Topology {
++            num_entities: counts.num_entities,
++            ptr_entities: entities.as_mut_ptr() as u64,
++            num_interfaces: counts.num_interfaces,
++            ptr_interfaces: interfaces.as_mut_ptr() as u64,
++            num_pads: counts.num_pads,
++            ptr_pads: pads.as_mut_ptr() as u64,
++            num_links: counts.num_links,
++            ptr_links: links.as_mut_ptr() as u64,
++            ..MediaV2Topology::default()
++        };
++        ioctl(media.as_raw_fd(), MEDIA_IOC_G_TOPOLOGY, &mut full)?;
++        if full.topology_version != counts.topology_version
++            || full.num_entities != counts.num_entities
++            || full.num_interfaces != counts.num_interfaces
++            || full.num_pads != counts.num_pads
++            || full.num_links != counts.num_links
++        {
++            continue;
++        }
++        return Ok(Topology {
++            entities: entities
++                .iter()
++                .map(|entity| {
++                    let len = entity.name.iter().position(|b| *b == 0).unwrap_or(64);
++                    Entity {
++                        id: entity.id,
++                        name: String::from_utf8_lossy(&entity.name[..len]).into_owned(),
++                    }
++                })
++                .collect(),
++            interfaces: interfaces
++                .iter()
++                .map(|intf| Interface {
++                    id: intf.id,
++                    intf_type: intf.intf_type,
++                    devnum: (intf.raw[0], intf.raw[1]),
++                })
++                .collect(),
++            pads: pads
++                .iter()
++                .map(|pad| Pad {
++                    id: pad.id,
++                    entity: pad.entity_id,
++                    flags: pad.flags,
++                    index: pad.index,
++                })
++                .collect(),
++            links: links
++                .iter()
++                .map(|link| Link {
++                    source: link.source_id,
++                    sink: link.sink_id,
++                    flags: link.flags,
++                })
++                .collect(),
++        });
++    }
++    anyhow::bail!("the media graph kept changing while it was read")
++}
++
++/// `major:minor` as sysfs writes it in a `dev` file.
++fn parse_devnum(text: &str) -> Option<(u32, u32)> {
++    let (major, minor) = text.trim().split_once(':')?;
++    Some((major.parse().ok()?, minor.parse().ok()?))
++}
++
++/// The `/dev` path of a character device, from its uevent `DEVNAME`.
++fn char_device_path(devnum: (u32, u32)) -> Option<String> {
++    let uevent =
++        std::fs::read_to_string(format!("/sys/dev/char/{}:{}/uevent", devnum.0, devnum.1)).ok()?;
++    uevent
++        .lines()
++        .find_map(|line| line.strip_prefix("DEVNAME="))
++        .map(|name| format!("/dev/{name}"))
++}
++
++/// The capture node's device number, read from sysfs like its name.
++fn video_devnum(node: &str) -> Option<(u32, u32)> {
++    let name = Path::new(node).file_name()?.to_str()?;
++    parse_devnum(&std::fs::read_to_string(format!("/sys/class/video4linux/{name}/dev")).ok()?)
++}
++
++/// The media devices that may describe `node`: the one registered on its parent device first,
++/// then every other one.
++fn media_devices_for(node: &str) -> Vec<String> {
++    let mut sysfs_dirs: Vec<PathBuf> = Vec::new();
++    if let Some(name) = Path::new(node).file_name().and_then(|n| n.to_str())
++        && let Ok(entries) =
++            std::fs::read_dir(format!("/sys/class/video4linux/{name}/device"))
++    {
++        let mut own: Vec<PathBuf> = entries
++            .filter_map(Result::ok)
++            .filter(|entry| entry.file_name().to_string_lossy().starts_with("media"))
++            .map(|entry| entry.path())
++            .collect();
++        own.sort();
++        sysfs_dirs.extend(own);
++    }
++    if let Ok(entries) = std::fs::read_dir("/sys/bus/media/devices") {
++        let mut all: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
++        all.sort();
++        sysfs_dirs.extend(all);
++    }
++    let mut nodes: Vec<String> = Vec::new();
++    for dir in sysfs_dirs {
++        if let Some(path) = std::fs::read_to_string(dir.join("dev"))
++            .ok()
++            .and_then(|dev| parse_devnum(&dev))
++            .and_then(char_device_path)
++            && !nodes.contains(&path)
++        {
++            nodes.push(path);
++        }
++    }
++    nodes
++}
++
++fn open_rw(path: &str) -> anyhow::Result<File> {
++    std::fs::OpenOptions::new()
++        .read(true)
++        .write(true)
++        .open(path)
++        .map_err(|err| anyhow::anyhow!("cannot open {path}: {err}"))
++}
++
++/// The sensor chain feeding one capture node, resolved to `/dev` paths.
++#[derive(Clone, Debug)]
++pub(super) struct MediaChain {
++    media: String,
++    plan: ChainPlan,
++    receiver_node: String,
++    sensor_node: String,
++    sensor_format: MbusFramefmt,
++}
++
++impl MediaChain {
++    /// Finds the chain feeding `node` and reads its sensor's format. `None` when no media
++    /// device holds the node or nothing feeds it.
++    pub(super) fn discover(node: &str) -> anyhow::Result<Option<Self>> {
++        let video = video_devnum(node)
++            .ok_or_else(|| anyhow::anyhow!("{node}: no device number in sysfs"))?;
++        let mut failures = Vec::new();
++        for media in media_devices_for(node) {
++            let topology = match open_rw(&media).and_then(|file| read_topology(&file)) {
++                Ok(topology) => topology,
++                Err(err) => {
++                    failures.push(format!("{media}: {err:#}"));
++                    continue;
++                }
++            };
++            let Some(plan) = find_chain(&topology, video)? else {
++                continue;
++            };
++            let path_of = |subdev: &SubdevRef| {
++                char_device_path(subdev.devnum).ok_or_else(|| {
++                    anyhow::anyhow!(
++                        "no /dev node for {} ({}:{})",
++                        subdev.name,
++                        subdev.devnum.0,
++                        subdev.devnum.1
++                    )
++                })
++            };
++            let receiver_node = path_of(&plan.receiver)?;
++            let sensor_node = path_of(&plan.sensor)?;
++            let sensor_format = get_format(&open_rw(&sensor_node)?, plan.sensor_pad)
++                .map_err(|err| {
++                    anyhow::anyhow!(
++                        "reading the format of {} pad {}: {err:#}",
++                        plan.sensor.name,
++                        plan.sensor_pad
++                    )
++                })?;
++            return Ok(Some(Self {
++                media,
++                plan,
++                receiver_node,
++                sensor_node,
++                sensor_format,
++            }));
++        }
++        if failures.is_empty() {
++            Ok(None)
++        } else {
++            anyhow::bail!(
++                "{node} needs its media graph, which could not be read: {}",
++                failures.join("; ")
++            )
++        }
++    }
++
++    pub(super) fn sensor_format(&self) -> &MbusFramefmt {
++        &self.sensor_format
++    }
++
++    pub(super) fn describe(&self) -> String {
++        format!(
++            "{} ({}) pad {} -> {} ({}) -> {}",
++            self.plan.sensor.name,
++            self.sensor_node,
++            self.plan.sensor_pad,
++            self.plan.receiver.name,
++            self.receiver_node,
++            self.plan.capture
++        )
++    }
++
++    /// Enables the receiver -> capture link and gives the receiver's pads the sensor's format,
++    /// writing only what differs, so a ready chain is left exactly as it was.
++    pub(super) fn apply(&self) -> anyhow::Result<()> {
++        let plan = &self.plan;
++        let want = self.sensor_format;
++        if !plan.link_enabled {
++            let mut desc = MediaLinkDesc {
++                source: MediaPadDesc {
++                    entity: plan.link_source.entity,
++                    index: plan.link_source.index as u16,
++                    flags: MEDIA_PAD_FL_SOURCE,
++                    ..MediaPadDesc::default()
++                },
++                sink: MediaPadDesc {
++                    entity: plan.link_sink.entity,
++                    index: plan.link_sink.index as u16,
++                    flags: MEDIA_PAD_FL_SINK,
++                    ..MediaPadDesc::default()
++                },
++                flags: MEDIA_LNK_FL_ENABLED,
++                ..MediaLinkDesc::default()
++            };
++            ioctl(
++                open_rw(&self.media)?.as_raw_fd(),
++                MEDIA_IOC_SETUP_LINK,
++                &mut desc,
++            )
++            .map_err(|err| {
++                anyhow::anyhow!(
++                    "enabling the link {}:{} -> {}:{} on {}: {err}",
++                    plan.receiver.name,
++                    plan.link_source.index,
++                    plan.capture,
++                    plan.link_sink.index,
++                    self.media
++                )
++            })?;
++            info!(
++                "IR capture: enabled the link {}:{} -> {}:{}",
++                plan.receiver.name, plan.link_source.index, plan.capture, plan.link_sink.index
++            );
++        }
++
++        let receiver = open_rw(&self.receiver_node)?;
++        let name = &plan.receiver.name;
++        let context = |pad: u32, what: &str| format!("{what} of {name} pad {pad}");
++
++        let sink = plan.receiver_sink_pad;
++        let current = get_format(&receiver, sink)
++            .map_err(|err| anyhow::anyhow!("{}: {err}", context(sink, "reading the format")))?;
++        if !current.same_frame(&want) {
++            set_format(&receiver, sink, want)
++                .map_err(|err| anyhow::anyhow!("{}: {err}", context(sink, "setting the format")))?;
++            info!(
++                "IR capture: {name} pad {sink} {} -> {}",
++                current.describe(),
++                want.describe()
++            );
++        }
++
++        // The receiver's source pad follows its sink pad; its crop decides the size it sends.
++        let source = plan.link_source.index;
++        let current = get_format(&receiver, source)
++            .map_err(|err| anyhow::anyhow!("{}: {err}", context(source, "reading the format")))?;
++        let crop = get_crop(&receiver, source).ok();
++        let full = (0, 0, want.width, want.height);
++        let crop_differs = crop.is_some_and(|crop| crop != full);
++        if !current.same_frame(&want) || crop_differs {
++            if crop.is_some() {
++                set_crop(&receiver, source, want.width, want.height).map_err(|err| {
++                    anyhow::anyhow!("{}: {err}", context(source, "setting the crop"))
++                })?;
++            }
++            // Drivers that derive the source format from the sink answer with that format.
++            set_format(&receiver, source, want).map_err(|err| {
++                anyhow::anyhow!("{}: {err}", context(source, "setting the format"))
++            })?;
++            let now = get_format(&receiver, source).map_err(|err| {
++                anyhow::anyhow!("{}: {err}", context(source, "reading the format"))
++            })?;
++            anyhow::ensure!(
++                now.same_frame(&want),
++                "{name} pad {source} stays at {} where {} sends {}",
++                now.describe(),
++                plan.sensor.name,
++                want.describe()
++            );
++            info!(
++                "IR capture: {name} pad {source} {} -> {}",
++                current.describe(),
++                want.describe()
++            );
++        }
++        Ok(())
++    }
++}
++
++fn get_format(subdev: &File, pad: u32) -> std::io::Result<MbusFramefmt> {
++    let mut format = SubdevFormat {
++        which: V4L2_SUBDEV_FORMAT_ACTIVE,
++        pad,
++        ..SubdevFormat::default()
++    };
++    ioctl(subdev.as_raw_fd(), VIDIOC_SUBDEV_G_FMT, &mut format)?;
++    Ok(format.format)
++}
++
++fn set_format(subdev: &File, pad: u32, want: MbusFramefmt) -> std::io::Result<MbusFramefmt> {
++    let mut format = SubdevFormat {
++        which: V4L2_SUBDEV_FORMAT_ACTIVE,
++        pad,
++        format: want,
++        ..SubdevFormat::default()
++    };
++    ioctl(subdev.as_raw_fd(), VIDIOC_SUBDEV_S_FMT, &mut format)?;
++    Ok(format.format)
++}
++
++fn get_crop(subdev: &File, pad: u32) -> std::io::Result<(i32, i32, u32, u32)> {
++    let mut selection = SubdevSelection {
++        which: V4L2_SUBDEV_FORMAT_ACTIVE,
++        pad,
++        target: V4L2_SEL_TGT_CROP,
++        ..SubdevSelection::default()
++    };
++    ioctl(subdev.as_raw_fd(), VIDIOC_SUBDEV_G_SELECTION, &mut selection)?;
++    let r = selection.r;
++    Ok((r.left, r.top, r.width, r.height))
++}
++
++fn set_crop(subdev: &File, pad: u32, width: u32, height: u32) -> std::io::Result<()> {
++    let mut selection = SubdevSelection {
++        which: V4L2_SUBDEV_FORMAT_ACTIVE,
++        pad,
++        target: V4L2_SEL_TGT_CROP,
++        r: V4l2Rect {
++            left: 0,
++            top: 0,
++            width,
++            height,
++        },
++        ..SubdevSelection::default()
++    };
++    ioctl(subdev.as_raw_fd(), VIDIOC_SUBDEV_S_SELECTION, &mut selection)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The measured IPU6 graph of the hm1092 laptop, cut down: the IR sensor on CSI2 1, whose
++    /// pads 1 and 2 go to Capture 8 and 9, and the RGB sensor behind a bridge on CSI2 0.
++    fn ipu6_graph(ir_link_flags: u32) -> Topology {
++        let entity = |id: u32, name: &str| Entity {
++            id,
++            name: name.into(),
++        };
++        let pad = |id: u32, entity: u32, flags: u32, index: u32| Pad {
++            id,
++            entity,
++            flags,
++            index,
++        };
++        let data = |source: u32, sink: u32, flags: u32| Link {
++            source,
++            sink,
++            flags: MEDIA_LNK_FL_DATA_LINK | flags,
++        };
++        let intf_link = |intf: u32, entity: u32| Link {
++            source: intf,
++            sink: entity,
++            flags: MEDIA_LNK_FL_INTERFACE_LINK | MEDIA_LNK_FL_ENABLED,
++        };
++        let intf = |id: u32, intf_type: u32, devnum: (u32, u32)| Interface {
++            id,
++            intf_type,
++            devnum,
++        };
++        const SINK: u32 = MEDIA_PAD_FL_SINK;
++        const SOURCE: u32 = MEDIA_PAD_FL_SOURCE;
++        const ON: u32 = MEDIA_LNK_FL_ENABLED;
++        const FIXED: u32 = MEDIA_LNK_FL_ENABLED | 2;
++        Topology {
++            entities: vec![
++                entity(33, "Intel IPU6 ISYS Capture 8"),
++                entity(34, "Intel IPU6 ISYS Capture 9"),
++                entity(10, "Intel IPU6 ISYS Capture 0"),
++                entity(203, "Intel IPU6 CSI2 1"),
++                entity(193, "Intel IPU6 CSI2 0"),
++                entity(374, "hm1092 17-0024"),
++                entity(368, "ov08x40 18-0036"),
++                entity(380, "Intel CVS"),
++            ],
++            interfaces: vec![
++                intf(500, MEDIA_INTF_T_V4L_VIDEO, (81, 9)),
++                intf(501, MEDIA_INTF_T_V4L_VIDEO, (81, 10)),
++                intf(502, MEDIA_INTF_T_V4L_VIDEO, (81, 1)),
++                intf(510, MEDIA_INTF_T_V4L_SUBDEV, (81, 50)),
++                intf(511, MEDIA_INTF_T_V4L_SUBDEV, (81, 57)),
++                intf(512, MEDIA_INTF_T_V4L_SUBDEV, (81, 49)),
++                intf(513, MEDIA_INTF_T_V4L_SUBDEV, (81, 56)),
++                intf(514, MEDIA_INTF_T_V4L_SUBDEV, (81, 55)),
++            ],
++            pads: vec![
++                pad(1, 33, SINK, 0),
++                pad(2, 34, SINK, 0),
++                pad(3, 10, SINK, 0),
++                pad(20, 203, SINK, 0),
++                pad(21, 203, SOURCE, 1),
++                pad(22, 203, SOURCE, 2),
++                pad(30, 193, SINK, 0),
++                pad(31, 193, SOURCE, 1),
++                pad(40, 374, SOURCE, 0),
++                pad(41, 368, SOURCE, 0),
++                pad(42, 380, SINK, 0),
++                pad(43, 380, SOURCE, 1),
++            ],
++            links: vec![
++                data(21, 1, ir_link_flags),
++                data(22, 2, 0),
++                data(31, 3, ON),
++                data(40, 20, FIXED),
++                data(41, 42, FIXED),
++                data(43, 30, FIXED),
++                intf_link(500, 33),
++                intf_link(501, 34),
++                intf_link(502, 10),
++                intf_link(510, 203),
++                intf_link(511, 374),
++                intf_link(512, 193),
++                intf_link(513, 368),
++                intf_link(514, 380),
++            ],
++        }
++    }
++
++    #[test]
++    fn the_ir_capture_node_resolves_to_its_receiver_and_sensor() {
++        let plan = find_chain(&ipu6_graph(0), (81, 9)).unwrap().unwrap();
++        assert_eq!(plan.capture, "Intel IPU6 ISYS Capture 8");
++        assert_eq!(
++            plan.link_source,
++            PadRef {
++                entity: 203,
++                index: 1
++            }
++        );
++        assert_eq!(
++            plan.link_sink,
++            PadRef {
++                entity: 33,
++                index: 0
++            }
++        );
++        assert!(!plan.link_enabled, "the link is off after a reboot");
++        assert_eq!(plan.receiver.name, "Intel IPU6 CSI2 1");
++        assert_eq!(plan.receiver.devnum, (81, 50));
++        assert_eq!(plan.receiver_sink_pad, 0);
++        assert_eq!(plan.sensor.name, "hm1092 17-0024");
++        assert_eq!(plan.sensor.devnum, (81, 57));
++        assert_eq!(plan.sensor_pad, 0);
++
++        let ready = find_chain(&ipu6_graph(MEDIA_LNK_FL_ENABLED), (81, 9))
++            .unwrap()
++            .unwrap();
++        assert!(ready.link_enabled, "an enabled link is left as it is");
++    }
++
++    #[test]
++    fn the_chain_never_reaches_into_the_rgb_sensor() {
++        // Capture 0 sits behind CSI2 0, fed by the RGB bridge: its "sensor" is the bridge, so
++        // a mono-format check on it fails and the RGB chain is never configured.
++        let plan = find_chain(&ipu6_graph(0), (81, 1)).unwrap().unwrap();
++        assert_eq!(plan.receiver.name, "Intel IPU6 CSI2 0");
++        assert_eq!(plan.sensor.name, "Intel CVS");
++        // A node no media graph describes, and a capture node nothing feeds.
++        assert!(find_chain(&ipu6_graph(0), (81, 99)).unwrap().is_none());
++        let mut orphan = ipu6_graph(0);
++        orphan.links.retain(|link| !(link.is_data() && link.sink == 2));
++        assert!(find_chain(&orphan, (81, 10)).unwrap().is_none());
++    }
++
++    #[test]
++    fn an_ambiguous_graph_is_refused_rather_than_guessed() {
++        let mut two_inputs = ipu6_graph(0);
++        two_inputs.links.push(Link {
++            source: 22,
++            sink: 1,
++            flags: MEDIA_LNK_FL_DATA_LINK,
++        });
++        assert!(find_chain(&two_inputs, (81, 9)).is_err());
++        // One of the two enabled settles it.
++        two_inputs.links[0].flags |= MEDIA_LNK_FL_ENABLED;
++        assert_eq!(
++            find_chain(&two_inputs, (81, 9))
++                .unwrap()
++                .unwrap()
++                .link_source
++                .index,
++            1
++        );
++
++        let mut two_sensors = ipu6_graph(0);
++        two_sensors.links.push(Link {
++            source: 41,
++            sink: 20,
++            flags: MEDIA_LNK_FL_DATA_LINK | MEDIA_LNK_FL_ENABLED,
++        });
++        assert!(find_chain(&two_sensors, (81, 9)).is_err());
++
++        let mut no_subdev = ipu6_graph(0);
++        no_subdev.links.retain(|link| !(link.is_interface() && link.sink == 203));
++        assert!(find_chain(&no_subdev, (81, 9)).is_err());
++    }
++
++    #[test]
++    fn sysfs_device_numbers_parse() {
++        assert_eq!(parse_devnum("81:9\n"), Some((81, 9)));
++        assert_eq!(parse_devnum("239:0"), Some((239, 0)));
++        assert_eq!(parse_devnum("81"), None);
++        assert_eq!(parse_devnum("a:b"), None);
++    }
++
++    #[test]
++    fn the_media_ioctl_numbers_match_the_kernel_headers() {
++        // Values from <linux/media.h> and <linux/v4l2-subdev.h> on x86_64.
++        assert_eq!(MEDIA_IOC_G_TOPOLOGY, 0xC048_7C04);
++        assert_eq!(MEDIA_IOC_SETUP_LINK, 0xC034_7C03);
++        assert_eq!(VIDIOC_SUBDEV_G_FMT, 0xC058_5604);
++        assert_eq!(VIDIOC_SUBDEV_S_FMT, 0xC058_5605);
++        assert_eq!(VIDIOC_SUBDEV_G_SELECTION, 0xC040_563D);
++        assert_eq!(VIDIOC_SUBDEV_S_SELECTION, 0xC040_563E);
++    }
++
++    #[test]
++    fn frames_compare_on_code_and_size_only() {
++        let sensor = MbusFramefmt {
++            width: 648,
++            height: 368,
++            code: 0x200a,
++            field: 1,
++            colorspace: 11,
++            ..MbusFramefmt::default()
++        };
++        let receiver = MbusFramefmt {
++            colorspace: 0,
++            ..sensor
++        };
++        assert!(receiver.same_frame(&sensor));
++        assert!(
++            !MbusFramefmt {
++                width: 4096,
++                height: 3072,
++                code: 0x300a,
++                ..sensor
++            }
++            .same_frame(&sensor)
++        );
++        assert_eq!(sensor.describe(), "0x200a/648x368");
++    }
++}
+diff --git a/crates/gaze-vision/src/camera/mod.rs b/crates/gaze-vision/src/camera/mod.rs
+index e7463a6..0451cc0 100644
+--- a/crates/gaze-vision/src/camera/mod.rs
++++ b/crates/gaze-vision/src/camera/mod.rs
+@@ -11,10 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ use tracing::{error, info, warn};
+ 
+ mod enumerate;
++mod media;
+ mod source;
++mod v4l2_direct;
+ 
+ pub use enumerate::*;
+ pub use source::*;
++pub use v4l2_direct::IrRawStats;
++
++use v4l2_direct::{DirectCapture, DirectPlan};
+ 
+ const REALTEK_IR_YUY2_WIDTH: u32 = 640;
+ const REALTEK_IR_YUY2_HEIGHT: u32 = 480;
+@@ -204,9 +209,18 @@ struct V4l2Retry {
+     frame_size: Option<(u32, u32)>,
+ }
+ 
++/// What reads the frames: a GStreamer pipeline, or plain V4L2 ioctls for an IR node whose
++/// native format GStreamer cannot read (see `v4l2_direct`).
++enum Backend {
++    Gst {
++        pipeline: gstreamer::Pipeline,
++        appsink: gstreamer_app::AppSink,
++    },
++    Direct(DirectCapture),
++}
++
+ pub struct Camera {
+-    pipeline: gstreamer::Pipeline,
+-    appsink: gstreamer_app::AppSink,
++    backend: Backend,
+     /// Keeps the socket open while the pipeline can use it. GStreamer caches its `pw_core` by
+     /// fd number, so recycling the number early could hand a later capture this one's core.
+     _pipewire: Option<PipeWireSession>,
+@@ -251,7 +265,11 @@ fn stop_pipeline(pipeline: &gstreamer::Pipeline) {
+ 
+ impl Drop for Camera {
+     fn drop(&mut self) {
+-        let pipeline = self.pipeline.clone();
++        // A direct capture stops and releases its buffers in its own drop.
++        let Backend::Gst { pipeline, .. } = &self.backend else {
++            return;
++        };
++        let pipeline = pipeline.clone();
+         let (done_tx, done_rx) = std::sync::mpsc::channel();
+         let spawned = std::thread::Builder::new()
+             .name("gaze-camera-stop".into())
+@@ -261,7 +279,9 @@ impl Drop for Camera {
+             });
+         if let Err(err) = spawned {
+             warn!("Could not spawn camera stop thread ({err}); stopping inline");
+-            stop_pipeline(&self.pipeline);
++            if let Backend::Gst { pipeline, .. } = &self.backend {
++                stop_pipeline(pipeline);
++            }
+             return;
+         }
+ 
+@@ -458,14 +478,56 @@ impl Camera {
+     /// Stops the stream and starts it again on the same pipeline, for an IR emitter that only
+     /// lights at a stream start. Frames from the old stream are flushed with it.
+     pub fn restart_stream(&mut self) -> anyhow::Result<()> {
+-        self.pipeline
++        self.stream_error = None;
++        let pipeline = match &mut self.backend {
++            Backend::Gst { pipeline, .. } => pipeline,
++            Backend::Direct(capture) => return capture.restart(),
++        };
++        pipeline
+             .set_state(gstreamer::State::Null)
+             .map_err(|err| anyhow::anyhow!("Failed to stop the camera stream: {err}"))?;
+-        let _ = self
+-            .pipeline
+-            .state(Some(gstreamer::ClockTime::from_seconds(2)));
+-        self.stream_error = None;
+-        Self::start_pipeline(&self.pipeline, "the restarted camera stream")
++        let _ = pipeline.state(Some(gstreamer::ClockTime::from_seconds(2)));
++        Self::start_pipeline(pipeline, "the restarted camera stream")
++    }
++
++    /// How frames are read, for logs and probes.
++    pub fn capture_path(&self) -> String {
++        match &self.backend {
++            Backend::Gst { .. } => "GStreamer".to_string(),
++            Backend::Direct(capture) => capture.describe(),
++        }
++    }
++
++    /// The last IR frame's raw levels and lit-frame sort, on the direct V4L2 path only.
++    pub fn ir_raw_stats(&self) -> Option<IrRawStats> {
++        match &self.backend {
++            Backend::Gst { .. } => None,
++            Backend::Direct(capture) => capture.last_stats(),
++        }
++    }
++
++    fn from_backend(backend: Backend, pipewire: Option<PipeWireSession>) -> Self {
++        Self {
++            backend,
++            _pipewire: pipewire,
++            stream_error: None,
++            fps: Mutex::new(None),
++            v4l2_retry: None,
++            mount: SensorMount::default(),
++        }
++    }
++
++    /// Opens an IR `node` over V4L2 directly when its native format is one GStreamer cannot
++    /// read (Y10, Y16, or a media-controller grey sensor); `None` leaves it to GStreamer. A
++    /// busy node is retried briefly, then reported as in use.
++    fn open_ir_direct(node: &str, frame_size: Option<(u32, u32)>) -> anyhow::Result<Option<Self>> {
++        let Some(plan) = DirectPlan::for_node(node)? else {
++            return Ok(None);
++        };
++        let capture = retry_while_busy(node, PRIVILEGED_BUSY_RETRY_DELAY, || {
++            DirectCapture::open(&plan, frame_size)
++        })?;
++        Ok(Some(Self::from_backend(Backend::Direct(capture), None)))
+     }
+ 
+     pub fn open_ir_privileged(
+@@ -534,6 +596,9 @@ impl Camera {
+             // sensor (IPU6 behind v4l2-relayd) but never a loopback node.
+             return Self::open_libcamera_fallback(camera_source, want_color, None, err);
+         }
++        if !want_color && let Some(camera) = Self::open_ir_direct(&node, frame_size)? {
++            return Ok(camera);
++        }
+         let force_ir_yuy2 = node_requires_forced_ir_yuy2(&node, want_color);
+         let src_element = format!("v4l2src device={node}");
+         Self::open_with_frame_size_fallback(camera_source, frame_size, |size| {
+@@ -631,6 +696,15 @@ impl Camera {
+             }
+         };
+ 
++        if !want_color
++            && let Some(node) = src_element
++                .strip_prefix("v4l2src device=")
++                .filter(|node| !node.contains(char::is_whitespace))
++            && let Some(camera) = Self::open_ir_direct(node, frame_size)?
++        {
++            return Ok(camera);
++        }
++
+         // A claim binds capture to one user's PipeWire session; without one, `pipewiresrc`
+         // resolves the socket from the environment as it does inside a user's own session.
+         let is_pipewire = src_element == "pipewiresrc" || src_element.starts_with("pipewiresrc ");
+@@ -773,15 +847,10 @@ impl Camera {
+ 
+         Self::start_pipeline(&pipeline, camera_source)?;
+ 
+-        Ok(Self {
+-            pipeline,
+-            appsink,
+-            _pipewire: pipewire,
+-            stream_error: None,
+-            fps: Mutex::new(None),
+-            v4l2_retry: None,
+-            mount: SensorMount::default(),
+-        })
++        Ok(Self::from_backend(
++            Backend::Gst { pipeline, appsink },
++            pipewire,
++        ))
+     }
+ 
+     fn sample_to_mat(&self, sample: &gstreamer::Sample) -> anyhow::Result<Mat> {
+@@ -806,7 +875,29 @@ impl Camera {
+     }
+ 
+     fn poll_frame(&mut self, timeout: gstreamer::ClockTime) -> FramePoll {
+-        if let Some(sample) = self.appsink.try_pull_sample(timeout) {
++        let (pipeline, appsink) = match &mut self.backend {
++            Backend::Gst { pipeline, appsink } => (pipeline.clone(), appsink.clone()),
++            Backend::Direct(capture) => {
++                let timeout_ms = i32::try_from(timeout.mseconds()).unwrap_or(i32::MAX);
++                return match capture.poll(timeout_ms, flip_code(self.mount)) {
++                    Ok(Some(frame)) => FramePoll::Frame(frame),
++                    Ok(None) => FramePoll::Timeout,
++                    Err(err) => {
++                        warn!("IR stream ended: {err:#}");
++                        let detail = format!("{err:#}");
++                        self.stream_error = Some(if device_is_busy(&detail)
++                            && !detail.contains("already in use")
++                        {
++                            format!("The camera is already in use by another program: {detail}")
++                        } else {
++                            detail
++                        });
++                        FramePoll::Ended
++                    }
++                };
++            }
++        };
++        if let Some(sample) = appsink.try_pull_sample(timeout) {
+             return match self.sample_to_mat(&sample) {
+                 Ok(mat) => FramePoll::Frame(mat),
+                 Err(err) => {
+@@ -818,7 +909,7 @@ impl Camera {
+ 
+         // A failing element also pushes EOS, so the sink's flag would hide the reason. Drain
+         // rather than filter-pop: a zero timeout gives up on the first message that misses.
+-        if let Some(bus) = self.pipeline.bus() {
++        if let Some(bus) = pipeline.bus() {
+             while let Some(msg) = bus.pop() {
+                 match msg.view() {
+                     gstreamer::MessageView::Error(err) => {
+@@ -853,11 +944,11 @@ impl Camera {
+                 }
+             }
+         }
+-        if self.appsink.is_eos() {
++        if appsink.is_eos() {
+             info!("Camera stream ended (EOS)");
+             return FramePoll::Ended;
+         }
+-        let (_, current_state, _) = self.pipeline.state(Some(gstreamer::ClockTime::ZERO));
++        let (_, current_state, _) = pipeline.state(Some(gstreamer::ClockTime::ZERO));
+         if current_state != gstreamer::State::Playing && current_state != gstreamer::State::Paused {
+             info!("Camera pipeline stopped: {:?}", current_state);
+             return FramePoll::Ended;
+@@ -877,14 +968,15 @@ impl Camera {
+             V4l2Fallback::SameNode(target) => node_from_pipewire_target(target, retry.want_color),
+             V4l2Fallback::None => None,
+         }?;
++        let Backend::Gst { pipeline, .. } = &self.backend else {
++            return None;
++        };
+ 
+-        if let Err(err) = self.pipeline.set_state(gstreamer::State::Null) {
++        if let Err(err) = pipeline.set_state(gstreamer::State::Null) {
+             warn!("Failed to stop the PipeWire pipeline before the V4L2 retry: {err}");
+             return None;
+         }
+-        let _ = self
+-            .pipeline
+-            .state(Some(gstreamer::ClockTime::from_seconds(2)));
++        let _ = pipeline.state(Some(gstreamer::ClockTime::from_seconds(2)));
+         self._pipewire = None;
+ 
+         let force_ir_yuy2 = node_requires_forced_ir_yuy2(&node, retry.want_color);
+@@ -916,6 +1008,17 @@ impl Camera {
+     }
+ 
+     pub fn fps(&self) -> f64 {
++        let appsink = match &self.backend {
++            Backend::Gst { appsink, .. } => appsink,
++            Backend::Direct(capture) => {
++                // Measured from buffer timestamps once a few frames are in; kept across restarts.
++                let mut guard = self.fps.lock().unwrap_or_else(|e| e.into_inner());
++                if let Some(fps) = capture.fps().filter(|fps| fps.is_finite() && *fps > 0.0) {
++                    *guard = Some(fps);
++                }
++                return guard.unwrap_or(gaze_core::config::DEFAULT_CAMERA_FPS);
++            }
++        };
+         if let Ok(guard) = self.fps.lock()
+             && let Some(fps) = *guard
+             && fps > 0.0
+@@ -923,8 +1026,7 @@ impl Camera {
+         {
+             return fps;
+         }
+-        if let Some(caps) = self
+-            .appsink
++        if let Some(caps) = appsink
+             .static_pad("sink")
+             .and_then(|p| p.current_caps())
+             && let Ok(video_info) = gstreamer_video::VideoInfo::from_caps(&caps)
+diff --git a/crates/gaze-vision/src/camera/source.rs b/crates/gaze-vision/src/camera/source.rs
+index b618cb8..4b63902 100644
+--- a/crates/gaze-vision/src/camera/source.rs
++++ b/crates/gaze-vision/src/camera/source.rs
+@@ -1147,6 +1147,7 @@ mod tests {
+             ir_emitter_control: None,
+             ir_rotation: None,
+             ir_mirror: None,
++            ir_sensor_controls: Vec::new(),
+             emitter_enabled: false,
+             dark_luma_threshold: 30,
+             parallel_capture: "never".to_string(),
+@@ -1205,6 +1206,7 @@ mod tests {
+             ir_emitter_control: None,
+             ir_rotation: None,
+             ir_mirror: None,
++            ir_sensor_controls: Vec::new(),
+             emitter_enabled: false,
+             dark_luma_threshold: 30,
+             parallel_capture: "never".to_string(),
+@@ -1315,6 +1317,7 @@ mod tests {
+             ir_emitter_control: None,
+             ir_rotation: None,
+             ir_mirror: None,
++            ir_sensor_controls: Vec::new(),
+             emitter_enabled: true,
+             dark_luma_threshold: 30,
+             parallel_capture: "never".to_string(),
+@@ -1341,6 +1344,7 @@ mod tests {
+             ir_emitter_control: None,
+             ir_rotation: None,
+             ir_mirror: None,
++            ir_sensor_controls: Vec::new(),
+             emitter_enabled: true,
+             dark_luma_threshold: 30,
+             parallel_capture: "never".to_string(),
+@@ -1513,6 +1517,7 @@ mod tests {
+             ir_emitter_control: None,
+             ir_rotation: None,
+             ir_mirror: None,
++            ir_sensor_controls: Vec::new(),
+             emitter_enabled: true,
+             dark_luma_threshold: 30,
+             parallel_capture: "auto".to_string(),
+diff --git a/crates/gaze-vision/src/camera/v4l2_direct.rs b/crates/gaze-vision/src/camera/v4l2_direct.rs
+new file mode 100644
+index 0000000..3d600de
+--- /dev/null
++++ b/crates/gaze-vision/src/camera/v4l2_direct.rs
+@@ -0,0 +1,1274 @@
++// SPDX-FileCopyrightText: 2026 Gundu Labs
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//! Direct V4L2 capture of IR nodes whose native format GStreamer cannot read.
++//!
++//! An IR sensor behind a MIPI receiver (the hm1092 on "Intel IPU6 ISYS Capture 8") streams
++//! only its own 10-bit grey format, Y10, and only once its media pipeline is set up. `v4l2src`
++//! has no caps for Y10, and the modes it offers instead either fail negotiation (YUYV:
++//! "Device wants 2:0:0:0 colorimetry") or STREAMON (GRAY8, GRAY16_LE: EPIPE). Such nodes are
++//! read here with plain ioctls: S_FMT of the native format at every open (other clients reset
++//! it), four mmap buffers, STREAMON, DQBUF. Each frame becomes the frame the GStreamer path
++//! hands out: BGR, height 480, square pixels, sensor mount undone, selfie mirror. Frames only
++//! ever live in memory.
++//!
++//! The path is chosen from the native format alone: Y10 or Y16 on any node, and 8-bit grey on
++//! a media-controller node (whose pipeline `v4l2src` cannot set up). Everything else, including
++//! a colour sensor behind a media controller, stays on GStreamer and nothing is written to it.
++
++use std::fs::File;
++use std::os::fd::{AsRawFd, RawFd};
++use std::os::unix::fs::OpenOptionsExt;
++
++use opencv::core::Mat;
++use opencv::prelude::*;
++use tracing::{info, warn};
++
++use super::media::MediaChain;
++use super::source::{V4L2_CAP_IO_MC, V4l2Capability, VIDIOC_QUERYCAP, effective_device_caps};
++
++const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
++    ((dir << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | nr as u32) as libc::c_ulong
++}
++
++/// `_IOWR(ty, nr, T)`.
++pub(super) const fn iowr<T>(ty: u8, nr: u8) -> libc::c_ulong {
++    ioc(3, ty, nr, std::mem::size_of::<T>())
++}
++
++/// `_IOW(ty, nr, T)`.
++const fn iow<T>(ty: u8, nr: u8) -> libc::c_ulong {
++    ioc(1, ty, nr, std::mem::size_of::<T>())
++}
++
++/// One ioctl on a `#[repr(C)]` argument whose size `request` encodes, retried on EINTR.
++pub(super) fn ioctl<T>(fd: RawFd, request: libc::c_ulong, arg: &mut T) -> std::io::Result<()> {
++    loop {
++        // SAFETY: `arg` is a live, exclusively borrowed value of the type `request` names.
++        let rc = unsafe { libc::ioctl(fd, request as _, arg as *mut T) };
++        if rc != -1 {
++            return Ok(());
++        }
++        let err = std::io::Error::last_os_error();
++        if err.kind() != std::io::ErrorKind::Interrupted {
++            return Err(err);
++        }
++    }
++}
++
++const VIDIOC_G_FMT: libc::c_ulong = iowr::<V4l2Format>(b'V', 4);
++const VIDIOC_S_FMT: libc::c_ulong = iowr::<V4l2Format>(b'V', 5);
++const VIDIOC_REQBUFS: libc::c_ulong = iowr::<V4l2RequestBuffers>(b'V', 8);
++const VIDIOC_QUERYBUF: libc::c_ulong = iowr::<V4l2Buffer>(b'V', 9);
++const VIDIOC_QBUF: libc::c_ulong = iowr::<V4l2Buffer>(b'V', 15);
++const VIDIOC_DQBUF: libc::c_ulong = iowr::<V4l2Buffer>(b'V', 17);
++const VIDIOC_STREAMON: libc::c_ulong = iow::<libc::c_int>(b'V', 18);
++const VIDIOC_STREAMOFF: libc::c_ulong = iow::<libc::c_int>(b'V', 19);
++
++const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
++const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
++const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
++const V4L2_MEMORY_MMAP: u32 = 1;
++const V4L2_FIELD_NONE: u32 = 1;
++const V4L2_BUF_FLAG_ERROR: u32 = 0x0000_0040;
++
++const fn fourcc(code: &[u8; 4]) -> u32 {
++    u32::from_le_bytes(*code)
++}
++
++const V4L2_PIX_FMT_GREY: u32 = fourcc(b"GREY");
++const V4L2_PIX_FMT_Y10: u32 = fourcc(b"Y10 ");
++const V4L2_PIX_FMT_Y16: u32 = fourcc(b"Y16 ");
++const MEDIA_BUS_FMT_Y8_1X8: u32 = 0x2001;
++const MEDIA_BUS_FMT_Y10_1X10: u32 = 0x200a;
++const MEDIA_BUS_FMT_Y16_1X16: u32 = 0x202e;
++
++/// Enough to keep the sensor fed while one frame is converted; the IPU6 node asks for no more.
++const BUFFER_COUNT: u32 = 4;
++/// The height the GStreamer path scales every frame to.
++const OUTPUT_HEIGHT: usize = 480;
++/// Frames between the first timestamp and a frame rate worth reporting.
++const FPS_MIN_FRAMES: u32 = 8;
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct V4l2PixFormat {
++    width: u32,
++    height: u32,
++    pixelformat: u32,
++    field: u32,
++    bytesperline: u32,
++    sizeimage: u32,
++    colorspace: u32,
++    priv_: u32,
++    flags: u32,
++    ycbcr_enc: u32,
++    quantization: u32,
++    xfer_func: u32,
++}
++
++/// `struct v4l2_format` for a single-planar capture: the union starts 8 bytes in.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct V4l2Format {
++    type_: u32,
++    _align: u32,
++    pix: V4l2PixFormat,
++    _rest: [u8; 152],
++}
++
++impl V4l2Format {
++    fn capture() -> Self {
++        Self {
++            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
++            _align: 0,
++            pix: V4l2PixFormat::default(),
++            _rest: [0; 152],
++        }
++    }
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct V4l2RequestBuffers {
++    count: u32,
++    type_: u32,
++    memory: u32,
++    capabilities: u32,
++    flags: u8,
++    reserved: [u8; 3],
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct V4l2Buffer {
++    index: u32,
++    type_: u32,
++    bytesused: u32,
++    flags: u32,
++    field: u32,
++    timestamp: libc::timeval,
++    timecode: [u32; 4],
++    sequence: u32,
++    memory: u32,
++    /// `m.offset` for an mmap buffer; the union is pointer-sized.
++    m_offset: u32,
++    _m_rest: u32,
++    length: u32,
++    reserved2: u32,
++    request_fd: u32,
++}
++
++impl V4l2Buffer {
++    fn mmap(index: u32) -> Self {
++        Self {
++            index,
++            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
++            bytesused: 0,
++            flags: 0,
++            field: 0,
++            timestamp: libc::timeval {
++                tv_sec: 0,
++                tv_usec: 0,
++            },
++            timecode: [0; 4],
++            sequence: 0,
++            memory: V4L2_MEMORY_MMAP,
++            m_offset: 0,
++            _m_rest: 0,
++            length: 0,
++            reserved2: 0,
++            request_fd: 0,
++        }
++    }
++}
++
++const _: () = assert!(std::mem::size_of::<V4l2PixFormat>() == 48);
++const _: () = assert!(std::mem::size_of::<V4l2Format>() == 208);
++const _: () = assert!(std::mem::size_of::<V4l2RequestBuffers>() == 20);
++#[cfg(target_pointer_width = "64")]
++const _: () = assert!(std::mem::size_of::<V4l2Buffer>() == 88);
++
++/// A grey format read on the direct path.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum MonoFormat {
++    Grey,
++    /// 10 bits in the low end of a little-endian 16-bit word.
++    Y10,
++    Y16,
++}
++
++impl MonoFormat {
++    fn fourcc(self) -> u32 {
++        match self {
++            Self::Grey => V4L2_PIX_FMT_GREY,
++            Self::Y10 => V4L2_PIX_FMT_Y10,
++            Self::Y16 => V4L2_PIX_FMT_Y16,
++        }
++    }
++
++    fn from_fourcc(code: u32) -> Option<Self> {
++        match code {
++            V4L2_PIX_FMT_GREY => Some(Self::Grey),
++            V4L2_PIX_FMT_Y10 => Some(Self::Y10),
++            V4L2_PIX_FMT_Y16 => Some(Self::Y16),
++            _ => None,
++        }
++    }
++
++    fn from_mbus(code: u32) -> Option<Self> {
++        match code {
++            MEDIA_BUS_FMT_Y8_1X8 => Some(Self::Grey),
++            MEDIA_BUS_FMT_Y10_1X10 => Some(Self::Y10),
++            MEDIA_BUS_FMT_Y16_1X16 => Some(Self::Y16),
++            _ => None,
++        }
++    }
++
++    fn bytes_per_sample(self) -> usize {
++        match self {
++            Self::Grey => 1,
++            Self::Y10 | Self::Y16 => 2,
++        }
++    }
++
++    fn name(self) -> &'static str {
++        match self {
++            Self::Grey => "GREY",
++            Self::Y10 => "Y10",
++            Self::Y16 => "Y16",
++        }
++    }
++
++    /// One sample, scaled to 10 bits so every format shares one level table.
++    fn sample10(self, row: &[u8], x: usize) -> u16 {
++        match self {
++            Self::Grey => u16::from(row[x]) << 2,
++            Self::Y10 => u16::from_le_bytes([row[2 * x], row[2 * x + 1]]) & 0x3ff,
++            Self::Y16 => u16::from_le_bytes([row[2 * x], row[2 * x + 1]]) >> 6,
++        }
++    }
++}
++
++/// Picks the direct path from a node's capabilities and native format. On a media-controller
++/// node the sensor's bus format decides, so a colour or Bayer sensor is never claimed; on any
++/// other node its current pixel format does, and 8-bit grey stays with `v4l2src`, which reads
++/// it.
++pub(super) fn direct_format(
++    device_caps: u32,
++    sensor_code: Option<u32>,
++    node_fourcc: Option<u32>,
++) -> Option<MonoFormat> {
++    let needed = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
++    if device_caps & needed != needed {
++        return None;
++    }
++    if device_caps & V4L2_CAP_IO_MC != 0 {
++        sensor_code.and_then(MonoFormat::from_mbus)
++    } else {
++        node_fourcc
++            .and_then(MonoFormat::from_fourcc)
++            .filter(|format| *format != MonoFormat::Grey)
++    }
++}
++
++/// Lit-frame sort and level stretch, as the camera team read the hm1092.
++///
++/// The emitter strobes every third frame and lights one or two of them (two at exposure 720),
++/// and raw it is very dark (means of 32 unlit and about 70 lit out of 1023; mapped as v >> 2,
++/// 8 and 11 out of 255). Frames are sorted on their raw mean: a frame is lit when it passes, by
++/// `LIT_MARGIN`, the median of the darkest third of the frames before it, which is an unlit
++/// frame as long as one frame in three stays unlit. A lit frame is stretched on its own 0.5th
++/// and 99.5th percentiles, which gave the readable images; an unlit frame takes the range of
++/// the last lit one, so it stays dark and `IrDarkFrameGate` keeps telling the two apart.
++/// Before the first lit frame, or on a sensor that never strobes, levels are mapped as v >> 2.
++#[derive(Default)]
++pub(super) struct LitSort {
++    recent_means: std::collections::VecDeque<f32>,
++    lit_range: Option<(u16, u16)>,
++}
++
++/// Frames the unlit median is taken from: three strobe periods, whose darkest third is unlit.
++const SORT_WINDOW: usize = 9;
++/// Frames needed before any frame is called lit.
++const SORT_MIN_FRAMES: usize = 3;
++/// Above the unlit median, in 10-bit levels: no unlit frame of the measured runs passed it.
++const LIT_MARGIN: f32 = 4.0;
++const STRETCH_LOW: f64 = 0.005;
++const STRETCH_HIGH: f64 = 0.995;
++
++impl LitSort {
++    /// Judges one frame and returns whether it is lit and the 10-bit range to stretch it on.
++    pub(super) fn frame(&mut self, levels: &FrameLevels) -> (bool, Option<(u16, u16)>) {
++        let mean = levels.mean();
++        let lit = self.recent_means.len() >= SORT_MIN_FRAMES && {
++            let mut sorted: Vec<f32> = self.recent_means.iter().copied().collect();
++            sorted.sort_by(f32::total_cmp);
++            // The median of the darkest third: an unlit frame even with two lit frames in three.
++            let darkest = (sorted.len() / 3).max(1);
++            mean > sorted[(darkest - 1) / 2] + LIT_MARGIN
++        };
++        if self.recent_means.len() == SORT_WINDOW {
++            self.recent_means.pop_front();
++        }
++        self.recent_means.push_back(mean);
++        if lit {
++            let low = levels.percentile(STRETCH_LOW);
++            let high = levels.percentile(STRETCH_HIGH).max(low + 1);
++            self.lit_range = Some((low, high));
++        }
++        (lit, self.lit_range)
++    }
++}
++
++/// The 8-bit level of every 10-bit sample: `(v - lo) * 255 / (hi - lo)` clamped, or v >> 2
++/// without a range.
++pub(super) fn level_table(range: Option<(u16, u16)>) -> [u8; 1024] {
++    let mut table = [0u8; 1024];
++    for (value, level) in table.iter_mut().enumerate() {
++        *level = match range {
++            Some((low, high)) => {
++                let span = f64::from(high.saturating_sub(low).max(1));
++                ((value as f64 - f64::from(low)) * 255.0 / span)
++                    .round()
++                    .clamp(0.0, 255.0) as u8
++            }
++            None => (value >> 2) as u8,
++        };
++    }
++    table
++}
++
++/// One frame's histogram on a 10-bit scale, whatever its format.
++pub(super) struct FrameLevels {
++    counts: Box<[u32; 1024]>,
++    pixels: u64,
++}
++
++impl FrameLevels {
++    fn mean(&self) -> f32 {
++        let sum: u64 = self
++            .counts
++            .iter()
++            .enumerate()
++            .map(|(value, count)| value as u64 * u64::from(*count))
++            .sum();
++        (sum as f64 / self.pixels as f64) as f32
++    }
++
++    fn percentile(&self, fraction: f64) -> u16 {
++        let rank = ((self.pixels as f64 * fraction).ceil() as u64).clamp(1, self.pixels);
++        let mut seen = 0u64;
++        self.counts
++            .iter()
++            .position(|count| {
++                seen += u64::from(*count);
++                seen >= rank
++            })
++            .unwrap_or(1023) as u16
++    }
++
++    fn min(&self) -> u16 {
++        self.counts.iter().position(|c| *c > 0).unwrap_or(0) as u16
++    }
++
++    fn max(&self) -> u16 {
++        self.counts.iter().rposition(|c| *c > 0).unwrap_or(0) as u16
++    }
++}
++
++/// One IR frame's levels before the 8-bit mapping, on a 10-bit scale whatever the format.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct IrRawStats {
++    /// The driver's frame counter.
++    pub sequence: u32,
++    pub bytes_used: u32,
++    pub mean: f32,
++    pub min: u16,
++    pub max: u16,
++    pub p50: u16,
++    /// Lit by the sort above.
++    pub lit: bool,
++    /// The range the frame was stretched on; `None` is v >> 2.
++    pub range: Option<(u16, u16)>,
++}
++
++/// Where a frame's rows are: `width` samples of `format`, rows `stride` bytes apart.
++#[derive(Clone, Copy, Debug)]
++pub(super) struct FrameLayout {
++    pub format: MonoFormat,
++    pub width: usize,
++    pub height: usize,
++    pub stride: usize,
++}
++
++impl FrameLayout {
++    fn row_bytes(&self) -> usize {
++        self.width * self.format.bytes_per_sample()
++    }
++
++    /// Checks `data` holds the frame, so the readers below index it without a bound failing.
++    fn check(&self, data: &[u8]) -> anyhow::Result<()> {
++        anyhow::ensure!(self.width > 0 && self.height > 0, "empty IR frame");
++        let row_bytes = self
++            .width
++            .checked_mul(self.format.bytes_per_sample())
++            .ok_or_else(|| anyhow::anyhow!("IR row size overflows"))?;
++        anyhow::ensure!(
++            self.stride >= row_bytes,
++            "IR row stride {} is under the {row_bytes} bytes of a row",
++            self.stride
++        );
++        let needed = self
++            .stride
++            .checked_mul(self.height - 1)
++            .and_then(|rows| rows.checked_add(row_bytes))
++            .ok_or_else(|| anyhow::anyhow!("IR frame size overflows"))?;
++        anyhow::ensure!(
++            data.len() >= needed,
++            "IR frame holds {} bytes, {}x{} {} needs {needed}",
++            data.len(),
++            self.width,
++            self.height,
++            self.format.name()
++        );
++        Ok(())
++    }
++
++    fn rows<'a>(&self, data: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
++        let (stride, row_bytes) = (self.stride, self.row_bytes());
++        (0..self.height).map(move |y| &data[y * stride..y * stride + row_bytes])
++    }
++
++    pub(super) fn measure(&self, data: &[u8]) -> anyhow::Result<FrameLevels> {
++        self.check(data)?;
++        let mut counts = Box::new([0u32; 1024]);
++        for row in self.rows(data) {
++            for x in 0..self.width {
++                counts[usize::from(self.format.sample10(row, x))] += 1;
++            }
++        }
++        Ok(FrameLevels {
++            counts,
++            pixels: (self.width * self.height) as u64,
++        })
++    }
++
++    pub(super) fn to_grey(&self, data: &[u8], table: &[u8; 1024]) -> anyhow::Result<Vec<u8>> {
++        self.check(data)?;
++        let mut grey = vec![0u8; self.width * self.height];
++        for (row, out) in self.rows(data).zip(grey.chunks_exact_mut(self.width)) {
++            for (x, level) in out.iter_mut().enumerate() {
++                *level = table[usize::from(self.format.sample10(row, x))];
++            }
++        }
++        Ok(grey)
++    }
++}
++
++/// The width that keeps square pixels at the output height, as `videoscale` picks it.
++fn output_width(width: usize, height: usize) -> usize {
++    ((width * OUTPUT_HEIGHT) as f64 / height as f64).round().max(1.0) as usize
++}
++
++/// A grey frame turned into the GStreamer path's frame: scaled to 480 rows, flipped by
++/// `flip` (see `flip_code`), then BGR.
++fn grey_to_bgr(grey: &[u8], width: usize, height: usize, flip: Option<i32>) -> anyhow::Result<Mat> {
++    // The slice outlives every use of this borrowed header; resize copies out of it.
++    let header = unsafe {
++        Mat::new_rows_cols_with_data_unsafe(
++            i32::try_from(height)?,
++            i32::try_from(width)?,
++            opencv::core::CV_8UC1,
++            grey.as_ptr() as *mut std::ffi::c_void,
++            width,
++        )?
++    };
++    let mut scaled = Mat::default();
++    if height == OUTPUT_HEIGHT {
++        header.copy_to(&mut scaled)?;
++    } else {
++        opencv::imgproc::resize(
++            &header,
++            &mut scaled,
++            opencv::core::Size::new(
++                i32::try_from(output_width(width, height))?,
++                OUTPUT_HEIGHT as i32,
++            ),
++            0.0,
++            0.0,
++            opencv::imgproc::INTER_LINEAR,
++        )?;
++    }
++    let turned = match flip {
++        Some(code) => {
++            let mut flipped = Mat::default();
++            opencv::core::flip(&scaled, &mut flipped, code)?;
++            flipped
++        }
++        None => scaled,
++    };
++    let mut bgr = Mat::default();
++    opencv::imgproc::cvt_color_def(&turned, &mut bgr, opencv::imgproc::COLOR_GRAY2BGR)?;
++    Ok(bgr)
++}
++
++fn open_node(node: &str) -> std::io::Result<File> {
++    std::fs::OpenOptions::new()
++        .read(true)
++        .write(true)
++        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
++        .open(node)
++}
++
++fn device_caps(file: &File) -> std::io::Result<u32> {
++    let mut caps = V4l2Capability {
++        _driver: [0; 16],
++        _card: [0; 32],
++        _bus_info: [0; 32],
++        _version: 0,
++        capabilities: 0,
++        device_caps: 0,
++        _reserved: [0; 3],
++    };
++    ioctl(file.as_raw_fd(), VIDIOC_QUERYCAP, &mut caps)?;
++    Ok(effective_device_caps(caps.capabilities, caps.device_caps))
++}
++
++fn get_format(file: &File) -> std::io::Result<V4l2PixFormat> {
++    let mut format = V4l2Format::capture();
++    ioctl(file.as_raw_fd(), VIDIOC_G_FMT, &mut format)?;
++    Ok(format.pix)
++}
++
++/// What an ioctl failure means to someone waiting on the camera. EBUSY names the camera as in
++/// use so the open is retried and then reported as such; EPIPE names the pipeline.
++fn ioctl_error(node: &str, what: &str, err: std::io::Error) -> anyhow::Error {
++    match err.raw_os_error() {
++        Some(libc::EBUSY) => anyhow::anyhow!(
++            "The camera is already in use by another program ({node}): {what} returned EBUSY"
++        ),
++        Some(libc::EPIPE) => anyhow::anyhow!(
++            "{node}: {what} failed: the formats along its media pipeline do not match (EPIPE)"
++        ),
++        _ => anyhow::anyhow!("{node}: {what} failed: {err}"),
++    }
++}
++
++/// What the direct path will open: the node, its format, and the media chain to set up first.
++pub(super) struct DirectPlan {
++    node: String,
++    format: MonoFormat,
++    chain: Option<MediaChain>,
++}
++
++impl DirectPlan {
++    /// The direct path for `node`, or `None` when GStreamer reads it. Only reads: nothing is
++    /// configured until `DirectCapture::open`.
++    pub(super) fn for_node(node: &str) -> anyhow::Result<Option<Self>> {
++        // A node that cannot be opened or queried is left to GStreamer, which reports why.
++        let Ok(file) = open_node(node) else {
++            return Ok(None);
++        };
++        let Ok(caps) = device_caps(&file) else {
++            return Ok(None);
++        };
++        let (chain, sensor_code, node_fourcc) = if caps & V4L2_CAP_IO_MC != 0 {
++            let chain = MediaChain::discover(node)?;
++            let code = chain.as_ref().map(|chain| chain.sensor_format().code);
++            (chain, code, None)
++        } else {
++            (None, None, get_format(&file).ok().map(|pix| pix.pixelformat))
++        };
++        Ok(
++            direct_format(caps, sensor_code, node_fourcc).map(|format| Self {
++                node: node.to_string(),
++                format,
++                chain,
++            }),
++        )
++    }
++}
++
++/// One mmap'd capture buffer.
++struct Mapping {
++    ptr: *mut libc::c_void,
++    len: usize,
++}
++
++// SAFETY: the mapping is owned by one `DirectCapture` and only read while its buffer is
++// dequeued, i.e. while the driver does not write to it.
++unsafe impl Send for Mapping {}
++unsafe impl Sync for Mapping {}
++
++impl Mapping {
++    fn bytes(&self) -> &[u8] {
++        // SAFETY: `ptr` maps `len` readable bytes until drop.
++        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
++    }
++}
++
++impl Drop for Mapping {
++    fn drop(&mut self) {
++        // SAFETY: unmaps exactly what mmap returned, once.
++        unsafe {
++            libc::munmap(self.ptr, self.len);
++        }
++    }
++}
++
++/// Measures the frame rate from the driver's buffer timestamps.
++#[derive(Default)]
++struct FpsMeter {
++    first_us: Option<i64>,
++    last_us: i64,
++    frames: u32,
++}
++
++impl FpsMeter {
++    fn frame(&mut self, timestamp: libc::timeval) {
++        let us = timestamp.tv_sec as i64 * 1_000_000 + timestamp.tv_usec as i64;
++        if us <= 0 {
++            return;
++        }
++        self.first_us.get_or_insert(us);
++        self.last_us = us;
++        self.frames += 1;
++    }
++
++    fn fps(&self) -> Option<f64> {
++        let first = self.first_us?;
++        let span = (self.last_us - first) as f64 / 1e6;
++        (self.frames >= FPS_MIN_FRAMES && span > 0.0).then(|| f64::from(self.frames - 1) / span)
++    }
++}
++
++/// An IR node streaming over V4L2 mmap buffers.
++pub(super) struct DirectCapture {
++    node: String,
++    chain: Option<MediaChain>,
++    layout: FrameLayout,
++    sort: LitSort,
++    buffers: Vec<Mapping>,
++    streaming: bool,
++    meter: FpsMeter,
++    fps: Option<f64>,
++    last_stats: Option<IrRawStats>,
++    // Dropped last: the buffers are unmapped and released before the descriptor closes.
++    file: File,
++}
++
++impl DirectCapture {
++    /// Sets the media chain up, sets the native format, maps the buffers and starts streaming.
++    /// A busy camera fails with an error that names it as in use.
++    pub(super) fn open(plan: &DirectPlan, frame_size: Option<(u32, u32)>) -> anyhow::Result<Self> {
++        let node = plan.node.as_str();
++        let file = open_node(node).map_err(|err| ioctl_error(node, "open", err))?;
++        let (width, height) = match &plan.chain {
++            Some(chain) => {
++                chain.apply().map_err(|err| {
++                    if super::device_is_busy(&format!("{err:#}")) {
++                        anyhow::anyhow!(
++                            "The camera is already in use by another program ({node}): {err:#}"
++                        )
++                    } else {
++                        err
++                    }
++                })?;
++                let sensor = chain.sensor_format();
++                if let Some((w, h)) = frame_size
++                    && (w, h) != (sensor.width, sensor.height)
++                {
++                    info!(
++                        "{node} streams {}x{} only; ir_frame_size {w}x{h} is not applied",
++                        sensor.width, sensor.height
++                    );
++                }
++                (sensor.width, sensor.height)
++            }
++            None => match frame_size {
++                Some(size) => size,
++                None => {
++                    let pix = get_format(&file).map_err(|err| ioctl_error(node, "G_FMT", err))?;
++                    (pix.width, pix.height)
++                }
++            },
++        };
++
++        let mut format = V4l2Format::capture();
++        format.pix = V4l2PixFormat {
++            width,
++            height,
++            pixelformat: plan.format.fourcc(),
++            field: V4L2_FIELD_NONE,
++            ..V4l2PixFormat::default()
++        };
++        ioctl(file.as_raw_fd(), VIDIOC_S_FMT, &mut format)
++            .map_err(|err| ioctl_error(node, "S_FMT", err))?;
++        let pix = format.pix;
++        anyhow::ensure!(
++            pix.pixelformat == plan.format.fourcc(),
++            "{node} refused {} and offers {:#010x} instead",
++            plan.format.name(),
++            pix.pixelformat
++        );
++        anyhow::ensure!(
++            plan.chain.is_none() || (pix.width, pix.height) == (width, height),
++            "{node} set {}x{} where its sensor sends {width}x{height}",
++            pix.width,
++            pix.height
++        );
++        let (width, height) = (pix.width as usize, pix.height as usize);
++        let stride = (pix.bytesperline as usize).max(width * plan.format.bytes_per_sample());
++
++        let mut request = V4l2RequestBuffers {
++            count: BUFFER_COUNT,
++            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
++            memory: V4L2_MEMORY_MMAP,
++            ..V4l2RequestBuffers::default()
++        };
++        ioctl(file.as_raw_fd(), VIDIOC_REQBUFS, &mut request)
++            .map_err(|err| ioctl_error(node, "REQBUFS", err))?;
++        anyhow::ensure!(
++            request.count >= 2,
++            "{node} granted {} capture buffers",
++            request.count
++        );
++
++        let mut capture = Self {
++            node: node.to_string(),
++            chain: plan.chain.clone(),
++            layout: FrameLayout {
++                format: plan.format,
++                width,
++                height,
++                stride,
++            },
++            sort: LitSort::default(),
++            buffers: Vec::new(),
++            streaming: false,
++            meter: FpsMeter::default(),
++            fps: None,
++            last_stats: None,
++            file,
++        };
++        for index in 0..request.count {
++            let mut buffer = V4l2Buffer::mmap(index);
++            ioctl(capture.fd(), VIDIOC_QUERYBUF, &mut buffer)
++                .map_err(|err| ioctl_error(node, "QUERYBUF", err))?;
++            let len = buffer.length as usize;
++            // SAFETY: maps a buffer the driver just described, read-only and shared.
++            let ptr = unsafe {
++                libc::mmap(
++                    std::ptr::null_mut(),
++                    len,
++                    libc::PROT_READ,
++                    libc::MAP_SHARED,
++                    capture.fd(),
++                    libc::off_t::from(buffer.m_offset),
++                )
++            };
++            if ptr == libc::MAP_FAILED {
++                return Err(ioctl_error(
++                    node,
++                    "mmap",
++                    std::io::Error::last_os_error(),
++                ));
++            }
++            capture.buffers.push(Mapping { ptr, len });
++        }
++        capture.start()?;
++        info!(
++            "IR capture on {node}: {} {width}x{height} over V4L2 ({}{})",
++            plan.format.name(),
++            capture
++                .chain
++                .as_ref()
++                .map_or_else(String::new, |chain| format!("{}, ", chain.describe())),
++            format_args!("{} buffers", capture.buffers.len())
++        );
++        Ok(capture)
++    }
++
++    fn fd(&self) -> RawFd {
++        self.file.as_raw_fd()
++    }
++
++    fn queue(&self, index: u32) -> anyhow::Result<()> {
++        let mut buffer = V4l2Buffer::mmap(index);
++        ioctl(self.fd(), VIDIOC_QBUF, &mut buffer)
++            .map_err(|err| ioctl_error(&self.node, "QBUF", err))
++    }
++
++    fn start(&mut self) -> anyhow::Result<()> {
++        for index in 0..self.buffers.len() as u32 {
++            self.queue(index)?;
++        }
++        let mut kind = V4L2_BUF_TYPE_VIDEO_CAPTURE as libc::c_int;
++        ioctl(self.fd(), VIDIOC_STREAMON, &mut kind)
++            .map_err(|err| ioctl_error(&self.node, "STREAMON", err))?;
++        self.streaming = true;
++        self.meter = FpsMeter::default();
++        Ok(())
++    }
++
++    fn stop(&mut self) -> std::io::Result<()> {
++        if !std::mem::take(&mut self.streaming) {
++            return Ok(());
++        }
++        let mut kind = V4L2_BUF_TYPE_VIDEO_CAPTURE as libc::c_int;
++        // STREAMOFF also hands every queued buffer back.
++        ioctl(self.fd(), VIDIOC_STREAMOFF, &mut kind)
++    }
++
++    /// STREAMOFF then STREAMON on the same buffers: a new stream, which re-arms an emitter
++    /// its driver only lights at a stream start.
++    pub(super) fn restart(&mut self) -> anyhow::Result<()> {
++        self.stop()
++            .map_err(|err| ioctl_error(&self.node, "STREAMOFF", err))?;
++        if let Some(chain) = &self.chain {
++            chain.apply()?;
++        }
++        self.start()
++    }
++
++    /// Waits up to `timeout_ms` for a frame. `Ok(None)` is a timeout or a dropped frame;
++    /// an error means the stream is over.
++    pub(super) fn poll(&mut self, timeout_ms: i32, flip: Option<i32>) -> anyhow::Result<Option<Mat>> {
++        let mut pfd = libc::pollfd {
++            fd: self.fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        };
++        // SAFETY: one valid pollfd.
++        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
++        if ready < 0 {
++            let err = std::io::Error::last_os_error();
++            if err.kind() == std::io::ErrorKind::Interrupted {
++                return Ok(None);
++            }
++            return Err(ioctl_error(&self.node, "poll", err));
++        }
++        if ready == 0 {
++            return Ok(None);
++        }
++        if pfd.revents & libc::POLLIN == 0 {
++            anyhow::bail!("the IR stream on {} stopped (poll events {:#x})", self.node, pfd.revents);
++        }
++
++        let mut buffer = V4l2Buffer::mmap(0);
++        if let Err(err) = ioctl(self.fd(), VIDIOC_DQBUF, &mut buffer) {
++            if err.raw_os_error() == Some(libc::EAGAIN) {
++                return Ok(None);
++            }
++            return Err(ioctl_error(&self.node, "DQBUF", err));
++        }
++        let index = buffer.index;
++        let Some(mapping) = self.buffers.get(index as usize) else {
++            anyhow::bail!("{} returned buffer {index} of {}", self.node, self.buffers.len());
++        };
++        if buffer.flags & V4L2_BUF_FLAG_ERROR != 0 {
++            self.queue(index)?;
++            return Ok(None);
++        }
++        let used = match buffer.bytesused as usize {
++            0 => mapping.len,
++            used => used.min(mapping.len),
++        };
++        let data = &mapping.bytes()[..used];
++        let converted = self.layout.measure(data).and_then(|levels| {
++            let (lit, range) = self.sort.frame(&levels);
++            let grey = self.layout.to_grey(data, &level_table(range))?;
++            Ok((grey, levels, lit, range))
++        });
++        // The pixels are copied out; the buffer goes back before any further work.
++        self.queue(index)?;
++        self.meter.frame(buffer.timestamp);
++        if let Some(fps) = self.meter.fps() {
++            self.fps = Some(fps);
++        }
++        let (grey, levels, lit, range) = match converted {
++            Ok(converted) => converted,
++            Err(err) => {
++                warn!("Dropping IR frame: {err:#}");
++                return Ok(None);
++            }
++        };
++        self.last_stats = Some(IrRawStats {
++            sequence: buffer.sequence,
++            bytes_used: buffer.bytesused,
++            mean: levels.mean(),
++            min: levels.min(),
++            max: levels.max(),
++            p50: levels.percentile(0.5),
++            lit,
++            range,
++        });
++        grey_to_bgr(&grey, self.layout.width, self.layout.height, flip).map(Some)
++    }
++
++    pub(super) fn fps(&self) -> Option<f64> {
++        self.fps
++    }
++
++    pub(super) fn last_stats(&self) -> Option<IrRawStats> {
++        self.last_stats
++    }
++
++    pub(super) fn describe(&self) -> String {
++        format!(
++            "V4L2 direct, {} {}x{} on {}",
++            self.layout.format.name(),
++            self.layout.width,
++            self.layout.height,
++            self.node
++        )
++    }
++}
++
++impl Drop for DirectCapture {
++    fn drop(&mut self) {
++        if let Err(err) = self.stop() {
++            warn!("Stopping the IR stream on {} failed: {err}", self.node);
++        }
++        self.buffers.clear();
++        let mut release = V4l2RequestBuffers {
++            count: 0,
++            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
++            memory: V4L2_MEMORY_MMAP,
++            ..V4l2RequestBuffers::default()
++        };
++        let _ = ioctl(self.fd(), VIDIOC_REQBUFS, &mut release);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const MC: u32 = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_IO_MC;
++    const UVC: u32 = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
++
++    #[test]
++    fn the_v4l2_ioctl_numbers_match_the_kernel_headers() {
++        // Values from <linux/videodev2.h> on x86_64.
++        assert_eq!(VIDIOC_G_FMT, 0xC0D0_5604);
++        assert_eq!(VIDIOC_S_FMT, 0xC0D0_5605);
++        assert_eq!(VIDIOC_REQBUFS, 0xC014_5608);
++        assert_eq!(VIDIOC_QUERYBUF, 0xC058_5609);
++        assert_eq!(VIDIOC_QBUF, 0xC058_560F);
++        assert_eq!(VIDIOC_DQBUF, 0xC058_5611);
++        assert_eq!(VIDIOC_STREAMON, 0x4004_5612);
++        assert_eq!(VIDIOC_STREAMOFF, 0x4004_5613);
++        assert_eq!(V4L2_PIX_FMT_GREY, 0x5945_5247);
++        assert_eq!(V4L2_PIX_FMT_Y10, 0x2030_3159);
++        assert_eq!(V4L2_PIX_FMT_Y16, 0x2036_3159);
++    }
++
++    #[test]
++    fn a_mono_sensor_behind_a_media_controller_takes_the_direct_path() {
++        assert_eq!(
++            direct_format(MC, Some(MEDIA_BUS_FMT_Y10_1X10), None),
++            Some(MonoFormat::Y10)
++        );
++        assert_eq!(
++            direct_format(MC, Some(MEDIA_BUS_FMT_Y16_1X16), None),
++            Some(MonoFormat::Y16)
++        );
++        assert_eq!(
++            direct_format(MC, Some(MEDIA_BUS_FMT_Y8_1X8), None),
++            Some(MonoFormat::Grey)
++        );
++    }
++
++    #[test]
++    fn colour_sensors_and_unknown_chains_stay_on_gstreamer() {
++        // SGRBG10_1X10, the RGB sensor of the same laptop: never claimed, never configured.
++        assert_eq!(direct_format(MC, Some(0x300a), None), None);
++        assert_eq!(direct_format(MC, None, None), None);
++        // A media-controller node is judged by its sensor, not by a stale node format.
++        assert_eq!(direct_format(MC, None, Some(V4L2_PIX_FMT_Y10)), None);
++    }
++
++    #[test]
++    fn a_plain_node_takes_the_direct_path_only_for_formats_v4l2src_cannot_read() {
++        assert_eq!(
++            direct_format(UVC, None, Some(V4L2_PIX_FMT_Y10)),
++            Some(MonoFormat::Y10)
++        );
++        assert_eq!(
++            direct_format(UVC, None, Some(V4L2_PIX_FMT_Y16)),
++            Some(MonoFormat::Y16)
++        );
++        assert_eq!(direct_format(UVC, None, Some(V4L2_PIX_FMT_GREY)), None);
++        assert_eq!(direct_format(UVC, None, Some(fourcc(b"YUYV"))), None);
++        assert_eq!(direct_format(UVC, None, None), None);
++        // No streaming capture: nothing to read frames from.
++        assert_eq!(
++            direct_format(V4L2_CAP_VIDEO_CAPTURE, None, Some(V4L2_PIX_FMT_Y10)),
++            None
++        );
++    }
++
++    /// Two little-endian Y10 words per pixel pair, rows padded to `stride` like the IPU6 does.
++    fn y10_frame(samples: &[u16], width: usize, stride: usize) -> Vec<u8> {
++        let mut data = Vec::new();
++        for row in samples.chunks(width) {
++            let start = data.len();
++            for sample in row {
++                data.extend_from_slice(&sample.to_le_bytes());
++            }
++            data.resize(start + stride, 0xEE);
++        }
++        data
++    }
++
++    fn layout(format: MonoFormat, width: usize, height: usize, stride: usize) -> FrameLayout {
++        FrameLayout {
++            format,
++            width,
++            height,
++            stride,
++        }
++    }
++
++    #[test]
++    fn y10_reads_the_low_ten_bits_across_padded_rows() {
++        // The high bits of a word are not part of the sample; padding is never read.
++        let samples = [0, 4, 1023 | 0xFC00, 512, 100, 8];
++        let frame = layout(MonoFormat::Y10, 3, 2, 8);
++        let data = y10_frame(&samples, 3, 8);
++        let grey = frame.to_grey(&data, &level_table(None)).unwrap();
++        assert_eq!(grey, vec![0, 1, 255, 128, 25, 2]);
++        let levels = frame.measure(&data).unwrap();
++        assert_eq!((levels.min(), levels.max()), (0, 1023));
++        assert!((levels.mean() - (4 + 1023 + 512 + 100 + 8) as f32 / 6.0).abs() < 1e-3);
++        assert_eq!(levels.percentile(0.5), 8);
++    }
++
++    #[test]
++    fn grey_keeps_its_levels_and_y16_keeps_its_high_bits() {
++        let grey_frame = layout(MonoFormat::Grey, 4, 1, 4);
++        let data = [0, 17, 128, 255];
++        assert_eq!(
++            grey_frame.to_grey(&data, &level_table(None)).unwrap(),
++            vec![0, 17, 128, 255]
++        );
++        assert_eq!(grey_frame.measure(&data).unwrap().max(), 1020);
++
++        let data: Vec<u8> = [0u16, 0x8000, 0xFFFF]
++            .iter()
++            .flat_map(|s| s.to_le_bytes())
++            .collect();
++        let y16_frame = layout(MonoFormat::Y16, 3, 1, 6);
++        assert_eq!(
++            y16_frame.to_grey(&data, &level_table(None)).unwrap(),
++            vec![0, 128, 255]
++        );
++    }
++
++    #[test]
++    fn a_short_or_misdescribed_buffer_is_refused() {
++        let table = level_table(None);
++        // 648x368 Y10 at the IPU6's 1344-byte stride: 1344 * 367 + 1296 bytes at least.
++        let needed = 1344 * 367 + 1296;
++        let ipu6 = layout(MonoFormat::Y10, 648, 368, 1344);
++        assert!(ipu6.to_grey(&vec![0; needed], &table).is_ok());
++        assert!(ipu6.measure(&vec![0; 494_592]).is_ok());
++        assert!(ipu6.to_grey(&vec![0; needed - 1], &table).is_err());
++        assert!(ipu6.measure(&vec![0; needed - 1]).is_err());
++        assert!(
++            layout(MonoFormat::Y10, 648, 368, 1000)
++                .to_grey(&vec![0; needed], &table)
++                .is_err()
++        );
++        assert!(layout(MonoFormat::Y10, 0, 0, 0).measure(&[]).is_err());
++    }
++
++    #[test]
++    fn the_stretch_maps_the_range_onto_the_full_scale() {
++        // lo and hi of the camera team's readable run.
++        let table = level_table(Some((30, 258)));
++        assert_eq!(table[0], 0);
++        assert_eq!(table[30], 0);
++        assert_eq!(table[144], 128);
++        assert_eq!(table[258], 255);
++        assert_eq!(table[1023], 255);
++        assert!((0..1023).all(|v| table[v] <= table[v + 1]));
++        // Without a range, the plain v >> 2.
++        let plain = level_table(None);
++        assert_eq!((plain[32], plain[70], plain[1023]), (8, 17, 255));
++        // A flat lit frame does not divide by zero.
++        assert_eq!(level_table(Some((40, 40)))[41], 255);
++    }
++
++    #[test]
++    fn frames_are_measured_by_percentile() {
++        let mut samples = vec![40u16; 100];
++        samples[0] = 2;
++        samples[99] = 900;
++        let levels = layout(MonoFormat::Y10, 10, 10, 20)
++            .measure(&y10_frame(&samples, 10, 20))
++            .unwrap();
++        assert_eq!(
++            (
++                levels.min(),
++                levels.percentile(STRETCH_LOW),
++                levels.percentile(0.5),
++                levels.percentile(STRETCH_HIGH),
++                levels.max()
++            ),
++            (2, 2, 40, 900, 900)
++        );
++    }
++
++    /// A 20x20 Y10 frame: `level` everywhere, the first `spread` pixels walking up from
++    /// `level - 10` in steps of 2, like a lit face over a dark room.
++    fn frame_at(level: u16, spread: usize) -> (FrameLayout, Vec<u8>) {
++        let mut samples = vec![level; 400];
++        for (i, sample) in samples.iter_mut().take(spread).enumerate() {
++            *sample = level - 10 + 2 * i as u16;
++        }
++        (layout(MonoFormat::Y10, 20, 20, 40), y10_frame(&samples, 20, 40))
++    }
++
++    fn mapped_mean(frame: &FrameLayout, data: &[u8], range: Option<(u16, u16)>) -> f64 {
++        let grey = frame.to_grey(data, &level_table(range)).unwrap();
++        grey.iter().map(|v| f64::from(*v)).sum::<f64>() / grey.len() as f64
++    }
++
++    #[test]
++    fn one_lit_frame_in_three_is_stretched_and_unlit_frames_stay_under_the_gate() {
++        // The IR gate's default threshold (`cameras.dark_luma_threshold`).
++        const GATE: f64 = 20.0;
++        let mut sort = LitSort::default();
++        let (unlit_frame, unlit) = frame_at(32, 20);
++        let (lit_frame, lit) = frame_at(70, 120);
++        let unlit_levels = unlit_frame.measure(&unlit).unwrap();
++        let lit_levels = lit_frame.measure(&lit).unwrap();
++
++        // Too few frames to know the unlit level yet: nothing is called lit or stretched.
++        assert_eq!(sort.frame(&lit_levels), (false, None));
++        assert_eq!(sort.frame(&unlit_levels), (false, None));
++        assert_eq!(sort.frame(&unlit_levels), (false, None));
++
++        for _ in 0..4 {
++            let (is_lit, range) = sort.frame(&lit_levels);
++            assert!(is_lit);
++            let range = range.unwrap();
++            assert!(mapped_mean(&lit_frame, &lit, Some(range)) >= GATE);
++            for _ in 0..2 {
++                // The unlit frames take the lit frame's range and stay dark.
++                assert_eq!(sort.frame(&unlit_levels), (false, Some(range)));
++                assert!(mapped_mean(&unlit_frame, &unlit, Some(range)) < GATE / 2.0);
++            }
++        }
++
++        // An unlit frame with a little more noise is still unlit; a partly lit one is lit.
++        let (_, noisy) = frame_at(35, 0);
++        let noisy = unlit_frame.measure(&noisy).unwrap();
++        assert!(!sort.frame(&noisy).0);
++        let (_, partial) = frame_at(40, 0);
++        assert!(sort.frame(&unlit_frame.measure(&partial).unwrap()).0);
++    }
++
++    #[test]
++    fn two_lit_frames_in_three_are_both_stretched() {
++        // Exposure 720 lights two frames of each strobe period; the third one stays the reference.
++        let mut sort = LitSort::default();
++        let (unlit_frame, unlit) = frame_at(32, 20);
++        let (lit_frame, lit) = frame_at(70, 120);
++        let (half_frame, half) = frame_at(50, 60);
++        let unlit = unlit_frame.measure(&unlit).unwrap();
++        let lit = lit_frame.measure(&lit).unwrap();
++        let half = half_frame.measure(&half).unwrap();
++        let mut verdicts = Vec::new();
++        for _ in 0..10 {
++            for levels in [&lit, &half, &unlit] {
++                verdicts.push(sort.frame(levels).0);
++            }
++        }
++        // From the second period on, every lit frame is kept and every unlit one is not.
++        assert!(verdicts[3..].chunks(3).all(|period| period == [true, true, false]));
++    }
++
++    #[test]
++    fn a_dark_or_steady_stream_keeps_the_plain_mapping() {
++        // Emitter off: every frame on the black level, none lit, none stretched.
++        let (frame, unlit) = frame_at(32, 20);
++        let unlit = frame.measure(&unlit).unwrap();
++        let mut sort = LitSort::default();
++        assert!((0..30).all(|_| sort.frame(&unlit) == (false, None)));
++        // A sensor lit on every frame: no strobe to sort, same levels as v >> 2.
++        let (frame, lit) = frame_at(300, 50);
++        let lit = frame.measure(&lit).unwrap();
++        let mut sort = LitSort::default();
++        assert!((0..30).all(|_| sort.frame(&lit) == (false, None)));
++    }
++
++    #[test]
++    fn frames_come_out_like_the_gstreamer_path() {
++        // 648x368 becomes 845x480 BGR, as videoscale sizes it for square pixels.
++        assert_eq!(output_width(648, 368), 845);
++        let grey = vec![50u8; 648 * 368];
++        let frame = grey_to_bgr(&grey, 648, 368, Some(-1)).unwrap();
++        assert_eq!(frame.size().unwrap(), opencv::core::Size::new(845, 480));
++        assert_eq!(frame.typ(), opencv::core::CV_8UC3);
++
++        // The flip is the one `flip_code` asks for: left-right here.
++        let mut grey = vec![0u8; 4 * 480];
++        for row in grey.chunks_exact_mut(4) {
++            row[0] = 200;
++        }
++        let frame = grey_to_bgr(&grey, 4, 480, Some(1)).unwrap();
++        let bytes = frame.data_bytes().unwrap();
++        assert_eq!(&bytes[..12], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 200, 200]);
++    }
++
++    #[test]
++    fn the_frame_rate_comes_from_buffer_timestamps() {
++        let mut meter = FpsMeter::default();
++        let at = |us: i64| libc::timeval {
++            tv_sec: us / 1_000_000,
++            tv_usec: us % 1_000_000,
++        };
++        for frame in 0..FPS_MIN_FRAMES as i64 - 1 {
++            meter.frame(at(1_000_000 + frame * 33_784));
++        }
++        assert_eq!(meter.fps(), None, "too few frames for a rate");
++        meter.frame(at(1_000_000 + (FPS_MIN_FRAMES as i64 - 1) * 33_784));
++        let fps = meter.fps().unwrap();
++        assert!((fps - 29.6).abs() < 0.05, "{fps}");
++    }
++
++    #[test]
++    fn busy_and_broken_pipes_are_named() {
++        let busy = ioctl_error("/dev/video9", "S_FMT", std::io::Error::from_raw_os_error(libc::EBUSY));
++        let text = format!("{busy:#}");
++        assert!(super::super::device_is_busy(&text), "{text}");
++        assert!(text.contains("already in use by another program"));
++        let pipe = ioctl_error(
++            "/dev/video9",
++            "STREAMON",
++            std::io::Error::from_raw_os_error(libc::EPIPE),
++        );
++        assert!(format!("{pipe:#}").contains("media pipeline"));
++        assert!(!super::super::device_is_busy(&format!("{pipe:#}")));
++    }
++
++    #[test]
++    fn a_busy_ir_node_is_retried_then_reported_in_use() {
++        let mut attempts = 0;
++        let result: anyhow::Result<()> =
++            super::super::retry_while_busy("/dev/video9", std::time::Duration::ZERO, || {
++                attempts += 1;
++                Err(ioctl_error(
++                    "/dev/video9",
++                    "REQBUFS",
++                    std::io::Error::from_raw_os_error(libc::EBUSY),
++                ))
++            });
++        assert_eq!(attempts, super::super::PRIVILEGED_BUSY_ATTEMPTS);
++        assert!(format!("{:#}", result.unwrap_err()).contains("already in use"));
++    }
++}
+diff --git a/crates/gazed/src/daemon/interface.rs b/crates/gazed/src/daemon/interface.rs
+index fe5e722..332a37d 100644
+--- a/crates/gazed/src/daemon/interface.rs
++++ b/crates/gazed/src/daemon/interface.rs
+@@ -285,6 +285,15 @@ impl AuthDaemon {
+         ))
+     }
+ 
++    /// `cameras.ir_sensor_controls` as merged from the drop-ins, a key only config files set.
++    async fn ir_sensor_controls(
++        &self,
++        #[zbus(header)] header: Header<'_>,
++    ) -> fdo::Result<Vec<String>> {
++        Self::ensure_config_read_access(&header).await?;
++        Ok(self.current_config().await.cameras.ir_sensor_controls)
++    }
++
+     async fn set_ir_frame_size(
+         &self,
+         #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+@@ -669,6 +678,7 @@ impl AuthDaemon {
+                                 &CameraKind::Ir { source: ir_device_clone.clone(), node: ir_node_clone.clone() },
+                                 emitter_enabled,
+                                 config_clone.cameras.ir_emitter_subdev(),
++                                config_clone.cameras.ir_sensor_controls(),
+                             );
+                             let mut cam = match Camera::open_ir_privileged(
+                                 &ir_device_clone,
+@@ -753,6 +763,7 @@ impl AuthDaemon {
+                         &CameraKind::Ir { source: ir_device_clone.clone(), node: ir_node_clone.clone() },
+                         emitter_enabled,
+                         config_clone.cameras.ir_emitter_subdev(),
++                        config_clone.cameras.ir_sensor_controls(),
+                     );
+ 
+                     let mut cam = match Camera::open_ir_privileged(
+diff --git a/crates/gazed/src/daemon/mod.rs b/crates/gazed/src/daemon/mod.rs
+index 278339a..9097aee 100644
+--- a/crates/gazed/src/daemon/mod.rs
++++ b/crates/gazed/src/daemon/mod.rs
+@@ -31,7 +31,7 @@ use gaze_core::desktop::{
+     gdm_greeter_dconf_source,
+ };
+ use gaze_core::ir::led::IrLed;
+-use gaze_core::ir::v4l2::LitWindow;
++use gaze_core::ir::v4l2::{LitWindow, SensorControls};
+ use gaze_vision::camera::{Camera, CameraKind, resolve_configured_sources};
+ use gaze_vision::detect::FaceDetector;
+ use gaze_vision::face::{
+@@ -314,6 +314,95 @@ struct EmitterGuard {
+     refresh_pending: bool,
+     /// Set for an emitter its driver cuts partway through a stream: the stream restarts before.
+     lit_window: Option<LitWindow>,
++    /// `cameras.ir_sensor_controls`, held for the capture. Dropped after the emitter is off.
++    sensor: Option<SensorGuard>,
++}
++
++/// `cameras.ir_sensor_controls` held on the sensor sub-device for one IR capture: written
++/// before the stream starts and again before each restart, put back as they were found once
++/// the last capture using that sub-device ends.
++struct SensorGuard {
++    controls: SensorControls,
++}
++
++/// Captures holding each sub-device's controls, with the values to put back after the last.
++type SensorUsers = HashMap<String, (usize, Vec<(u32, i32)>)>;
++
++static SENSOR_USERS: std::sync::OnceLock<std::sync::Mutex<SensorUsers>> =
++    std::sync::OnceLock::new();
++
++fn sensor_users() -> std::sync::MutexGuard<'static, SensorUsers> {
++    SENSOR_USERS
++        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
++        .lock()
++        .unwrap_or_else(|err| err.into_inner())
++}
++
++impl SensorGuard {
++    /// `setup` is `cameras.ir_sensor_controls()`. A control that is unknown, out of its range
++    /// or unwritable is logged and the capture goes on with the driver's values.
++    fn engage(kind: &CameraKind, setup: Option<(&str, &[String])>) -> Option<Self> {
++        let (CameraKind::Ir { .. }, Some((device, entries))) = (kind, setup) else {
++            return None;
++        };
++        let controls = match SensorControls::resolve(device, entries) {
++            Ok(controls) => controls,
++            Err(e) => {
++                error!("cameras.ir_sensor_controls not applied: {e:#}");
++                return None;
++            }
++        };
++        {
++            let mut users = sensor_users();
++            match users.get_mut(controls.node()) {
++                Some((count, _)) => *count += 1,
++                None => match controls.read() {
++                    Ok(saved) => {
++                        users.insert(controls.node().to_string(), (1, saved));
++                    }
++                    Err(e) => {
++                        error!("cameras.ir_sensor_controls not applied: {e:#}");
++                        return None;
++                    }
++                },
++            }
++        }
++        let guard = Self { controls };
++        guard.apply("before the stream starts");
++        Some(guard)
++    }
++
++    fn apply(&self, when: &str) {
++        match self.controls.apply() {
++            Ok(()) => info!("IR sensor controls {} set {when}", self.controls.describe()),
++            Err(e) => warn!(
++                "IR sensor controls {} not set {when}: {e:#}",
++                self.controls.describe()
++            ),
++        }
++    }
++}
++
++impl Drop for SensorGuard {
++    fn drop(&mut self) {
++        let saved = {
++            let mut users = sensor_users();
++            match users.get_mut(self.controls.node()) {
++                Some((count, _)) if *count > 1 => {
++                    *count -= 1;
++                    None
++                }
++                _ => users
++                    .remove(self.controls.node())
++                    .map(|(_, saved)| saved),
++            }
++        };
++        if let Some(saved) = saved
++            && let Err(e) = self.controls.restore(&saved)
++        {
++            warn!("IR sensor controls not put back after the capture: {e:#}");
++        }
++    }
+ }
+ 
+ static EMITTER_USERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, usize>>> =
+@@ -329,7 +418,14 @@ fn emitter_users() -> std::sync::MutexGuard<'static, HashMap<String, usize>> {
+ impl EmitterGuard {
+     /// `subdev` is `cameras.ir_emitter_subdev()`: the V4L2 sub-device and control that switch
+     /// the emitter. Without one, the emitter is looked up from the IR capture node.
+-    fn engage(kind: &CameraKind, enabled: bool, subdev: Option<(&str, Option<&str>)>) -> Self {
++    /// `sensor_controls` is `cameras.ir_sensor_controls()`, set whether or not the emitter is.
++    fn engage(
++        kind: &CameraKind,
++        enabled: bool,
++        subdev: Option<(&str, Option<&str>)>,
++        sensor_controls: Option<(&str, &[String])>,
++    ) -> Self {
++        let sensor = SensorGuard::engage(kind, sensor_controls);
+         let mut activation_message = None;
+         let mut refresh_pending = false;
+         let mut lit_window = None;
+@@ -342,7 +438,7 @@ impl EmitterGuard {
+                             "IR emitter sub-device {device:?} unusable ({e:#}); continuing \
+                              without illumination"
+                         );
+-                        return Self::inert();
++                        return Self::inert(sensor);
+                     }
+                 }
+             }
+@@ -405,15 +501,17 @@ impl EmitterGuard {
+             activation_message,
+             refresh_pending,
+             lit_window,
++            sensor,
+         }
+     }
+ 
+-    fn inert() -> Self {
++    fn inert(sensor: Option<SensorGuard>) -> Self {
+         Self {
+             led: None,
+             activation_message: None,
+             refresh_pending: false,
+             lit_window: None,
++            sensor,
+         }
+     }
+ 
+@@ -437,6 +535,9 @@ impl EmitterGuard {
+             if let Err(e) = led.set(false) {
+                 warn!("IR emitter reset before the stream restart failed: {e:#}");
+             }
++            if let Some(sensor) = &self.sensor {
++                sensor.apply("before the stream restart");
++            }
+             match cam.restart_stream() {
+                 Ok(()) => info!("IR stream restarted to light the emitter again"),
+                 Err(e) => warn!("IR stream restart failed: {e:#}"),
+@@ -1181,7 +1282,8 @@ mod tests {
+                     source: "primary".to_string()
+                 },
+                 true,
+-                Some(("/dev/v4l-subdev-absent", None))
++                Some(("/dev/v4l-subdev-absent", None)),
++                None,
+             )
+             .led
+             .is_none()
+@@ -1193,7 +1295,8 @@ mod tests {
+                     node: "/dev/null".to_string()
+                 },
+                 false,
+-                Some(("/dev/v4l-subdev-absent", None))
++                Some(("/dev/v4l-subdev-absent", None)),
++                None,
+             )
+             .led
+             .is_none()
+@@ -1202,7 +1305,7 @@ mod tests {
+ 
+     #[test]
+     fn an_unusable_emitter_subdev_leaves_the_capture_without_illumination() {
+-        use super::EmitterGuard;
++        use super::{EmitterGuard, SensorGuard};
+         use gaze_vision::camera::CameraKind;
+ 
+         let guard = EmitterGuard::engage(
+@@ -1212,10 +1315,22 @@ mod tests {
+             },
+             true,
+             Some(("name:gaze no such entity", Some("illuminator_1"))),
++            Some(("name:gaze no such entity", &["exposure=720".to_string()][..])),
+         );
+         assert!(guard.led.is_none());
+         assert!(guard.lit_window.is_none());
+         assert!(guard.activation_message().is_none());
++        assert!(guard.sensor.is_none(), "an unresolvable sub-device holds no controls");
++        assert!(
++            SensorGuard::engage(
++                &CameraKind::Rgb {
++                    source: "primary".to_string()
++                },
++                Some(("/dev/v4l-subdev-absent", &["exposure=720".to_string()][..])),
++            )
++            .is_none(),
++            "an RGB capture never touches the IR sensor"
++        );
+     }
+ 
+     #[test]
+diff --git a/crates/gazed/src/daemon/verify.rs b/crates/gazed/src/daemon/verify.rs
+index 90117f6..934d248 100644
+--- a/crates/gazed/src/daemon/verify.rs
++++ b/crates/gazed/src/daemon/verify.rs
+@@ -971,6 +971,7 @@ impl AuthDaemon {
+                             &CameraKind::Ir { source: ir_device_clone.clone(), node: ir_node_clone.clone() },
+                             emitter_enabled,
+                             config_clone.cameras.ir_emitter_subdev(),
++                            config_clone.cameras.ir_sensor_controls(),
+                         );
+                         if let Some(message) = emitter.activation_message() {
+                             let _ = tx.blocking_send(VerifyMsg::Diagnostic(message.to_owned()));
+diff --git a/crates/gazed/src/main.rs b/crates/gazed/src/main.rs
+index 09a2ac1..b2783e1 100644
+--- a/crates/gazed/src/main.rs
++++ b/crates/gazed/src/main.rs
+@@ -25,7 +25,7 @@ use zbus::connection::Builder;
+ 
+ fn warn_on_ir_misconfig(cameras: &gaze_core::config::CameraConfig) {
+     if let Err(e) = cameras.validate_ir_emitter_and_rotation() {
+-        warn!("{e}; the IR emitter sub-device and rotation are ignored");
++        warn!("{e}; the IR emitter sub-device, sensor controls and rotation are ignored");
+     } else if cameras.emitter_enabled
+         && let Some((device, control)) = cameras.ir_emitter_subdev()
+     {
+@@ -35,6 +35,13 @@ fn warn_on_ir_misconfig(cameras: &gaze_core::config::CameraConfig) {
+             Err(e) => warn!("cameras.ir_emitter_device {device:?} is not usable yet: {e:#}"),
+         }
+     }
++    if let Some((device, entries)) = cameras.ir_sensor_controls() {
++        // Checked once here for a clear error; resolved, set and put back at each capture.
++        match gaze_core::ir::v4l2::SensorControls::resolve(device, entries) {
++            Ok(controls) => info!("IR sensor controls during captures: {}", controls.describe()),
++            Err(e) => error!("cameras.ir_sensor_controls cannot be applied: {e:#}"),
++        }
++    }
+     if let Some((node, resolved)) = ir_misconfig_diagnostic(
+         cameras.ir.trim(),
+         cameras.emitter_enabled,
+diff --git a/crates/gazed/tests/hyprnux_packaging.rs b/crates/gazed/tests/hyprnux_packaging.rs
+index 4301021..11701a8 100644
+--- a/crates/gazed/tests/hyprnux_packaging.rs
++++ b/crates/gazed/tests/hyprnux_packaging.rs
+@@ -70,11 +70,11 @@ const SYSTEM_BUS_LINE: &str =
+     "Environment=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket";
+ 
+ #[test]
+-fn the_hardened_unit_opens_only_video_and_tpm_devices() {
++fn the_hardened_unit_opens_only_video_media_and_tpm_devices() {
+     assert_eq!(unit_values(HARDENED_UNIT, "DevicePolicy"), ["closed"]);
+     assert_eq!(
+         unit_values(HARDENED_UNIT, "DeviceAllow"),
+-        ["char-video4linux rw", "/dev/tpmrm0 rw"]
++        ["char-video4linux rw", "char-media rw", "/dev/tpmrm0 rw"]
+     );
+     assert!(unit_values(HARDENED_UNIT, "PrivateDevices").is_empty());
+ }
+diff --git a/packaging/hyprnux/README.md b/packaging/hyprnux/README.md
+index 0a91069..5400cc9 100644
+--- a/packaging/hyprnux/README.md
++++ b/packaging/hyprnux/README.md
+@@ -4,27 +4,29 @@ Files here are Hyprnux's, not upstream's. The `hyprnux-gaze` package of the
+ Hyprnux repository installs them, with the model weights.
+ 
+ - `gazed.service`: unit for `gazed` built with `--no-default-features`. No
+-  `AF_INET`/`AF_INET6`, `IPAddressDeny=any`, default start limit, only V4L2
+-  and `/dev/tpmrm0` among device nodes, system bus pinned to its socket.
++  `AF_INET`/`AF_INET6`, `IPAddressDeny=any`, default start limit, only V4L2,
++  media controllers and `/dev/tpmrm0` among device nodes, system bus pinned
++  to its socket.
+   `crates/gazed/tests/hyprnux_packaging.rs` checks it against upstream's unit.
+ - `config.toml`: `/etc/gaze/config.toml`, IR only (`rgb = ""`), `ir_model = true`,
+   `host_key_fallback = true` (no TPM: root-only key file, the daemon reports
+   `StorageProtection = "host-key"` for Settings to warn).
+   `cameras.ir` is set per machine, preferably as `name:<V4L2 entity>` or a
+   `/dev/v4l/by-path/` link, since `/dev/videoN` numbers move. The emitter
+-  (`ir_emitter_device`, `ir_emitter_control`) and the frame orientation
+-  (`ir_rotation`, `ir_mirror`) are commented examples for the hm1092 laptop;
++  (`ir_emitter_device`, `ir_emitter_control`), the frame orientation
++  (`ir_rotation`, `ir_mirror`) and the sensor controls held during a capture
++  (`ir_sensor_controls`) are commented examples for the hm1092 laptop;
+   `emitter_enabled` stays `false`.
+ 
+ ## IR input: what Gaze expects and what the IR sensor gives
+ 
+ | | Gaze | IR sensor |
+ |---|---|---|
+-| Capture | GStreamer `v4l2src` on `cameras.ir`, `video/x-raw` or `image/jpeg`, `videoconvert` to 8-bit BGR | MIPI CSI-2 through IPU6 ISYS, `MEDIA_BUS_FMT_Y10_1X10` |
+-| Pixel format | any format `v4l2src` maps to `video/x-raw`, then `videoconvert` to 8-bit BGR (2 of 10 bits dropped, gray copied to 3 channels) | `Y10` (10 bits in 16) or `Y10P` (packed) on the capture node; whether `v4l2src` maps either is unproven |
+-| Size | source caps free, or forced by `ir_frame_width/height`; the appsink then asks `height=480`, PAR 1/1, so `videoscale` rescales | one mode, 648x368, so about 845x480 after `videoscale` |
+-| Pipeline setup | opens the node only | media links and subdev formats must be set first (media controller) |
+-| Exposure | none (Gaze never sets it) | no auto exposure; `EXPOSURE`, `ANALOGUE_GAIN`, `DIGITAL_GAIN` by hand |
++| Capture | GStreamer `v4l2src` on `cameras.ir`; an IR node whose native format is `Y10` or `Y16` (or 8-bit grey behind a media controller) is read over V4L2 directly (`camera/v4l2_direct.rs`): S_FMT, 4 mmap buffers, STREAMON, DQBUF | MIPI CSI-2 through IPU6 ISYS, `MEDIA_BUS_FMT_Y10_1X10` |
++| Pixel format | GStreamer: any format `v4l2src` maps to `video/x-raw`, then 8-bit BGR. Direct: 10-bit samples, a frame is lit when its mean passes the darkest third of the last 9 by 4 levels; lit frames are stretched on their 0.5th/99.5th percentiles, unlit frames on the last lit range, gray copied to 3 channels | `Y10` only (10 bits low in 16, rows of 1344 bytes); `v4l2src` has no `Y10` caps, its YUYV/GRAY8/GRAY16 modes fail (colorimetry, EPIPE) |
++| Size | source caps free, or forced by `ir_frame_width/height`; frames come out `height=480`, PAR 1/1 | one mode, 648x368, so 845x480 |
++| Pipeline setup | direct path, at every open: the topology is walked from the capture node to its sensor (`MEDIA_IOC_G_TOPOLOGY`, `camera/media.rs`), the receiver-to-node link enabled and the receiver pads given the sensor's format, only where they differ; other chains are never touched | media links and subdev formats must be set first (media controller); none persists across a reboot |
++| Exposure | `ir_sensor_controls` (`name=value` controls on `ir_emitter_device`, checked against their range), set before each stream start, put back as found when capture ends; unset, the driver's values | no auto exposure; `EXPOSURE` (2..720, 180 by default), `ANALOGUE_GAIN`, `DIGITAL_GAIN` by hand |
+ | Emitter | UVC extension unit, I2C profile, or a control on a V4L2 sub-device (`ir_emitter_device`, `ir_emitter_control`), written once the stream runs, 0 at the end; a stream restarts before `MAX_LIT_STREAM` (9 s) | `illuminator_1` on the sensor sub-device, lit only while a stream runs, cut about 10 s into it until the next stream start |
+ | Orientation | `ir_rotation` (0, 180) then `ir_mirror`, before the selfie mirror | init table sets mirror + flip: 180 degrees |
+ 
+@@ -36,8 +38,6 @@ square face crop padded by 16/112, resized to 128x128 and centre-cropped to
+ 112x112 (3 channels, `(x - 127.5) / 128`), at least 3 scored frames with a mean
+ of `ir_threshold` or more. A face of 120 to 300 pixels fits all three.
+ 
+-Open questions before IR-only auth can work: does GStreamer map `Y10` from this
+-node; who sets the media links and exposure (a relay feeding a v4l2loopback
+-node, declared with `ir_source_marker`, or a direct node); does the emitter
+-light under gazed (the sub-device control is not yet tried on the sensor); does
+-the FLIR model score this sensor's IR band as live.
++Open question before IR-only auth can work: does the FLIR model score this
++sensor's IR band as live. Exposure 720 on the hm1092 lit 52 frames of 75
++instead of 36, twice as bright, at the same 30 frames/s (camera team).
+diff --git a/packaging/hyprnux/config.toml b/packaging/hyprnux/config.toml
+index 35d548a..3c013c5 100644
+--- a/packaging/hyprnux/config.toml
++++ b/packaging/hyprnux/config.toml
+@@ -47,6 +47,10 @@ emitter_enabled = false
+ # 180-degree turn, so that laptop needs (until a sensor fix):
+ #   ir_rotation = 180
+ #   ir_mirror = false
++# Hyprnux: controls held on ir_emitter_device during each IR capture, as "name=value"
++# (known control, value in its range), set before every stream start and put back
++# afterwards. The hm1092's exposure 720 (driver default 180) lights more frames, brighter:
++#   ir_sensor_controls = ["exposure=720"]
+ # The IR sensor has a single 648x368 mode; uncomment if negotiation picks another.
+ # ir_frame_width = 648
+ # ir_frame_height = 368
+diff --git a/packaging/hyprnux/gazed.service b/packaging/hyprnux/gazed.service
+index 516c21b..0fe6089 100644
+--- a/packaging/hyprnux/gazed.service
++++ b/packaging/hyprnux/gazed.service
+@@ -77,11 +77,14 @@ ReadWritePaths=-/etc/gaze -/etc/dconf/db
+ # The UVC emitter control ioctl needs read/write on the IR /dev/video* node, so /dev is left
+ # intact (no PrivateDevices) and the video group is added defensively for non-root setups.
+ SupplementaryGroups=video
+-# Hyprnux: of the device nodes, only V4L2 capture nodes and the TPM resource manager open.
+-# The config leaves cameras.rgb empty, so the only video node gazed captures from is
+-# cameras.ir; the pseudo-devices (/dev/null, /dev/urandom...) stay open under "closed".
++# Hyprnux: of the device nodes, only V4L2 nodes, media controllers and the TPM resource
++# manager open. The config leaves cameras.rgb empty, so the only video node gazed captures
++# from is cameras.ir; an IR sensor behind a media controller (Intel IPU6) needs its media
++# device to set the capture link up. The pseudo-devices (/dev/null, /dev/urandom...) stay
++# open under "closed".
+ DevicePolicy=closed
+ DeviceAllow=char-video4linux rw
++DeviceAllow=char-media rw
+ DeviceAllow=/dev/tpmrm0 rw
+ 
+ [Install]
+-- 
+2.56.1
+

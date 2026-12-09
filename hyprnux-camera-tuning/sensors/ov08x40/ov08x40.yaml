@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: CC0-1.0
+# Hyprnux: libcamera tuning (simple IPA, 0.7.2) for the OmniVision OV08X40 sensor.
+# No Ccm: without a measurement on a color chart, the matrix gives a pink tint.
+# Black level measured on raw 3856x2176 frames: 64 in 10 bits = 4096 in 16 bits.
+# In 0.7.2, Adjust and Agc read no key from this file: gamma, contrast and AGC
+# limits are not written here (they would be ignored).
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Adjust:
+  - Agc:
+...

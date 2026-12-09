@@ -1,0 +1,52 @@
+From 50f7210113e031900889b111916118d474fb5d90 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Sun, 15 Nov 2026 12:52:01 +0100
+Subject: [PATCH 5/5] docs(packaging): the IR frame reaches the models at 480
+ lines
+
+Gaze's appsink asks for BGR at height 480 with square pixels, so the
+sensor's single 648x368 mode is rescaled to about 845x480 before the
+detector and the anti-spoof model see it, and its 10-bit samples become
+8-bit BGR. Whether v4l2src maps the node's Y10 or Y10P at all is still
+unproven. Also names host_key_fallback in the file list.
+---
+ packaging/hyprnux/README.md | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/packaging/hyprnux/README.md b/packaging/hyprnux/README.md
+index 934a16a..1e5649f 100644
+--- a/packaging/hyprnux/README.md
++++ b/packaging/hyprnux/README.md
+@@ -10,7 +10,9 @@ Files here are Hyprnux's, not upstream's. They go to `packages/gaze/` and
+   FLIR IR liveness MIT, open-closed-eye Apache-2.0), with the sums pinned in
+   `crates/gazed/src/models.rs`. The detection and recognition slot is empty
+   until the licence is decided; without it `gazed` does not start.
+-- `config.toml`: `/etc/gaze/config.toml`, IR only (`rgb = ""`), `ir_model = true`.
++- `config.toml`: `/etc/gaze/config.toml`, IR only (`rgb = ""`), `ir_model = true`,
++  `host_key_fallback = true` (no TPM: root-only key file, the daemon reports
++  `StorageProtection = "host-key"` for Settings to warn).
+   `cameras.ir` is filled in by the camera work.
+ 
+ ## IR input: what Gaze expects and what the IR sensor gives
+@@ -18,13 +20,15 @@ Files here are Hyprnux's, not upstream's. They go to `packages/gaze/` and
+ | | Gaze | IR sensor |
+ |---|---|---|
+ | Capture | GStreamer `v4l2src` on `cameras.ir`, `video/x-raw` or `image/jpeg`, `videoconvert` to 8-bit BGR | MIPI CSI-2 through IPU6 ISYS, `MEDIA_BUS_FMT_Y10_1X10` |
+-| Pixel format | any raw format GStreamer maps (GRAY8 and YUY2 are covered) | `Y10` (10 bits in 16) or `Y10P` (packed) on the capture node |
+-| Size | free, or forced by `ir_frame_width/height` | one mode, 648x368 |
++| Pixel format | any format `v4l2src` maps to `video/x-raw`, then `videoconvert` to 8-bit BGR (2 of 10 bits dropped, gray copied to 3 channels) | `Y10` (10 bits in 16) or `Y10P` (packed) on the capture node; whether `v4l2src` maps either is unproven |
++| Size | source caps free, or forced by `ir_frame_width/height`; the appsink then asks `height=480`, PAR 1/1, so `videoscale` rescales | one mode, 648x368, so about 845x480 after `videoscale` |
+ | Pipeline setup | opens the node only | media links and subdev formats must be set first (media controller) |
+ | Exposure | none (Gaze never sets it) | no auto exposure; `EXPOSURE`, `ANALOGUE_GAIN`, `DIGITAL_GAIN` by hand |
+ | Emitter | UVC extension unit only | driven by the sensor stack |
+ 
+-Model inputs on a 648x368 frame: the SCRFD detector letterboxes to 320, the
++Model inputs on that frame (648x368 from the sensor, about 845x480 BGR in
++Gaze, from `camera_pipeline` and the appsink caps in
++`crates/gaze-vision/src/camera/mod.rs`): the SCRFD detector letterboxes to 320, the
+ recognizer takes an aligned 112x112 face, the FLIR IR anti-spoof model takes a
+ square face crop padded by 16/112, resized to 128x128 and centre-cropped to
+ 112x112 (3 channels, `(x - 127.5) / 128`), at least 3 scored frames with a mean
+-- 
+2.56.1
+

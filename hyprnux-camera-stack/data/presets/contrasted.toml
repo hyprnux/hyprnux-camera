@@ -1,0 +1,9 @@
+# Hyprnux camera preset. Package file: an update replaces it. To change it,
+# copy it into ~/.config/hyprnux/camera/presets/ under another name.
+# The old page's "Contrasted" style (p3): "faithful" with a contrast of
+# 1.15.
+label = "Contrasted"
+label-fr = "Contrasté"
+contrast = 1.15
+saturation = 1
+matrix = 2

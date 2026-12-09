@@ -1,0 +1,27 @@
+[package]
+name = "hyprnux-camera-stack-uapi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: this crate is a library others may reuse.
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "Sealed memfd, udmabuf, dma-buf, sync_file and CPU-cache calls for the Hyprnux camera stack"
+
+# The one crate of the stack where `unsafe` is used freely: every kernel call
+# with a hand-written layout lives here, each block with its SAFETY comment.
+[dependencies]
+# Kernel calls without libc's raw signatures. `fs`: memfd_create, ftruncate,
+# the seals and lseek. `mm`: the shared mapping of a memfd. `event`: poll on a
+# sync_file. `param`: the page size udmabuf requires sizes to be a multiple of.
+# `thread`: pinning a bench thread to one CPU (sched_setaffinity). `time`:
+# CLOCK_MONOTONIC, the clock of sync_file signal times, and the frame-clock
+# timerfd; `event` also gives epoll and eventfd. The `ioctl` module
+# needs no feature.
+rustix = { version = "1.1", features = ["fs", "mm", "event", "param", "thread", "time", "std"] }
+# The library's error type with no hand-written Display/Error impls: the
+# guidelines' error crate for libraries.
+thiserror = "2"
+
+[lints]
+workspace = true

@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@wikodit.fr>
+Date: Mon, 16 Nov 2026 02:57:17 +0100
+Subject: [PATCH] libcamera: pipeline: simple: Publish FrameDurationLimits from
+ the sensor
+
+Why:
+
+The simple pipeline handler and the soft IPA publish no
+FrameDurationLimits control. Applications that derive a frame rate from
+it, such as the gstreamer element and the V4L2 compatibility layer, find
+no frame rate for cameras of the simple pipeline handler, and cam lists
+no such control. (The libcamera plugin of PipeWire 1.6.11 reads no frame
+duration at all: this change does not reach the PipeWire node.)
+
+What changes:
+
+Compute the frame duration of the sensor mode as the rkisp1 and ipu3
+IPA modules do: the frame length (output height and vertical blanking)
+times the line length (output width and horizontal blanking), divided by
+the pixel rate. All the values come from the sensor, through
+sensorInfo() and the current V4L2_CID_HBLANK and V4L2_CID_VBLANK values;
+no frame rate is hard-coded. Multiply before dividing, so that the pixel
+rate is not truncated to an integer number of MHz. The control is in
+microseconds, with the minimum not above the maximum.
+
+The control is computed twice:
+* when the camera is created, for the mode the sensor driver started
+  with: only TRY formats have been set then, so this mode may differ
+  from the one that configure() picks (a driver may offer two modes of
+  the same size with different line lengths);
+* again at each configure(), right after the sensor format is set: the
+  limits of the sensor controls have just been refreshed and the current
+  blanking values are read again, so the control describes the
+  configured mode. Applications read camera->controls() after
+  configure() to get the frame duration of the mode in use.
+
+Neither the pipeline handler nor the soft IPA drive V4L2_CID_VBLANK: the
+sensor keeps the vertical blanking that it applied with its format, so
+the frame duration is constant while streaming. The minimum, maximum and
+default of the control are thus all the current frame duration, and the
+range that the sensor would allow is only logged, at the debug level.
+Each completed request reports FrameDuration and FrameDurationLimits,
+the latter clipped to the sensor frame duration as the control
+definition requires.
+
+What does not change:
+
+The sensor timings, the exposure and gain control of the soft IPA, the
+formats and sizes. Without sensor timings (no sensor information, no
+blanking controls), the control is not published, as before.
+Applications may still set FrameDurationLimits in requests; it has no
+effect on the sensor, as before.
+---
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -292,6 +292,7 @@
+ 			 Transform transform = Transform::Identity);
+ 	void imageBufferReady(FrameBuffer *buffer);
+ 	void clearIncompleteRequests();
++	void updateFrameDurationLimits();
+ 
+ 	unsigned int streamIndex(const Stream *stream) const
+ 	{
+@@ -361,6 +362,9 @@
+ 	std::unique_ptr<SoftwareIsp> swIsp_;
+ 	SimpleFrames frameInfo_;
+ 
++	/* The frame duration of the current sensor mode, in microseconds */
++	std::optional<int64_t> frameDuration_;
++
+ private:
+ 	void tryPipeline(unsigned int code, const Size &size);
+ 	static std::vector<const MediaPad *> routedSourcePads(MediaPad *sink);
+@@ -664,6 +668,14 @@
+ 
+ 	properties_ = sensor_->properties();
+ 
++	/*
++	 * Publish the frame duration of the mode the sensor is in now. Only TRY
++	 * formats have been set so far, so this is the mode the sensor driver
++	 * started with, which may differ from the mode that configure() will
++	 * pick. configure() computes the control again for the configured mode.
++	 */
++	updateFrameDurationLimits();
++
+ 	/* Find the first subdev that can generate a frame start signal, if any. */
+ 	frameStartEmitter_ = nullptr;
+ 	for (const Entity &entity : entities_) {
+@@ -939,9 +951,24 @@
+ 		}
+ 	}
+ 
+-	if (request)
+-		request->_d()->metadata().set(controls::SensorTimestamp,
+-					      buffer->metadata().timestamp);
++	if (request) {
++		ControlList &metadata = request->_d()->metadata();
++
++		metadata.set(controls::SensorTimestamp,
++			     buffer->metadata().timestamp);
++
++		/*
++		 * The frame duration doesn't change while streaming, see
++		 * updateFrameDurationLimits(). Report the limits in use, the
++		 * limits requested by the application clipped to the sensor
++		 * frame duration.
++		 */
++		if (frameDuration_) {
++			metadata.set(controls::FrameDuration, *frameDuration_);
++			metadata.set(controls::FrameDurationLimits,
++				     { *frameDuration_, *frameDuration_ });
++		}
++	}
+ 
+ 	/*
+ 	 * Queue the captured and the request buffer to the converter or Software
+@@ -983,6 +1010,95 @@
+ 	}
+ }
+ 
++/*
++ * Publish the FrameDurationLimits control for the current sensor mode, in
++ * microseconds. Called when the camera is created, for the mode the sensor
++ * driver started with, and at each configure(), for the configured mode.
++ *
++ * The frame duration is computed as the rkisp1 and ipu3 IPA modules do
++ * (src/ipa/rkisp1/rkisp1.cpp, src/ipa/ipu3/ipu3.cpp): the frame length in
++ * lines (output height and vertical blanking) times the line length in pixels
++ * (output width and horizontal blanking), divided by the pixel rate. All the
++ * values come from the sensor: V4L2_CID_PIXEL_RATE through sensorInfo(), and
++ * the current V4L2_CID_HBLANK and V4L2_CID_VBLANK values.
++ *
++ * The simple pipeline handler and the soft IPA don't drive V4L2_CID_VBLANK.
++ * The sensor keeps the vertical blanking it applied with its format, so the
++ * frame duration doesn't change while streaming, and it is the only one the
++ * pipeline can produce. The minimum, maximum and default of the control are
++ * thus all set to the current frame duration. The range that the sensor would
++ * allow is only logged.
++ *
++ * \todo Drive V4L2_CID_VBLANK from FrameDurationLimits, together with the
++ * exposure time limits of the soft IPA, and publish the sensor range.
++ */
++void SimpleCameraData::updateFrameDurationLimits()
++{
++	ControlInfoMap::Map ctrlMap;
++	for (const auto &[id, info] : controlInfo_) {
++		if (id != &controls::FrameDurationLimits)
++			ctrlMap.emplace(id, info);
++	}
++
++	frameDuration_.reset();
++
++	static constexpr uint32_t cids[] = {
++		V4L2_CID_HBLANK,
++		V4L2_CID_VBLANK,
++	};
++
++	IPACameraSensorInfo sensorInfo{};
++	int ret = sensor_->sensorInfo(&sensorInfo);
++	ControlList blanking = ret ? ControlList() : sensor_->getControls(cids);
++
++	if (ret || !sensorInfo.pixelRate ||
++	    !blanking.contains(V4L2_CID_HBLANK) ||
++	    !blanking.contains(V4L2_CID_VBLANK)) {
++		LOG(SimplePipeline, Debug)
++			<< "Sensor timings not available, frame duration unknown";
++		controlInfo_ = ControlInfoMap(std::move(ctrlMap), controls::controls);
++		return;
++	}
++
++	int64_t lineLength = sensorInfo.outputSize.width +
++			     blanking.get(V4L2_CID_HBLANK).get<int32_t>();
++	int64_t frameLength = sensorInfo.outputSize.height +
++			      blanking.get(V4L2_CID_VBLANK).get<int32_t>();
++	if (lineLength <= 0 || frameLength <= 0) {
++		LOG(SimplePipeline, Warning)
++			<< "Invalid sensor timings, frame duration unknown";
++		controlInfo_ = ControlInfoMap(std::move(ctrlMap), controls::controls);
++		return;
++	}
++
++	/*
++	 * Multiply before dividing: dividing the pixel rate by 1000000 first,
++	 * as rkisp1 does, truncates it to an integer number of MHz.
++	 */
++	auto toMicroseconds = [&](uint64_t pixels) {
++		return static_cast<int64_t>(pixels * 1000000 / sensorInfo.pixelRate);
++	};
++
++	int64_t frameDuration = toMicroseconds(lineLength * frameLength);
++	int64_t sensorMin = toMicroseconds(static_cast<uint64_t>(sensorInfo.minLineLength) *
++					   sensorInfo.minFrameLength);
++	int64_t sensorMax = toMicroseconds(static_cast<uint64_t>(sensorInfo.maxLineLength) *
++					   sensorInfo.maxFrameLength);
++
++	ctrlMap[&controls::FrameDurationLimits] =
++		ControlInfo(frameDuration, frameDuration,
++			    ControlValue(Span<const int64_t, 2>{ { frameDuration, frameDuration } }));
++	controlInfo_ = ControlInfoMap(std::move(ctrlMap), controls::controls);
++	frameDuration_ = frameDuration;
++
++	LOG(SimplePipeline, Debug)
++		<< "Frame duration " << frameDuration << "us for sensor output "
++		<< sensorInfo.outputSize << " (" << lineLength << " x "
++		<< frameLength << " at " << sensorInfo.pixelRate
++		<< " pixels/s), sensor range " << sensorMin << "us to "
++		<< sensorMax << "us";
++}
++
+ void SimpleCameraData::tryCompleteRequest(Request *request)
+ {
+ 	if (request->hasPendingBuffers())
+@@ -1523,6 +1639,14 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/*
++	 * The sensor timings depend on the sensor format that was just set:
++	 * setFormat() refreshed the limits of the sensor controls, and the
++	 * current blanking values are read again. Compute the frame duration
++	 * again for the configured mode, at each configuration.
++	 */
++	data->updateFrameDurationLimits();
++
+ 	/* Configure the video node, taking into account any Bayer pattern change. */
+ 	V4L2PixelFormat videoFormat;
+ 	if (format.code == pipeConfig->code) {

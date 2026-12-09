@@ -1,0 +1,20 @@
+# Hyprnux (hyprnux-camera-relay package): Discord from the application menu,
+# through hide-raw-camera, so its camera list shows Hyprnux Camera and not
+# the raw camera nodes. The discord package's own entry, its Exec changed.
+# Installed as /usr/share/hyprnux/camera-relay/discord/applications/discord.desktop
+# Same desktop file id as the discord package's (discord.desktop): menus
+# take this one while its folder comes first in XDG_DATA_DIRS
+# (60-hyprnux-camera-relay.lua, only while that package's entry is installed).
+[Desktop Entry]
+Type=Application
+Name=Discord
+GenericName=Internet Messenger
+Comment=Voice, video and text chat
+Comment[fr]=Discussion vocale, vidéo et écrite
+Icon=discord
+TryExec=/usr/bin/discord
+Exec=/usr/lib/hyprnux-camera-relay/hide-raw-camera /usr/bin/discord --url -- %u
+Path=/usr/bin
+StartupWMClass=discord
+Categories=Network;InstantMessaging;
+MimeType=x-scheme-handler/discord;

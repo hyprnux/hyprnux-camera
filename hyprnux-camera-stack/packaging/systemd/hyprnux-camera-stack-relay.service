@@ -1,0 +1,62 @@
+# Hyprnux (hyprnux-camera-stack package): the relay that publishes the
+# camera in PipeWire as "Hyprnux Camera". It connects to the camera daemon's
+# socket, follows the active session of seat0, and reads the person's
+# ~/.config/hyprnux/camera/config.toml.
+# Installed as /usr/lib/systemd/user/hyprnux-camera-stack-relay.service
+# Enabled by the package: links in
+# /usr/lib/systemd/user/pipewire.service.wants/ (PipeWire's life cycle) and
+# /usr/lib/systemd/user/hyprnux-session.target.wants/ (the Hyprnux session),
+# the same way as hyprnux-camera-relay.service: no command, no preset.
+#
+# It starts the daemon (Wants=), after it (After=). PipeWire stopped or
+# restarted: systemd stops the relay first (BindsTo=, After=), and PipeWire's
+# next start starts it again (the pipewire.service.wants link).
+# On a machine without an Intel IPU6 the condition fails and the unit stays
+# inactive without failing.
+
+[Unit]
+Description=Hyprnux camera: publish the camera in PipeWire
+Documentation=file:///usr/share/doc/hyprnux-camera-stack/README.md
+# Never for a system user (a login screen's greeter).
+ConditionUser=!@system
+ConditionPathExistsGlob=/sys/bus/pci/drivers/intel-ipu6/0000:*
+Wants=hyprnux-camera-stack.service
+After=hyprnux-camera-stack.service pipewire.service
+BindsTo=pipewire.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/hyprnux-camera-stack-relay --socket %t/hyprnux-camera-stack/stack.sock
+# 76: the daemon refused the protocol version (after an upgrade); a restart
+# runs the new binary. 1: any other failure, logind lost included (the seat
+# watch fails closed: camera withdrawn, then exit; the restart connects to
+# the system bus anew). 64: a bad command line, which a restart cannot fix.
+Restart=on-failure
+RestartSec=1
+RestartPreventExitStatus=64
+UMask=0077
+
+# Hardening (see hyprnux-camera-stack.service for the user-manager notes).
+PrivateUsers=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Reads ~/.config/hyprnux/camera/config.toml, writes nothing in the home.
+ProtectHome=read-only
+PrivateTmp=yes
+# PipeWire, the system bus (logind) and the daemon's socket.
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# Proven on the real camera on 2026-11-20 with transient units (daemon 573/573 frames with a cold Mesa shader cache; relay 541 frames), see the trial notes.
+MemoryDenyWriteExecute=yes
+# Not set:
+# - DeviceAllow / DevicePolicy: a user manager cannot install the device
+#   filter. The relay opens /dev/udmabuf (an ACL for the logged-in person).
+
+[Install]
+# As wireplumber.service: back after a PipeWire restart.
+WantedBy=pipewire.service
+# With each Hyprnux session.
+WantedBy=hyprnux-session.target

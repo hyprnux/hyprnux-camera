@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Hyprnux (hyprnux-camera-tuning): tells whether an I2C bus carries a camera,
+# and closes the /dev/i2c-N node of such a bus to everyone but root. Called by
+# 70-hyprnux-camera-i2c.rules; README.md, « Camera I2C buses: root only ».
+#
+#   i2c-camera-bus i2c-N            exit 0 and print "camera" when bus N
+#                                   carries a camera, exit 1 and print
+#                                   "not camera" otherwise
+#   i2c-camera-bus --lock i2c-N     make /dev/i2c-N root:root 0600 without ACL,
+#   i2c-camera-bus --lock DEVPATH   for bus N or for the camera bus(es) above
+#                                   DEVPATH (a sysfs path under /devices/, the
+#                                   %p of a udev event); refused (exit 3) when
+#                                   the bus carries no camera
+#
+# A bus carries a camera when its adapter is Intel's USB-IO bridge
+# (usbio-i2c.*), which only carries the camera, or when one of its clients,
+# through I2C muxes too, has a video4linux/ folder: a V4L2 subdevice, which
+# the driver of a sensor or of a lens motor registers once it is bound.
+#
+# It only reads sysfs, and writes nothing on any bus. HYPRNUX_SYSFS and
+# HYPRNUX_DEV point it at a test tree (default /sys and /dev); a udev event
+# (SEQNUM set) always uses /sys and /dev.
+set -euo pipefail
+export PATH=/usr/bin
+export LC_ALL=C
+
+sysfs=/sys
+devdir=/dev
+testing=0
+if [[ -z ${SEQNUM:-} ]]; then
+    if [[ -n ${HYPRNUX_SYSFS:-} ]]; then sysfs=$HYPRNUX_SYSFS; testing=1; fi
+    if [[ -n ${HYPRNUX_DEV:-} ]]; then devdir=$HYPRNUX_DEV; testing=1; fi
+fi
+sysfs=$(readlink -e -- "$sysfs") || { echo "i2c-camera-bus: no sysfs at $sysfs" >&2; exit 2; }
+
+usage() {
+    echo "usage: i2c-camera-bus i2c-N | i2c-camera-bus --lock (i2c-N | /devices/...)" >&2
+    exit 2
+}
+
+say() {
+    echo "i2c-camera-bus: $*" >&2
+    if (( ! testing )) && command -v logger >/dev/null; then
+        logger -t hyprnux-camera-i2c -- "$*" || true
+    fi
+}
+
+# The device folder behind a sysfs `subsystem` link names its bus.
+subsystem_of() {
+    local link
+    link=$(readlink -- "$1/subsystem" 2>/dev/null) || return 1
+    printf '%s\n' "${link##*/}"
+}
+
+is_adapter() {
+    [[ ! -L $1 && -d $1 && ${1##*/} =~ ^i2c-[0-9]+$ && $(subsystem_of "$1") == i2c ]]
+}
+
+is_client() {
+    [[ ! -L $1 && -d $1 && ! ${1##*/} =~ ^i2c-[0-9]+$ && $(subsystem_of "$1") == i2c ]]
+}
+
+has_v4l() {
+    local entry
+    [[ ! -L $1/video4linux && -d $1/video4linux ]] || return 1
+    for entry in "$1"/video4linux/*; do
+        [[ -e $entry ]] && return 0
+    done
+    return 1
+}
+
+# A client of this adapter, or of an adapter behind one of its muxes, has a
+# V4L2 subdevice. Muxes nest a few levels at most.
+adapter_has_v4l_client() {
+    local adapter=$1 depth=$2 client sub
+    for client in "$adapter"/*; do
+        is_client "$client" || continue
+        has_v4l "$client" && return 0
+        (( depth > 0 )) || continue
+        for sub in "$client"/i2c-*; do
+            is_adapter "$sub" || continue
+            adapter_has_v4l_client "$sub" $((depth - 1)) && return 0
+        done
+    done
+    return 1
+}
+
+# The adapter folder of bus N, under $sysfs/devices.
+adapter_dir() {
+    local dir
+    dir=$(readlink -e -- "$sysfs/bus/i2c/devices/i2c-$1") || return 1
+    [[ $dir == "$sysfs/devices/"* ]] || return 1
+    is_adapter "$dir" || return 1
+    printf '%s\n' "$dir"
+}
+
+# Exit 0 when bus N carries a camera.
+is_camera_bus() {
+    local dir name=
+    dir=$(adapter_dir "$1") || return 1
+    [[ -r $dir/name ]] && IFS= read -r name < "$dir/name" || true
+    [[ $name == usbio-i2c.* ]] && return 0
+    adapter_has_v4l_client "$dir" 3
+}
+
+lock_node() {
+    local n=$1 node=$devdir/i2c-$1 failed=()
+    if [[ ! -e $node && ! -L $node ]]; then
+        echo "i2c-camera-bus: i2c-$n has no node yet" >&2
+        return 0
+    fi
+    if [[ -L $node ]] || { (( ! testing )) && [[ ! -c $node ]]; }; then
+        say "i2c-$n: $node is not a character device, left as it is"
+        return 1
+    fi
+    # chmod first closes the node at once; setfacl -b drops the ACL (uaccess);
+    # the second chmod makes 0600 hold whatever group bits the ACL left.
+    chmod 0600 -- "$node" || failed+=(chmod)
+    setfacl -b -- "$node" || failed+=(setfacl)
+    chmod 0600 -- "$node" || failed+=(chmod)
+    chown root:root -- "$node" || failed+=(chown)
+    if (( ${#failed[@]} )); then
+        say "i2c-$n: camera bus, failed: ${failed[*]}"
+        return 1
+    fi
+    say "i2c-$n: camera bus, root only"
+}
+
+# --lock DEVPATH: every camera bus whose adapter is DEVPATH or above it.
+lock_devpath() {
+    local path=$1 dir n found=0 rc=0
+    dir=$(readlink -e -- "$sysfs$path") || { echo "i2c-camera-bus: no $path in sysfs" >&2; return 2; }
+    [[ $dir == "$sysfs/devices/"* ]] || { echo "i2c-camera-bus: $path leaves $sysfs/devices" >&2; return 2; }
+    while [[ $dir == "$sysfs/devices/"* ]]; do
+        if is_adapter "$dir"; then
+            n=${dir##*/i2c-}
+            if is_camera_bus "$n"; then
+                found=1
+                lock_node "$n" || rc=1
+            fi
+        fi
+        dir=${dir%/*}
+    done
+    if (( ! found )); then
+        echo "i2c-camera-bus: $path is on no camera bus, nothing changed" >&2
+        return 3
+    fi
+    return "$rc"
+}
+
+[[ $# -ge 1 ]] || usage
+case $1 in
+    --lock)
+        [[ $# -eq 2 ]] || usage
+        if [[ $2 =~ ^i2c-([0-9]{1,6})$ ]]; then
+            n=${BASH_REMATCH[1]}
+            if ! is_camera_bus "$n"; then
+                echo "i2c-camera-bus: i2c-$n carries no camera, nothing changed" >&2
+                exit 3
+            fi
+            lock_node "$n"
+        elif [[ $2 =~ ^/devices(/[A-Za-z0-9_.:+-]+)+$ && ! $2 =~ /\.\.?(/|$) ]]; then
+            lock_devpath "$2"
+        else
+            usage
+        fi
+        ;;
+    *)
+        [[ $# -eq 1 && $1 =~ ^i2c-([0-9]{1,6})$ ]] || usage
+        if is_camera_bus "${BASH_REMATCH[1]}"; then
+            echo camera
+        else
+            echo "not camera"
+            exit 1
+        fi
+        ;;
+esac

@@ -1,0 +1,100 @@
+# Hyprnux's own camera stack (docs/design/camera-rust-stack.md). It holds the
+# kernel calls (`uapi`), the Vulkan compute device (`gpu`), the ISP, the bench
+# binary (`tool`), and since stage 2 the socket protocol (`proto`), the daemon
+# (`daemon`, package `hyprnux-camera-stack`) and the per-user PipeWire relay
+# (`relay`); the other crates of the design join as their stages land.
+#
+# Builds run offline from the local cache: `cargo build --offline --frozen`.
+[workspace]
+resolver = "2"
+members = [
+    "crates/uapi",
+    "crates/kernel-build",
+    "crates/gpu",
+    "crates/isp",
+    "crates/synth",
+    "crates/floor",
+    "crates/tool",
+    "crates/aaa",
+    "crates/capture",
+    "crates/daemon",
+    "crates/proto",
+    "crates/relay",
+    "crates/route",
+    "crates/sensor",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# The oldest toolchain the code builds with: `<[T]>::as_chunks` (1.88); the
+# dependencies need at most 1.85.
+rust-version = "1.88"
+authors = ["Hyprnux Team"]
+
+# `unsafe_code` is set per crate, not here: `uapi` is the kernel-call crate and
+# uses it freely, `gpu` denies it except in its Vulkan modules, `tool` forbids
+# it. A workspace `forbid` could not be lifted by the first two.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+# Every `unsafe` block states why it holds.
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+# One target directory, kept small: line tables only, no incremental cache.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+# The bench writes and checks 1 800 synthetic frames of 8.4 M samples on the
+# CPU; unoptimised, that side alone takes minutes. Our three crates are
+# optimised inside the dev profile so the bench needs no second (release)
+# target, and so the cache write-back loops (uapi) are measured as shipped;
+# dependencies keep the default.
+[profile.dev.package.hyprnux-camera-stack-uapi]
+opt-level = 3
+
+[profile.dev.package.hyprnux-camera-stack-gpu]
+opt-level = 3
+
+[profile.dev.package.hyprnux-camera-stack-tool]
+opt-level = 3
+
+# The CPU reference (also the runtime L2 lane) and the synthetic generator run
+# over full-size frames in the bench: optimised in the dev profile too.
+[profile.dev.package.hyprnux-camera-stack-isp]
+opt-level = 3
+
+[profile.dev.package.hyprnux-camera-stack-synth]
+opt-level = 3
+
+# The protocol's fuzz test decodes a million datagrams: the codec is
+# optimised in the dev profile so it runs in seconds under `cargo test`.
+[profile.dev.package.hyprnux-camera-stack-proto]
+opt-level = 3
+
+# The daemon's frame path (the loop, the capture stream, the sensor's
+# control model, the 3A it runs on each frame) is measured per frame (CPU
+# per frame, gate a) from the dev build: optimised there as shipped.
+[profile.dev.package.hyprnux-camera-stack]
+opt-level = 3
+
+[profile.dev.package.hyprnux-camera-stack-capture]
+opt-level = 3
+
+[profile.dev.package.hyprnux-camera-stack-sensor]
+opt-level = 3
+
+[profile.dev.package.hyprnux-camera-stack-aaa]
+opt-level = 3
+
+# The floor's CPU reference runs over full-size frames in its tests and in
+# the bench's exactness checks.
+[profile.dev.package.hyprnux-camera-stack-floor]
+opt-level = 3

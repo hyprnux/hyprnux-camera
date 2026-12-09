@@ -1,0 +1,730 @@
+{
+  "$schema": "https://docs.hyprnux.org/standard/schema/manifest-v1.schema.json",
+  "schemaVersion": 1,
+  "requires": ["actions@1", "providers@1", "provider-choices@1"],
+  "app": "org.hyprnux.camera",
+  "id": "camera",
+  "name": "$camera.name",
+  "icon": "webcam",
+  "category": "Hardware",
+  "order": 135,
+  "configFile": "~/.config/hyprnux/camera/config.toml",
+  "configFormat": "hyprnux-camera-toml",
+  "providers": {
+    "hyprnux-camera-toml": {
+      "exec": "/usr/lib/hyprnux-camera-stack/settings-provider",
+      "sha256": "3193b4c753bda6b13fb0013586060417a813d16a385556c5fc9abb603bb4ee7d",
+      "protocol": 1,
+      "interpreter": "/usr/bin/sh"
+    }
+  },
+  "actions": {
+    "preview.open": {
+      "label": "$camera.preview.label",
+      "description": "$camera.preview.description",
+      "busyLabel": "$camera.preview.busy",
+      "run": {
+        "kind": "program",
+        "exec": "/usr/bin/hyprnux-camera-stack-preview",
+        "argv": [],
+        "env": ["HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"],
+        "setEnv": { "LC_ALL": "C", "PATH": "/usr/bin" },
+        "timeout": 10
+      },
+      "results": {
+        "0": "$camera.preview.results.ok",
+        "1": "$camera.preview.results.notStarted",
+        "2": "$camera.preview.results.usage",
+        "3": "$camera.preview.results.noWayland",
+        "5": "$camera.preview.results.noCamera",
+        "6": "$camera.preview.results.alreadyOpen",
+        "7": "$camera.preview.results.hyprRefused"
+      }
+    }
+  },
+  "sections": [
+    {
+      "id": "preview",
+      "title": "$camera.sections.preview",
+      "controls": [
+        {
+          "type": "info",
+          "key": "state-reason",
+          "label": "",
+          "condition": {
+            "key": "state-reason",
+            "in": ["no-camera", "unread", "link-off", "unknown-part", "no-daemon", "busy"]
+          },
+          "options": [
+            { "value": "no-camera", "label": "$camera.status.notHandled" },
+            { "value": "unread", "label": "$camera.status.notHandled" },
+            { "value": "link-off", "label": "$camera.status.notHandled" },
+            { "value": "unknown-part", "label": "$camera.status.notHandled" },
+            { "value": "no-daemon", "label": "$camera.status.noDaemon" },
+            { "value": "busy", "label": "$camera.status.busy" }
+          ]
+        },
+        {
+          "type": "info",
+          "label": "",
+          "value": "$camera.status.unavailable",
+          "condition": {
+            "key": "state-reason",
+            "in": ["no-camera", "unread", "link-off", "unknown-part"]
+          }
+        },
+        {
+          "type": "action",
+          "id": "@preview.open",
+          "label": "$camera.preview.label",
+          "description": "$camera.preview.description"
+        }
+      ]
+    },
+    {
+      "id": "image",
+      "title": "$camera.sections.image",
+      "reset": true,
+      "controls": [
+        {
+          "type": "info",
+          "label": "",
+          "value": "$camera.status.sensorDefaults",
+          "condition": { "key": "state-defaults", "eq": "sensor" }
+        },
+        {
+          "type": "dropdown",
+          "key": "preset",
+          "label": "$camera.preset.label",
+          "description": "$camera.preset.description",
+          "info": "$camera.preset.info",
+          "default": "none",
+          "optionsFrom": { "source": "provider", "key": "preset" },
+          "options": [
+            { "label": "$camera.preset.options.none", "value": "none" },
+            { "label": "$camera.preset.options.relief", "value": "relief" },
+            { "label": "$camera.preset.options.natural", "value": "natural" },
+            { "label": "$camera.preset.options.vivid", "value": "vivid" },
+            { "label": "$camera.preset.options.faithful", "value": "faithful" },
+            { "label": "$camera.preset.options.contrasted", "value": "contrasted" },
+            { "label": "$camera.preset.options.contrast-1.15", "value": "contrast-1.15" }
+          ]
+        },
+        {
+          "type": "slider",
+          "key": "brightness",
+          "label": "$camera.brightness.label",
+          "info": "$camera.brightness.info",
+          "min": -2,
+          "max": 2,
+          "step": 0.05,
+          "suffix": " EV",
+          "labels": ["$camera.brightness.dark", "$camera.brightness.light"],
+          "commitOn": "release",
+          "default": 0.75
+        },
+        {
+          "type": "slider",
+          "key": "contrast",
+          "label": "$camera.contrast.label",
+          "info": "$camera.contrast.info",
+          "min": 0,
+          "max": 2,
+          "step": 0.05,
+          "format": "percent",
+          "labels": ["$camera.contrast.flat", "$camera.contrast.strong"],
+          "commitOn": "release",
+          "default": 1,
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": 1.3 },
+            { "condition": { "key": "preset", "in": ["natural", "vivid", "faithful"] }, "value": 1 },
+            { "condition": { "key": "preset", "in": ["contrasted", "contrast-1.15"] }, "value": 1.15 }
+          ]
+        },
+        {
+          "type": "slider",
+          "key": "saturation",
+          "label": "$camera.saturation.label",
+          "info": "$camera.saturation.info",
+          "min": 0,
+          "max": 4,
+          "step": 0.05,
+          "format": "percent",
+          "labels": ["$camera.saturation.grey", "$camera.saturation.vivid"],
+          "commitOn": "release",
+          "default": 1,
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": 1.2 },
+            { "condition": { "key": "preset", "eq": "vivid" }, "value": 1.3 },
+            { "condition": { "key": "preset", "in": ["natural", "faithful", "contrasted"] }, "value": 1 }
+          ]
+        },
+        {
+          "type": "slider",
+          "key": "sharpness",
+          "label": "$camera.sharpness.label",
+          "info": "$camera.sharpness.info",
+          "condition": { "key": "treatment", "eq": "balanced" },
+          "min": 0,
+          "max": 4,
+          "step": 0.1,
+          "minLabel": "$camera.sharpness.off",
+          "labels": ["$camera.sharpness.soft", "$camera.sharpness.sharp"],
+          "commitOn": "release",
+          "default": 0,
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": 1 }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tone",
+      "title": "$camera.sections.tone",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        {
+          "type": "slider",
+          "key": "gamma",
+          "label": "$camera.gamma.label",
+          "info": "$camera.gamma.info",
+          "min": 0.1,
+          "max": 10,
+          "step": 0.1,
+          "labels": ["$camera.gamma.dark", "$camera.gamma.light"],
+          "commitOn": "release",
+          "default": 2.2,
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": 2.6 }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "colour",
+      "title": "$camera.sections.colour",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        {
+          "type": "info",
+          "label": "",
+          "value": "$camera.status.colourFree",
+          "condition": { "key": "state-colour", "eq": "free" }
+        },
+        {
+          "type": "slider",
+          "key": "vibrance",
+          "label": "$camera.vibrance.label",
+          "info": "$camera.vibrance.info",
+          "condition": { "key": "treatment", "eq": "balanced" },
+          "min": -1,
+          "max": 2,
+          "step": 0.05,
+          "format": "percent",
+          "labels": ["$camera.vibrance.dull", "$camera.vibrance.vivid"],
+          "commitOn": "release",
+          "default": 0
+        },
+        {
+          "type": "slider",
+          "key": "temperature",
+          "label": "$camera.temperature.label",
+          "info": "$camera.temperature.info",
+          "min": -1,
+          "max": 1,
+          "step": 0.05,
+          "labels": ["$camera.temperature.cool", "$camera.temperature.warm"],
+          "commitOn": "release",
+          "default": 0
+        },
+        {
+          "type": "slider",
+          "key": "tint",
+          "label": "$camera.tint.label",
+          "info": "$camera.tint.info",
+          "min": -1,
+          "max": 1,
+          "step": 0.05,
+          "labels": ["$camera.tint.green", "$camera.tint.magenta"],
+          "commitOn": "release",
+          "default": 0
+        },
+        {
+          "type": "slider",
+          "key": "hue",
+          "label": "$camera.hue.label",
+          "info": "$camera.hue.info",
+          "min": -180,
+          "max": 180,
+          "step": 1,
+          "suffix": " °",
+          "commitOn": "release",
+          "default": 0
+        },
+        {
+          "type": "slider",
+          "key": "matrix",
+          "label": "$camera.matrix.label",
+          "info": "$camera.matrix.info",
+          "min": 0,
+          "max": 2,
+          "step": 0.05,
+          "format": "percent",
+          "labels": ["$camera.matrix.raw", "$camera.matrix.strong"],
+          "commitOn": "release",
+          "default": 0,
+          "defaultWhen": [
+            { "condition": { "key": "preset", "in": ["relief", "natural", "vivid"] }, "value": 1 },
+            { "condition": { "key": "preset", "in": ["faithful", "contrasted"] }, "value": 2 }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "freeColour",
+      "title": "$camera.sections.freeColour",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        {
+          "type": "info",
+          "label": "",
+          "value": "$camera.freeColour.note"
+        },
+        {
+          "type": "slider",
+          "key": "red-gain",
+          "label": "$camera.redGain.label",
+          "description": "$camera.redGain.description",
+          "min": 0.5,
+          "max": 2,
+          "step": 0.05,
+          "format": "percent",
+          "commitOn": "release",
+          "default": 1
+        },
+        {
+          "type": "slider",
+          "key": "blue-gain",
+          "label": "$camera.blueGain.label",
+          "description": "$camera.blueGain.description",
+          "min": 0.5,
+          "max": 2,
+          "step": 0.05,
+          "format": "percent",
+          "commitOn": "release",
+          "default": 1
+        },
+        {
+          "type": "slider",
+          "key": "mix-rg",
+          "label": "$camera.mixRg.label",
+          "description": "$camera.mixRg.description",
+          "min": -0.5,
+          "max": 0.5,
+          "step": 0.01,
+          "format": "percent",
+          "commitOn": "release",
+          "default": 0
+        },
+        {
+          "type": "slider",
+          "key": "mix-rb",
+          "label": "$camera.mixRb.label",
+          "description": "$camera.mixRb.description",
+          "min": -0.5,
+          "max": 0.5,
+          "step": 0.01,
+          "format": "percent",
+          "commitOn": "release",
+          "default": 0
+        },
+        {
+          "type": "slider",
+          "key": "mix-gr",
+          "label": "$camera.mixGr.label",
+          "description": "$camera.mixGr.description",
+          "min": -0.5,
+          "max": 0.5,
+          "step": 0.01,
+          "format": "percent",
+          "commitOn": "release",
+          "default": 0
+        },
+        {
+          "type": "slider",
+          "key": "mix-gb",
+          "label": "$camera.mixGb.label",
+          "description": "$camera.mixGb.description",
+          "min": -0.5,
+          "max": 0.5,
+          "step": 0.01,
+          "format": "percent",
+          "commitOn": "release",
+          "default": 0
+        },
+        {
+          "type": "slider",
+          "key": "mix-br",
+          "label": "$camera.mixBr.label",
+          "description": "$camera.mixBr.description",
+          "min": -0.5,
+          "max": 0.5,
+          "step": 0.01,
+          "format": "percent",
+          "commitOn": "release",
+          "default": 0
+        },
+        {
+          "type": "slider",
+          "key": "mix-bg",
+          "label": "$camera.mixBg.label",
+          "description": "$camera.mixBg.description",
+          "min": -0.5,
+          "max": 0.5,
+          "step": 0.01,
+          "format": "percent",
+          "commitOn": "release",
+          "default": 0
+        }
+      ]
+    },
+    {
+      "id": "light",
+      "title": "$camera.sections.light",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        {
+          "type": "segmented",
+          "key": "even-light",
+          "label": "$camera.evenLight.label",
+          "description": "$camera.evenLight.description",
+          "info": "$camera.evenLight.info",
+          "default": "mild",
+          "options": [
+            { "label": "$camera.evenLight.options.off", "value": "off" },
+            { "label": "$camera.evenLight.options.mild", "value": "mild" },
+            { "label": "$camera.evenLight.options.strong", "value": "strong" }
+          ],
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": "mild" }
+          ]
+        },
+        {
+          "type": "segmented",
+          "key": "flicker",
+          "label": "$camera.flicker.label",
+          "info": "$camera.flicker.info",
+          "enabledWhen": { "key": "exposure", "in": ["auto", "lock"] },
+          "disabledReason": "$camera.flicker.disabledReason",
+          "default": "auto",
+          "options": [
+            { "label": "$camera.flicker.options.auto", "value": "auto" },
+            { "label": "$camera.flicker.options.50", "value": "50" },
+            { "label": "$camera.flicker.options.60", "value": "60" },
+            { "label": "$camera.flicker.options.off", "value": "off" }
+          ],
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": "50" }
+          ]
+        },
+        {
+          "type": "slider",
+          "key": "highlights",
+          "label": "$camera.highlights.label",
+          "description": "$camera.highlights.description",
+          "info": "$camera.highlights.info",
+          "min": 0,
+          "max": 10,
+          "step": 0.1,
+          "suffix": " %",
+          "minLabel": "$camera.highlights.off",
+          "commitOn": "release",
+          "default": 0.5,
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": 1 }
+          ]
+        },
+        {
+          "type": "toggle",
+          "key": "awb-clip",
+          "label": "$camera.awbClip.label",
+          "description": "$camera.awbClip.description",
+          "info": "$camera.awbClip.info",
+          "default": true,
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": true }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "noise",
+      "title": "$camera.sections.noise",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        {
+          "type": "toggle",
+          "key": "temporal",
+          "label": "$camera.temporal.label",
+          "info": "$camera.temporal.info",
+          "default": true,
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": true }
+          ]
+        },
+        {
+          "type": "slider",
+          "key": "temporal-strength",
+          "label": "$camera.temporalStrength.label",
+          "info": "$camera.temporalStrength.info",
+          "condition": {
+            "all": [
+              { "key": "treatment", "eq": "balanced" },
+              { "key": "temporal", "eq": true }
+            ]
+          },
+          "min": 0.25,
+          "max": 2,
+          "step": 0.05,
+          "format": "percent",
+          "labels": ["$camera.temporalStrength.light", "$camera.temporalStrength.strong"],
+          "commitOn": "release",
+          "default": 1,
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": 0.57 }
+          ]
+        },
+        {
+          "type": "slider",
+          "key": "denoise",
+          "label": "$camera.denoise.label",
+          "info": "$camera.denoise.info",
+          "condition": { "key": "treatment", "eq": "balanced" },
+          "min": 0,
+          "max": 2,
+          "step": 0.05,
+          "format": "percent",
+          "minLabel": "$camera.denoise.off",
+          "commitOn": "release",
+          "default": 1,
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": 0 }
+          ]
+        },
+        {
+          "type": "dropdown",
+          "key": "reduction",
+          "label": "$camera.reduction.label",
+          "description": "$camera.reduction.description",
+          "info": "$camera.reduction.info",
+          "condition": { "key": "treatment", "eq": "balanced" },
+          "default": "auto",
+          "options": [
+            { "label": "$camera.reduction.options.auto", "value": "auto" },
+            { "label": "$camera.reduction.options.block4", "value": "block4" },
+            { "label": "$camera.reduction.options.footprint", "value": "footprint" },
+            { "label": "$camera.reduction.options.demosaic-area", "value": "demosaic-area" },
+            { "label": "$camera.reduction.options.demosaic-cubic", "value": "demosaic-cubic" }
+          ],
+          "defaultWhen": [
+            { "condition": { "key": "preset", "eq": "relief" }, "value": "block4" }
+          ]
+        },
+        {
+          "type": "segmented",
+          "key": "digital-gain",
+          "label": "$camera.digitalGain.label",
+          "description": "$camera.digitalGain.description",
+          "info": "$camera.digitalGain.info",
+          "enabledWhen": { "key": "state-digital", "in": ["yes", "unknown"] },
+          "disabledReason": "$camera.digitalGain.disabledReason",
+          "default": "sensor",
+          "options": [
+            { "label": "$camera.digitalGain.options.sensor", "value": "sensor" },
+            { "label": "$camera.digitalGain.options.unity", "value": "unity" },
+            { "label": "$camera.digitalGain.options.x2", "value": "2x" },
+            { "label": "$camera.digitalGain.options.x4", "value": "4x" }
+          ]
+        },
+        {
+          "type": "info",
+          "label": "",
+          "value": "$camera.digitalGain.clampNote",
+          "condition": { "key": "digital-gain", "in": ["2x", "4x"] }
+        }
+      ]
+    },
+    {
+      "id": "size",
+      "title": "$camera.sections.size",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        {
+          "type": "dropdown",
+          "key": "min-size",
+          "label": "$camera.minSize.label",
+          "description": "$camera.minSize.description",
+          "info": "$camera.minSize.info",
+          "default": "1280x720",
+          "options": [
+            { "label": "$camera.minSize.options.off", "value": "off" },
+            { "label": "$camera.minSize.options.720", "value": "1280x720" },
+            { "label": "$camera.minSize.options.1080", "value": "1920x1080" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "exposure",
+      "title": "$camera.sections.exposure",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        {
+          "type": "segmented",
+          "key": "exposure",
+          "label": "$camera.exposure.label",
+          "info": "$camera.exposure.info",
+          "default": "auto",
+          "options": [
+            { "label": "$camera.who.auto", "value": "auto" },
+            { "label": "$camera.who.lock", "value": "lock" },
+            { "label": "$camera.who.manual", "value": "manual" }
+          ]
+        },
+        {
+          "type": "slider",
+          "key": "exposure-us",
+          "label": "$camera.exposureUs.label",
+          "info": "$camera.exposureUs.info",
+          "condition": { "key": "exposure", "eq": "manual" },
+          "min": 1,
+          "max": 1000000,
+          "step": 1,
+          "suffix": " µs",
+          "commitOn": "release",
+          "default": 10000
+        },
+        {
+          "type": "slider",
+          "key": "gain",
+          "label": "$camera.gain.label",
+          "info": "$camera.gain.info",
+          "condition": { "key": "exposure", "eq": "manual" },
+          "min": 1,
+          "max": 64,
+          "step": 0.1,
+          "suffix": "×",
+          "commitOn": "release",
+          "default": 1
+        },
+        {
+          "type": "info",
+          "label": "",
+          "value": "$camera.gain.clampNote",
+          "condition": {
+            "all": [
+              { "key": "exposure", "eq": "manual" },
+              { "key": "state-clamp", "eq": "yes" }
+            ]
+          }
+        },
+        {
+          "type": "toggle",
+          "key": "slow-in-dark",
+          "label": "$camera.slowInDark.label",
+          "info": "$camera.slowInDark.info",
+          "enabledWhen": { "key": "exposure", "in": ["auto", "lock"] },
+          "disabledReason": "$camera.slowInDark.disabledReason",
+          "default": true
+        }
+      ]
+    },
+    {
+      "id": "whiteBalance",
+      "title": "$camera.sections.whiteBalance",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        {
+          "type": "segmented",
+          "key": "white-balance",
+          "label": "$camera.whiteBalance.label",
+          "info": "$camera.whiteBalance.info",
+          "default": "auto",
+          "options": [
+            { "label": "$camera.who.auto", "value": "auto" },
+            { "label": "$camera.who.lock", "value": "lock" },
+            { "label": "$camera.who.manual", "value": "manual" }
+          ]
+        },
+        {
+          "type": "slider",
+          "key": "kelvin",
+          "label": "$camera.kelvin.label",
+          "description": "$camera.kelvin.description",
+          "info": "$camera.kelvin.info",
+          "condition": { "key": "white-balance", "eq": "manual" },
+          "min": 2800,
+          "max": 6500,
+          "step": 100,
+          "suffix": " K",
+          "labels": ["$camera.kelvin.warm", "$camera.kelvin.daylight"],
+          "commitOn": "release",
+          "default": 5000
+        }
+      ]
+    },
+    {
+      "id": "processing",
+      "title": "$camera.sections.processing",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        {
+          "type": "dropdown",
+          "key": "treatment",
+          "label": "$camera.treatment.label",
+          "description": "$camera.treatment.description",
+          "info": "$camera.treatment.info",
+          "default": "balanced",
+          "options": [
+            { "label": "$camera.treatment.options.balanced", "value": "balanced" },
+            { "label": "$camera.treatment.options.light", "value": "light" }
+          ]
+        },
+        {
+          "type": "segmented",
+          "key": "detail",
+          "label": "$camera.detail.label",
+          "info": "$camera.detail.info",
+          "condition": { "key": "treatment", "eq": "light" },
+          "default": "auto",
+          "options": [
+            { "label": "$camera.detail.options.auto", "value": "auto" },
+            { "label": "$camera.detail.options.smooth", "value": "smooth" },
+            { "label": "$camera.detail.options.natural", "value": "natural" },
+            { "label": "$camera.detail.options.sharp", "value": "sharp" }
+          ]
+        },
+        {
+          "type": "toggle",
+          "key": "site-pattern",
+          "label": "$camera.sitePattern.label",
+          "description": "$camera.sitePattern.description",
+          "info": "$camera.sitePattern.info",
+          "condition": { "key": "treatment", "eq": "balanced" },
+          "enabledWhen": { "key": "state-quad", "in": ["yes", "unknown"] },
+          "disabledReason": "$camera.sitePattern.disabledReason",
+          "default": true
+        }
+      ]
+    }
+  ]
+}

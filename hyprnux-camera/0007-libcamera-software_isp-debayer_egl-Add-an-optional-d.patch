@@ -1,0 +1,343 @@
+From 4b6f6a34a2cb5baf1f4a82cee1449324190757d1 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@wikodit.fr>
+Date: Sun, 15 Nov 2026 17:06:11 +0100
+Subject: [PATCH 7/7] libcamera: software_isp: debayer_egl: Add an optional
+ denoise pass
+
+Reduced outputs of sensors with small pixels remain noisy, in luma and
+in colour. Add an optional spatial denoise pass, run after the debayer
+pass on the processed RGB output.
+
+The pass splits each pixel into a luma Y4 = R + 2G + B and two colour
+differences 4B - Y4 and 4R - Y4, smooths the colour differences with a
+5x5 binomial filter and the luma with a 5x5 bilateral filter, and
+converts back to RGB. Both filters read the same 25 texels, in a single
+draw.
+
+When the pass is enabled, the debayer pass renders to an intermediate
+RGBA texture of the output size, which the denoise pass reads to render
+the output buffer. Setting the LIBCAMERA_SOFTISP_DENOISE environment
+variable to 1 enables the pass. Without it, the processing is unchanged.
+
+The output matches a CPU model of the filter within one level. On the
+synthetic frames of the GPU debayer test, with 4x4 blocks, the GPU time
+of a frame changes by -0.53 ms at 1920x1080 and by +0.08 ms at
+1280x720, as the mean of four alternated rounds of 300 frames with and
+without the pass.
+---
+ src/libcamera/shaders/denoise.frag         |  76 ++++++++++++
+ src/libcamera/shaders/meson.build          |   1 +
+ src/libcamera/software_isp/debayer_egl.cpp | 127 ++++++++++++++++++++-
+ src/libcamera/software_isp/debayer_egl.h   |  12 ++
+ 4 files changed, 215 insertions(+), 1 deletion(-)
+ create mode 100644 src/libcamera/shaders/denoise.frag
+
+diff --git a/src/libcamera/shaders/denoise.frag b/src/libcamera/shaders/denoise.frag
+new file mode 100644
+index 00000000..129c8714
+--- /dev/null
++++ b/src/libcamera/shaders/denoise.frag
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * denoise.frag - Spatial denoise pass on the processed RGB output
++ *
++ * Split each pixel into a luma Y4 = R + 2G + B and two colour differences
++ * U = 4B - Y4 and V = 4R - Y4, which convert back to RGB without loss. Over
++ * the 5x5 window centred on the output pixel:
++ *
++ * - smooth the colour differences with the separable binomial filter
++ *   [1 4 6 4 1] / 16 on each axis;
++ * - smooth the luma with a bilateral filter, with a Gaussian weight of the
++ *   distance, of sigma SPATIAL_SIGMA output pixels, and a Gaussian weight of
++ *   the luma difference, of sigma RANGE_SIGMA on the scale of Y4 / 4.
++ *
++ * Both filters read the same 25 texels. Reads outside of the image repeat
++ * the border pixels, through GL_CLAMP_TO_EDGE.
++ *
++ * The filter handles R and B the same way, and needs no knowledge of the
++ * order of the colour channels in the texture.
++ */
++
++#ifdef GL_ES
++precision highp float;
++#endif
++
++/* Sigma of the distance weight of the luma, in output pixels */
++#define SPATIAL_SIGMA	1.5
++/* Sigma of the luma difference weight, on the 0.0 to 1.0 scale of a colour */
++#define RANGE_SIGMA	(3.0 / 255.0)
++
++uniform sampler2D tex_rgb;
++/* The texture size in texels */
++uniform vec2 tex_texels;
++
++/* Weight of the binomial filter [1 4 6 4 1] at offset d from the centre */
++float binomial(int d)
++{
++	return d == 0 ? 6.0 : (d == 1 || d == -1) ? 4.0 : 1.0;
++}
++
++void main(void)
++{
++	const vec3 lumaWeights = vec3(1.0, 2.0, 1.0);
++
++	vec4 centre = texture2D(tex_rgb, gl_FragCoord.xy / tex_texels);
++	float centreLuma = dot(centre.rgb, lumaWeights);
++
++	float lumaSum = 0.0;
++	float lumaWeight = 0.0;
++	/* x = U, y = V */
++	vec2 chroma = vec2(0.0);
++
++	for (int j = -2; j <= 2; j++) {
++		for (int i = -2; i <= 2; i++) {
++			vec2 offset = vec2(float(i), float(j));
++			vec3 rgb = texture2D(tex_rgb, (gl_FragCoord.xy + offset) / tex_texels).rgb;
++			float luma = dot(rgb, lumaWeights);
++			float diff = (luma - centreLuma) * 0.25;
++			float w = exp(-dot(offset, offset) / (2.0 * SPATIAL_SIGMA * SPATIAL_SIGMA) -
++				      diff * diff / (2.0 * RANGE_SIGMA * RANGE_SIGMA));
++
++			lumaSum += w * luma;
++			lumaWeight += w;
++			chroma += binomial(i) * binomial(j) * (4.0 * rgb.br - luma);
++		}
++	}
++
++	float y = lumaSum / lumaWeight;
++	chroma /= 256.0;
++
++	float r = (chroma.y + y) * 0.25;
++	float b = (chroma.x + y) * 0.25;
++	float g = (y - r - b) * 0.5;
++
++	gl_FragColor = vec4(r, g, b, centre.a);
++}
+diff --git a/src/libcamera/shaders/meson.build b/src/libcamera/shaders/meson.build
+index 91e59b1c..0ada6915 100644
+--- a/src/libcamera/shaders/meson.build
++++ b/src/libcamera/shaders/meson.build
+@@ -7,6 +7,7 @@ shader_files = files([
+     'bayer_box.frag',
+     'bayer_unpacked.frag',
+     'bayer_unpacked.vert',
++    'denoise.frag',
+     'identity.vert',
+ ])
+ 
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index b80e1b50..1efb87d1 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -376,6 +376,75 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	return getShaderVariableLocations();
+ }
+ 
++/*
++ * Compile the denoise pass, and create the intermediate texture of the output
++ * size that the debayer pass renders to when the denoise pass is enabled.
++ */
++int DebayerEGL::initDenoise()
++{
++	static const GLfloat identity[] = {
++		1, 0, 0, 0,
++		0, 1, 0, 0,
++		0, 0, 1, 0,
++		0, 0, 0, 1
++	};
++	std::vector<std::string> shaderEnv;
++	GLuint vertexShaderId = 0;
++	GLuint fragmentShaderId = 0;
++	GLenum err;
++
++	egl_.pushEnv(shaderEnv, "#version 100");
++
++	if (egl_.compileVertexShader(vertexShaderId, identity_vert, shaderEnv)) {
++		LOG(Debayer, Error) << "Compile denoise vertex shader fail";
++		return -ENODEV;
++	}
++	utils::scope_exit vShaderGuard([&] { glDeleteShader(vertexShaderId); });
++
++	if (egl_.compileFragmentShader(fragmentShaderId, denoise_frag, shaderEnv)) {
++		LOG(Debayer, Error) << "Compile denoise fragment shader fail";
++		return -ENODEV;
++	}
++	utils::scope_exit fShaderGuard([&] { glDeleteShader(fragmentShaderId); });
++
++	if (egl_.linkProgram(denoiseProgramId_, vertexShaderId, fragmentShaderId)) {
++		LOG(Debayer, Error) << "Linking denoise program fail";
++		denoiseProgramId_ = 0;
++		return -ENODEV;
++	}
++
++	denoiseImage_ = std::make_unique<eGLImage>(GL_RGBA, outputSize_.width,
++						   outputSize_.height,
++						   outputSize_.width * 4,
++						   GL_TEXTURE2, 2);
++	egl_.createTexture2D(*denoiseImage_, nullptr);
++	if (egl_.attachTextureToFBO(*denoiseImage_))
++		return -ENODEV;
++
++	denoiseAttributeVertex_ = glGetAttribLocation(denoiseProgramId_, "vertexIn");
++
++	/* The uniforms keep their values from one frame to the next */
++	egl_.useProgram(denoiseProgramId_);
++	glUniform1i(glGetUniformLocation(denoiseProgramId_, "tex_rgb"),
++		    denoiseImage_->texture_unit_uniform_id_);
++	glUniform2f(glGetUniformLocation(denoiseProgramId_, "tex_texels"),
++		    static_cast<GLfloat>(outputSize_.width),
++		    static_cast<GLfloat>(outputSize_.height));
++	glUniformMatrix4fv(glGetUniformLocation(denoiseProgramId_, "proj_matrix"),
++			   1, GL_FALSE, identity);
++
++	/* The debayer pass sets its variables on the current program */
++	egl_.useProgram(programId_);
++
++	err = glGetError();
++	if (err != GL_NO_ERROR) {
++		LOG(Debayer, Error) << "Denoise pass setup error " << err;
++		return -ENODEV;
++	}
++
++	return 0;
++}
++
+ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 			  const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+ 			  [[maybe_unused]] bool ccmEnabled)
+@@ -473,6 +542,15 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	 */
+ 	stats_->setWindow(window_);
+ 
++	/*
++	 * The spatial denoise pass of the output is enabled by setting the
++	 * LIBCAMERA_SOFTISP_DENOISE environment variable to 1.
++	 */
++	const char *denoise = utils::secure_getenv("LIBCAMERA_SOFTISP_DENOISE");
++	denoise_ = denoise && std::string(denoise) == "1";
++	if (denoise_)
++		LOG(Debayer, Info) << "Spatial denoise pass enabled";
++
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;
+ 
+@@ -756,13 +834,26 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	if (!eglImageOut)
+ 		return -ENOMEM;
+ 
+-	egl_.attachTextureToFBO(*eglImageOut);
++	/*
++	 * With the denoise pass, the debayer pass renders to the intermediate
++	 * texture, with its own program, as the denoise pass of the previous
++	 * frame left its program current.
++	 */
++	if (denoise_) {
++		egl_.useProgram(programId_);
++		egl_.attachTextureToFBO(*denoiseImage_);
++	} else {
++		egl_.attachTextureToFBO(*eglImageOut);
++	}
+ 	setShaderVariableValues(*eglImageIn, params);
+ 
+ 	glViewport(0, 0, width_, height_);
+ 	glClear(GL_COLOR_BUFFER_BIT);
+ 	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
+ 
++	if (denoise_)
++		denoiseGPU(*eglImageOut);
++
+ 	GLenum err = glGetError();
+ 	if (err != GL_NO_ERROR) {
+ 		LOG(eGL, Error) << "Drawing scene fail " << err;
+@@ -774,6 +865,31 @@ int DebayerEGL::debayerGPU(FrameBuffer *input, FrameBuffer *output, const Debaye
+ 	return 0;
+ }
+ 
++/*
++ * Render the output from the intermediate texture that the debayer pass
++ * rendered to, through the denoise pass.
++ */
++void DebayerEGL::denoiseGPU(eGLImage &eglImageOut)
++{
++	static const GLfloat vcoordinates[4][2] = {
++		{ -1.0f, -1.0f },
++		{ -1.0f, +1.0f },
++		{ +1.0f, +1.0f },
++		{ +1.0f, -1.0f },
++	};
++
++	egl_.attachTextureToFBO(eglImageOut);
++	egl_.useProgram(denoiseProgramId_);
++	egl_.activateBindTexture(*denoiseImage_);
++
++	glEnableVertexAttribArray(denoiseAttributeVertex_);
++	glVertexAttribPointer(denoiseAttributeVertex_, 2, GL_FLOAT, GL_TRUE,
++			      2 * sizeof(GLfloat), vcoordinates);
++
++	glViewport(0, 0, outputSize_.width, outputSize_.height);
++	glDrawArrays(GL_TRIANGLE_FAN, 0, DEBAYER_OPENGL_COORDS);
++}
++
+ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params)
+ {
+ 	bench_.startFrame();
+@@ -840,6 +956,9 @@ int DebayerEGL::start()
+ 	if (initBayerShaders(inputPixelFormat_, outputPixelFormat_))
+ 		return -EINVAL;
+ 
++	if (denoise_ && initDenoise())
++		return -EINVAL;
++
+ 	return 0;
+ }
+ 
+@@ -850,6 +969,12 @@ void DebayerEGL::stop()
+ 
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
++
++	denoiseImage_.reset();
++	if (denoiseProgramId_) {
++		glDeleteProgram(denoiseProgramId_);
++		denoiseProgramId_ = 0;
++	}
+ }
+ 
+ SizeRange DebayerEGL::sizes(PixelFormat inputFormat, const Size &inputSize)
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index fb60df36..37713b6e 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -65,9 +65,11 @@ private:
+ 	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
+ 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
+ 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
++	int initDenoise();
+ 	int getShaderVariableLocations();
+ 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+ 	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
++	void denoiseGPU(eGLImage &eglImageOut);
+ 
+ 	eGLImage *getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer);
+ 	eGLImage *getCachedOutputFrameBuffer(FrameBuffer *output);
+@@ -107,6 +109,16 @@ private:
+ 	 */
+ 	unsigned int boxBlock_ = 0;
+ 
++	/*
++	 * Optional spatial denoise pass: the debayer pass renders to an
++	 * intermediate texture, that the denoise pass reads to render the
++	 * output
++	 */
++	bool denoise_ = false;
++	GLuint denoiseProgramId_ = 0;
++	GLint denoiseAttributeVertex_ = -1;
++	std::unique_ptr<eGLImage> denoiseImage_;
++
+ 	GLint textureUniformBayerDataIn_;
+ 
+ 	/* Per-frame AWB gains */
+-- 
+2.56.1
+

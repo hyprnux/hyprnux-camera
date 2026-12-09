@@ -1,0 +1,23 @@
+# The Intel IPU6 input system (ISYS) as the capture crate walks it. Sources:
+# docs/design/camera-rust-stack.md, "Hardware and platform facts".
+schema: hyprnux-camera-platform/1
+# PCI 8086:7d19 [measured].
+platform: {name: ipu6, pci: {vendor: "8086", device: "7d19"}}
+# Six CSI2 receivers named "Intel IPU6 CSI2 <port>" [measured]; the colour
+# sensor is on port 4 [said].
+csi2: {pattern: "Intel IPU6 CSI2 {n}"}
+# FIXTURE until the media graph is read on the machine: the capture nodes'
+# name pattern and which CSI2 source pad feeds ours.
+capture: {pattern: "Intel IPU6 ISYS Capture {n}", csi2_source_pad: 1}
+# Raw buffers per stream: 4, configurable 3..6 [design decision 2].
+raw_buffers: 4
+# The other IPU6 devices the mainline intel-ipu6 driver binds, read from
+# the local module with `modinfo intel-ipu6 | grep '^alias'` (kernel
+# 7.3.4-arch1-2): 8086:7d19 above, then a75d, 462e, 465d, 4e19 and 9a19.
+# They share the ISYS entity names. IPU7 (intel-ipu7) stays out.
+also_pci:
+  - {vendor: "8086", device: "a75d"}
+  - {vendor: "8086", device: "462e"}
+  - {vendor: "8086", device: "465d"}
+  - {vendor: "8086", device: "4e19"}
+  - {vendor: "8086", device: "9a19"}

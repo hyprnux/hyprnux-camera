@@ -1,0 +1,757 @@
+From 0742b8094c1d02115ab95c785c386cb8421ad869 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@wikodit.fr>
+Date: Sun, 15 Nov 2026 16:08:05 +0100
+Subject: [PATCH 6/7] test: software_isp: Check the read area and the
+ statistics window
+
+Add a scene of coloured marks, one at the centre of the sensor and the
+others at unequal distances around it. Check at each size that every
+mark is found with its colour, at the position that the centred origin
+gives, in the right order, and that the centre mark lands at the centre
+of the output.
+
+Check the statistics that DebayerEGL configures against a model over the
+area that the output reads, and time them with --stats-bench.
+
+Pass the plane of the test buffers as a span: GCC 16 reports a false
+-Wfree-nonheap-object on a vector of one plane at -O2.
+---
+ test/software_isp/softisp_gpu_debayer.cpp | 490 +++++++++++++++++++++-
+ 1 file changed, 472 insertions(+), 18 deletions(-)
+
+diff --git a/test/software_isp/softisp_gpu_debayer.cpp b/test/software_isp/softisp_gpu_debayer.cpp
+index 35dd5825..22dbacbb 100644
+--- a/test/software_isp/softisp_gpu_debayer.cpp
++++ b/test/software_isp/softisp_gpu_debayer.cpp
+@@ -10,7 +10,7 @@
+  * Usage: softisp-gpu-debayer [--out DIR] [--ref DIR] [--check] [--gles2]
+  *                            [--formats LIST] [--sizes LIST]
+  *                            [--bench FRAMES] [--warmup N]
+- *                            [--reduction MODE]
++ *                            [--reduction MODE] [--stats-bench FRAMES]
+  *
+  * Every output size processes every scene once and prints statistics of the
+  * flat scenes: the temporal noise, from two frames of the same scene with
+@@ -36,6 +36,20 @@
+  * "even-nearest" otherwise. The even block modes are checked against a CPU
+  * model of the even block average, the footprint mode against the footprint
+  * average model.
++ *
++ * Every output reads the area of its aspect ratio at the centre of the
++ * sensor, its origin rounded to a multiple of 4 sensor pixels. The marks
++ * scene holds five squares of different colours: one at the centre of the
++ * sensor, and others at unequal distances on the left, on the right, above
++ * and below. Each size checks that every mark is found with its colour, at
++ * the position given by the origin, within one output pixel, in the right
++ * order, and that the centre mark is at the centre of the output.
++ *
++ * Each size also checks the statistics window: the statistics of the texture
++ * scene, computed by SwStatsCpu with the window that DebayerEGL sets, must
++ * equal a CPU model of the statistics over the area that the output reads.
++ * --stats-bench FRAMES times FRAMES statistics passes on a frame in memory,
++ * after N warm-up passes.
+  */
+ 
+ #include <algorithm>
+@@ -56,6 +70,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <string>
++#include <sys/mman.h>
+ #include <time.h>
+ #include <tuple>
+ #include <unistd.h>
+@@ -70,8 +85,10 @@
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/framebuffer.h"
++#include "libcamera/internal/mapped_framebuffer.h"
+ #include "libcamera/internal/software_isp/benchmark.h"
+ #include "libcamera/internal/software_isp/debayer_params.h"
++#include "libcamera/internal/software_isp/swisp_stats.h"
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
+ #include "debayer_egl.h"
+@@ -141,6 +158,21 @@ std::optional<unsigned int> reductionBlock(const std::string &reduction, float s
+ 	return std::nullopt;
+ }
+ 
++/*
++ * Origin, on one axis, of the area of length sensor pixels that an output
++ * reads at the centre of size sensor pixels, as cropOrigin() in
++ * debayer_egl.cpp: the centred origin rounded to the nearest multiple of 4,
++ * ties down, and kept inside the image.
++ */
++unsigned int cropOrigin(unsigned int size, float length)
++{
++	float margin = std::max(0.0f, static_cast<float>(size) - length);
++	float origin = 4.0f * std::ceil(margin / 8.0f - 0.5f);
++
++	origin = std::min(origin, 4.0f * std::floor(margin / 4.0f));
++	return static_cast<unsigned int>(std::max(origin, 0.0f));
++}
++
+ /*
+  * Flat scene, in 10-bit DN, from the raw frames of the camera at exposure
+  * 4992 and analogue gain 1984: channel means, black level and temporal noise.
+@@ -164,6 +196,7 @@ enum class SceneKind {
+ 	Flat,		/* Flat levels, Gr/Gb imbalance, 4x4 pattern, noise */
+ 	Uniform,	/* Flat levels, Gr/Gb imbalance, noise */
+ 	Texture,	/* Gradients, bands, checkers and fine detail */
++	Marks,		/* Coloured squares on a grey background */
+ };
+ 
+ struct SceneSpec {
+@@ -173,12 +206,39 @@ struct SceneSpec {
+ };
+ 
+ /* The first scene is the one timed by --bench. */
+-const std::array<SceneSpec, 5> kScenes = { {
++const std::array<SceneSpec, 6> kScenes = { {
+ 	{ "plat-a", SceneKind::Flat, 1 },
+ 	{ "plat-b", SceneKind::Flat, 2 },
+ 	{ "uni-a", SceneKind::Uniform, 3 },
+ 	{ "uni-b", SceneKind::Uniform, 4 },
+ 	{ "texture", SceneKind::Texture, 0 },
++	{ "marks", SceneKind::Marks, 0 },
++} };
++
++/*
++ * Marks of the marks scene: squares of kMarkSide sensor pixels centred on
++ * (x, y), with raw levels of R, G and B, in 10-bit DN. The marks off the
++ * centre lie at unequal distances from it, and have colours of their own, so
++ * that a shift, a mirror or a flip moves them away from their places.
++ */
++struct MarkSpec {
++	const char *name;
++	unsigned int x;
++	unsigned int y;
++	std::array<uint16_t, 3> level;
++};
++
++constexpr unsigned int kMarkSide = 96;
++constexpr uint16_t kMarkBackground = 200;
++constexpr uint16_t kMarkHigh = 900;
++constexpr uint16_t kMarkLow = 100;
++
++constexpr std::array<MarkSpec, 5> kMarks = { {
++	{ "centre (white)", kWidth / 2, kHeight / 2, { kMarkHigh, kMarkHigh, kMarkHigh } },
++	{ "left (red)", 700, kHeight / 2, { kMarkHigh, kMarkLow, kMarkLow } },
++	{ "right (green)", 3200, kHeight / 2, { kMarkLow, kMarkHigh, kMarkLow } },
++	{ "top (blue)", kWidth / 2, 300, { kMarkLow, kMarkLow, kMarkHigh } },
++	{ "bottom (yellow)", kWidth / 2, 1900, { kMarkHigh, kMarkHigh, kMarkLow } },
+ } };
+ 
+ struct FormatSpec {
+@@ -221,6 +281,11 @@ struct Geometry {
+ 	/* As computed by DebayerEGL */
+ 	float scale;
+ 	float step;
++	/* Origin of the area that the output reads, in sensor pixels */
++	unsigned int originX;
++	unsigned int originY;
++	/* The area that the output reads, in whole sensor pixels */
++	Rectangle read;
+ };
+ 
+ using Image = std::vector<uint8_t>;
+@@ -305,6 +370,22 @@ std::vector<uint16_t> makeScene(const SceneSpec &spec)
+ 				continue;
+ 			}
+ 
++			if (spec.kind == SceneKind::Marks) {
++				/* GRBG: red on even lines and odd columns, blue on odd lines and even columns. */
++				unsigned int channel = !(y & 1) && (x & 1) ? 0
++						     : (y & 1) && !(x & 1) ? 2 : 1;
++				uint16_t v = kMarkBackground;
++
++				for (const MarkSpec &mark : kMarks) {
++					if (x + kMarkSide / 2 >= mark.x && x < mark.x + kMarkSide / 2 &&
++					    y + kMarkSide / 2 >= mark.y && y < mark.y + kMarkSide / 2)
++						v = mark.level[channel];
++				}
++
++				pixels[y * kWidth + x] = v;
++				continue;
++			}
++
+ 			bool redLine = !(y & 1);
+ 			bool evenColumn = !(x & 1);
+ 			double level = redLine ? (evenColumn ? kFlatGr : kFlatR)
+@@ -339,6 +420,16 @@ DebayerParams sceneParams(SceneKind kind)
+ 		return params;
+ 	}
+ 
++	if (kind == SceneKind::Marks) {
++		/* The raw levels are the colours. */
++		params.gains = RGB<float>({ 1.0f, 1.0f, 1.0f });
++		params.combinedMatrix = Matrix<float, 3, 3>({ 1.0f, 0.0f, 0.0f,
++							      0.0f, 1.0f, 0.0f,
++							      0.0f, 0.0f, 1.0f });
++		params.contrastExp = 1.0f;
++		return params;
++	}
++
+ 	/* White balance on the flat scene, identity colour matrix */
+ 	double green = (kFlatGr + kFlatGb) / 2 - kFlatBlack;
+ 	params.gains = RGB<float>({ static_cast<float>(green / (kFlatR - kFlatBlack)),
+@@ -390,6 +481,7 @@ struct Options {
+ 	bool gles2 = false;
+ 	unsigned int bench = 0;
+ 	unsigned int warmup = 30;
++	unsigned int statsBench = 0;
+ };
+ 
+ std::vector<std::string> splitList(const std::string &list)
+@@ -439,6 +531,8 @@ bool parseOptions(int argc, char **argv, Options &opts)
+ 			opts.warmup = std::stoul(value);
+ 		else if (arg == "--reduction")
+ 			opts.reduction = value;
++		else if (arg == "--stats-bench")
++			opts.statsBench = std::stoul(value);
+ 		else {
+ 			std::cerr << "Unknown option " << arg << std::endl;
+ 			return false;
+@@ -518,12 +612,15 @@ std::unique_ptr<GbmBuffer> createBuffer(gbm_device *gbm, uint32_t format,
+ 	plane.fd = SharedFD(std::move(fd));
+ 	plane.offset = 0;
+ 	plane.length = stride * height;
+-	std::vector<FrameBuffer::Plane> planes{ plane };
+ 
+ 	buffer->width = width;
+ 	buffer->height = height;
+ 	buffer->stride = stride;
+-	buffer->fb = std::make_unique<FrameBuffer>(planes);
++	/*
++	 * A span over the plane rather than a vector of one plane: GCC 16
++	 * reports a false -Wfree-nonheap-object on the vector at -O2.
++	 */
++	buffer->fb = std::make_unique<FrameBuffer>(Span<const FrameBuffer::Plane>(&plane, 1));
+ 
+ 	return buffer;
+ }
+@@ -618,11 +715,11 @@ void boxModel(const std::vector<uint16_t> &pixels, const Geometry &g,
+ 	const double step = g.step;
+ 
+ 	for (unsigned int oy = 0; oy < g.out.height; oy++) {
+-		const double top = oy * step;
++		const double top = oy * step + g.originY;
+ 		const double bottom = top + step;
+ 
+ 		for (unsigned int ox = 0; ox < g.out.width; ox++) {
+-			const double left = ox * step;
++			const double left = ox * step + g.originX;
+ 			const double right = left + step;
+ 			std::array<double, 4> sums = {};
+ 			std::array<double, 4> weights = {};
+@@ -660,10 +757,10 @@ void boxModel(const std::vector<uint16_t> &pixels, const Geometry &g,
+  * the image. Single precision, as in bayer_box.frag.
+  */
+ unsigned int evenBlockCorner(unsigned int out, float step, unsigned int side,
+-			     unsigned int size)
++			     unsigned int size, unsigned int origin)
+ {
+ 	const float s = static_cast<float>(side);
+-	float centre = (static_cast<float>(out) + 0.5f) * step;
++	float centre = (static_cast<float>(out) + 0.5f) * step + static_cast<float>(origin);
+ 	float corner = 2.0f * std::floor((centre - 0.5f * s) * 0.5f + 0.5f);
+ 	float last = 2.0f * std::floor((static_cast<float>(size) - s) * 0.5f);
+ 
+@@ -681,10 +778,10 @@ void evenBlockModel(const std::vector<uint16_t> &pixels, const Geometry &g,
+ 	const double count = side * side / 4.0;
+ 
+ 	for (unsigned int oy = 0; oy < g.out.height; oy++) {
+-		const unsigned int y0 = evenBlockCorner(oy, g.step, side, kHeight);
++		const unsigned int y0 = evenBlockCorner(oy, g.step, side, kHeight, g.originY);
+ 
+ 		for (unsigned int ox = 0; ox < g.out.width; ox++) {
+-			const unsigned int x0 = evenBlockCorner(ox, g.step, side, kWidth);
++			const unsigned int x0 = evenBlockCorner(ox, g.step, side, kWidth, g.originX);
+ 			std::array<double, 4> sums = {};
+ 
+ 			for (unsigned int j = 0; j < side; j++) {
+@@ -733,7 +830,7 @@ void malvarModel(const std::vector<uint16_t> &pixels, const FormatSpec &format,
+ 	};
+ 
+ 	for (unsigned int oy = 0; oy < g.out.height; oy++) {
+-		const double ty = (oy + 0.5) / (scale * kHeight);
++		const double ty = (oy + 0.5 + g.originY * scale) / (scale * kHeight);
+ 		const double cy = ty;
+ 		std::array<double, 4> ys;
+ 
+@@ -749,7 +846,7 @@ void malvarModel(const std::vector<uint16_t> &pixels, const FormatSpec &format,
+ 			static_cast<unsigned int>(std::floor(ty * kHeight + kFirstRedY)) & 1;
+ 
+ 		for (unsigned int ox = 0; ox < g.out.width; ox++) {
+-			const double tx = (ox + 0.5) / (scale * kWidth);
++			const double tx = (ox + 0.5 + g.originX * scale) / (scale * kWidth);
+ 			const double cx = tx * strideFactor;
+ 			std::array<double, 4> xs;
+ 
+@@ -814,7 +911,7 @@ void bilinearPackedModel(const std::vector<uint8_t> &bytes, const FormatSpec &fo
+ 	};
+ 
+ 	for (unsigned int oy = 0; oy < g.out.height; oy++) {
+-		const double py = std::floor((oy + 0.5) / (scale * kHeight) * kHeight);
++		const double py = std::floor((oy + 0.5 + g.originY * scale) / (scale * kHeight) * kHeight);
+ 		const double cy = (py + centre) * stepY;
+ 		double above = cy - stepY;
+ 		double below = cy + stepY;
+@@ -827,7 +924,7 @@ void bilinearPackedModel(const std::vector<uint8_t> &bytes, const FormatSpec &fo
+ 		const bool evenRow = !((static_cast<unsigned int>(py) + kFirstRedY) & 1);
+ 
+ 		for (unsigned int ox = 0; ox < g.out.width; ox++) {
+-			const double px = std::floor((ox + 0.5) / (scale * kWidth) * kWidth);
++			const double px = std::floor((ox + 0.5 + g.originX * scale) / (scale * kWidth) * kWidth);
+ 			double bytesX = 1.25 * px + 0.02;
+ 			const double fractX = bytesX - std::floor(bytesX);
+ 			bytesX = std::floor(bytesX);
+@@ -1116,9 +1213,9 @@ FlatStats flatStats(const Image &a, const Image &b, const Geometry &g)
+ 	/* Bayer position of the sensor pixel that a single sample reads */
+ 	std::vector<unsigned int> phaseX(w), phaseY(h);
+ 	for (unsigned int x = 0; x < w; x++)
+-		phaseX[x] = static_cast<unsigned int>(std::floor((x + 0.5) / scale)) % 4;
++		phaseX[x] = static_cast<unsigned int>(std::floor((x + 0.5) / scale + g.originX)) % 4;
+ 	for (unsigned int y = 0; y < h; y++)
+-		phaseY[y] = static_cast<unsigned int>(std::floor((y + 0.5) / scale)) % 4;
++		phaseY[y] = static_cast<unsigned int>(std::floor((y + 0.5) / scale + g.originY)) % 4;
+ 
+ 	for (unsigned int y = 2; y < h - 2; y++) {
+ 		for (unsigned int x = 2; x < w - 2; x++) {
+@@ -1262,6 +1359,208 @@ bool checkBorders(const std::string &prefix, const Image &ref, const Image &own,
+ 	return ok;
+ }
+ 
++/* -----------------------------------------------------------------------------
++ * Marks
++ */
++
++/* Index of the mark whose colour an output pixel has, or -1 */
++int markOf(const uint8_t *pixel)
++{
++	/* XRGB8888 is stored as B, G, R, X. */
++	const std::array<int, 3> rgb = { pixel[2], pixel[1], pixel[0] };
++
++	for (unsigned int k = 0; k < kMarks.size(); k++) {
++		bool match = true;
++
++		for (unsigned int c = 0; c < 3; c++) {
++			if (kMarks[k].level[c] == kMarkHigh)
++				match &= rgb[c] > 170;
++			else
++				match &= rgb[c] < 80;
++		}
++
++		if (match)
++			return k;
++	}
++
++	return -1;
++}
++
++/*
++ * Find each mark by its colour, and check its position against the origin of
++ * the area that the output reads. Positions are in output pixels, from the
++ * top-left corner of the output, pixel centres at half-integers.
++ */
++int checkMarks(const std::string &prefix, const Image &image, const Geometry &g)
++{
++	const unsigned int w = g.out.width;
++	const unsigned int h = g.out.height;
++	std::array<uint64_t, kMarks.size()> count = {};
++	std::array<double, kMarks.size()> sumX = {}, sumY = {};
++	std::array<Rgb, kMarks.size()> sumRgb = {};
++	std::array<double, kMarks.size()> posX = {}, posY = {};
++	int failures = 0;
++
++	for (unsigned int y = 0; y < h; y++) {
++		for (unsigned int x = 0; x < w; x++) {
++			const uint8_t *pixel = image.data() + (y * w + x) * 4;
++			int k = markOf(pixel);
++			if (k < 0)
++				continue;
++
++			count[k]++;
++			sumX[k] += x + 0.5;
++			sumY[k] += y + 0.5;
++			for (unsigned int c = 0; c < 3; c++)
++				sumRgb[k][c] += pixel[2 - c];
++		}
++	}
++
++	const double area = (kMarkSide / g.step) * (kMarkSide / g.step);
++
++	std::cout << std::fixed << std::setprecision(2);
++	for (unsigned int k = 0; k < kMarks.size(); k++) {
++		const MarkSpec &mark = kMarks[k];
++		const double expectedX = (mark.x - static_cast<double>(g.originX)) / g.step;
++		const double expectedY = (mark.y - static_cast<double>(g.originY)) / g.step;
++		bool found = count[k] >= area / 4;
++
++		std::cout << (found ? "" : "FAIL ") << "mark " << prefix << " " << mark.name
++			  << ": " << count[k] << " pixels (" << area << " expected)";
++		if (!found) {
++			std::cout << ", missing; expected at " << expectedX << ","
++				  << expectedY << std::endl;
++			failures++;
++			posX[k] = posY[k] = -1e9;
++			continue;
++		}
++
++		posX[k] = sumX[k] / count[k];
++		posY[k] = sumY[k] / count[k];
++		double dx = posX[k] - expectedX;
++		double dy = posY[k] - expectedY;
++		bool placed = std::abs(dx) <= 1.0 && std::abs(dy) <= 1.0;
++
++		std::cout << " at " << posX[k] << "," << posY[k] << ", expected "
++			  << expectedX << "," << expectedY << " (" << std::showpos << dx
++			  << "," << dy << std::noshowpos << "), mean RGB "
++			  << sumRgb[k][0] / count[k] << " " << sumRgb[k][1] / count[k]
++			  << " " << sumRgb[k][2] / count[k] << std::endl;
++		if (!placed) {
++			std::cout << "FAIL mark " << prefix << " " << mark.name
++				  << ": more than 1 pixel from its expected position"
++				  << std::endl;
++			failures++;
++		}
++	}
++
++	/* Marks 0 to 4: centre, left, right, top, bottom */
++	bool ordered = posX[1] < posX[0] && posX[0] < posX[2] &&
++		       posY[3] < posY[0] && posY[0] < posY[4];
++	std::cout << (ordered ? "PASS " : "FAIL ") << "marks " << prefix
++		  << ": left < centre < right and top < centre < bottom" << std::endl;
++	failures += !ordered;
++
++	/*
++	 * The origin is a multiple of 4: the centre mark may lie up to 2
++	 * sensor pixels from the centre of the output.
++	 */
++	const double tolerance = std::max(1.0, 2.0 / g.step);
++	const double cx = posX[0] - w / 2.0;
++	const double cy = posY[0] - h / 2.0;
++	bool centred = std::abs(cx) <= tolerance && std::abs(cy) <= tolerance;
++	std::cout << (centred ? "PASS " : "FAIL ") << "centre " << prefix
++		  << ": centre mark at " << std::showpos << cx << "," << cy
++		  << std::noshowpos << " output pixels from the centre of the output"
++		  << " (tolerance " << tolerance << "); origin " << g.originX << ","
++		  << g.originY << ", read area " << g.out.width * g.step << "x"
++		  << g.out.height * g.step << std::endl;
++	failures += !centred;
++	std::cout.copyfmt(std::ios(nullptr));
++
++	return failures;
++}
++
++/* -----------------------------------------------------------------------------
++ * Statistics
++ */
++
++struct Stats {
++	std::array<uint64_t, 3> sum = {};
++	std::array<uint32_t, SwIspStats::kYHistogramSize> histogram = {};
++	uint64_t samples = 0;
++
++	bool operator==(const Stats &other) const
++	{
++		return sum == other.sum && histogram == other.histogram;
++	}
++};
++
++/* The window as SwStatsCpu::setWindow() aligns it, for SGRBG10 */
++Rectangle alignWindow(Rectangle window, bool packed)
++{
++	const unsigned int width = packed ? 4 : 2;
++
++	window.x &= ~(width - 1);
++	window.y &= ~1;
++	window.width &= ~(width - 1);
++	window.height &= ~1u;
++
++	return window;
++}
++
++/*
++ * The statistics of SwStatsCpu on an SGRBG10 frame: one 2x2 block out of two
++ * on the lines kept, the lines 0 and 1 of every 4 lines of the window. The
++ * packed format reads the 8 most significant bits only.
++ */
++Stats statsModel(const std::vector<uint16_t> &pixels, bool packed, const Rectangle &window)
++{
++	const unsigned int div = packed ? 1 : 4;
++	const unsigned int shift = packed ? 0 : 2;
++	Stats stats;
++
++	auto value = [&](unsigned int x, unsigned int y) {
++		unsigned int v = pixels[y * kWidth + x];
++		return packed ? v >> 2 : v;
++	};
++
++	for (unsigned int y = 0; y < window.height; y += 2) {
++		if (y & 2)
++			continue;
++
++		/* GRBG: G R on the first line, B G on the second one */
++		const unsigned int y0 = window.y + y;
++		for (unsigned int x = 0; x < window.width; x += 4) {
++			const unsigned int x0 = window.x + x;
++			unsigned int b = value(x0, y0 + 1);
++			unsigned int g = (value(x0 + 1, y0 + 1) + value(x0, y0)) / 2;
++			unsigned int r = value(x0 + 1, y0);
++
++			stats.sum[0] += r;
++			stats.sum[1] += g;
++			stats.sum[2] += b;
++
++			uint64_t yVal = r * 77 + g * 150 + b * 29;
++			stats.histogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * div)]++;
++			stats.samples++;
++		}
++	}
++
++	for (uint64_t &s : stats.sum)
++		s >>= shift;
++
++	return stats;
++}
++
++std::string describeWindow(const Rectangle &window)
++{
++	std::ostringstream ss;
++	ss << "(" << window.x << "," << window.y << ")/" << window.width << "x"
++	   << window.height;
++	return ss.str();
++}
++
+ /* -----------------------------------------------------------------------------
+  * Runner
+  */
+@@ -1288,6 +1587,8 @@ public:
+ 		std::map<std::string, Image> &images);
+ 	int bench(const Geometry &g, const Job &job, unsigned int warmup,
+ 		  unsigned int frames);
++	int stats(const Geometry &g, const Job &job, unsigned int warmup,
++		  unsigned int frames);
+ 
+ private:
+ 	std::unique_ptr<DebayerEGL> start(const Geometry &g,
+@@ -1303,6 +1604,8 @@ private:
+ 
+ 	StreamConfiguration inputCfg_;
+ 	std::unique_ptr<GbmBuffer> input_;
++	/* The statistics of the last DebayerEGL started, which owns them */
++	SwStatsCpu *stats_ = nullptr;
+ 
+ 	static bool glInfoPrinted_;
+ };
+@@ -1346,6 +1649,15 @@ std::optional<Geometry> Runner::geometry(const SizeSpec &spec)
+ 			   static_cast<float>(g.out.height) / g.native.height);
+ 	g.step = 1.0f / g.scale;
+ 
++	/* The same computation as DebayerEGL::configure() */
++	const float readWidth = g.out.width * g.step;
++	const float readHeight = g.out.height * g.step;
++	g.originX = cropOrigin(kWidth, readWidth);
++	g.originY = cropOrigin(kHeight, readHeight);
++	g.read = Rectangle(g.originX, g.originY,
++			   std::min(kWidth - g.originX, static_cast<unsigned int>(readWidth)),
++			   std::min(kHeight - g.originY, static_cast<unsigned int>(readHeight)));
++
+ 	return g;
+ }
+ 
+@@ -1375,6 +1687,7 @@ std::unique_ptr<DebayerEGL> Runner::start(const Geometry &g,
+ 	auto stats = std::make_unique<SwStatsCpu>(cm_);
+ 	if (!stats->isValid())
+ 		return nullptr;
++	stats_ = stats.get();
+ 
+ 	auto debayer = std::make_unique<DebayerEGL>(std::move(stats), cm_);
+ 	if (!benchmarkReplaced) {
+@@ -1577,6 +1890,118 @@ int Runner::bench(const Geometry &g, const Job &job, unsigned int warmup,
+ 	return 0;
+ }
+ 
++/*
++ * Run the statistics of a configured DebayerEGL on a frame in memory, check
++ * them against the model of the area that the output reads, and time
++ * frames statistics passes after warmup ones. Returns the number of failures,
++ * or a negative error code.
++ */
++int Runner::stats(const Geometry &g, const Job &job, unsigned int warmup,
++		  unsigned int frames)
++{
++	const std::string prefix = std::string(format_.name) + " " + g.name;
++	std::unique_ptr<GbmBuffer> output;
++	auto debayer = start(g, output);
++	if (!debayer)
++		return -ENODEV;
++
++	/* The frame in ordinary memory, as a V4L2 capture buffer would be */
++	const size_t size = job.data->size();
++	int fd = memfd_create("softisp-gpu-debayer", MFD_CLOEXEC);
++	if (fd < 0 || ftruncate(fd, size) < 0 ||
++	    pwrite(fd, job.data->data(), size, 0) != static_cast<ssize_t>(size)) {
++		std::cerr << "cannot create the frame in memory" << std::endl;
++		if (fd >= 0)
++			close(fd);
++		debayer->stop();
++		return -ENOMEM;
++	}
++
++	FrameBuffer::Plane plane;
++	plane.fd = SharedFD(std::move(fd));
++	plane.offset = 0;
++	plane.length = size;
++	FrameBuffer frame(Span<const FrameBuffer::Plane>(&plane, 1));
++
++	MappedFrameBuffer mapped(&frame, MappedFrameBuffer::MapFlag::Read);
++	if (!mapped.isValid()) {
++		std::cerr << "cannot map the frame in memory" << std::endl;
++		debayer->stop();
++		return -ENOMEM;
++	}
++
++	/* Frame 0: the statistics run on every kStatPerNumFrames-th frame. */
++	stats_->processFrame(0, 0, mapped);
++
++	const SharedFD &statsFd = stats_->getStatsFD();
++	void *mem = mmap(nullptr, sizeof(SwIspStats), PROT_READ, MAP_SHARED,
++			 statsFd.get(), 0);
++	if (mem == MAP_FAILED) {
++		std::cerr << "cannot map the statistics" << std::endl;
++		debayer->stop();
++		return -ENOMEM;
++	}
++
++	const SwIspStats *shared = static_cast<const SwIspStats *>(mem);
++	Stats own;
++	own.sum = { shared->sum_.r(), shared->sum_.g(), shared->sum_.b() };
++	own.histogram = shared->yHistogram;
++	bool valid = shared->valid;
++	munmap(mem, sizeof(SwIspStats));
++
++	/* The area that the output reads, and the top-left corner of libcamera 0.7.2 */
++	const Rectangle centred = alignWindow(g.read, format_.packed);
++	const Rectangle topLeft = alignWindow(Rectangle(g.out), format_.packed);
++	const Stats expected = statsModel(*job.pixels, format_.packed, centred);
++	const Stats corner = statsModel(*job.pixels, format_.packed, topLeft);
++
++	for (uint32_t n : own.histogram)
++		own.samples += n;
++
++	bool ok = valid && own == expected;
++	std::cout << (ok ? "PASS " : "FAIL ") << "stats " << prefix << " " << job.name
++		  << ": " << own.samples << " samples, sums " << own.sum[0] << " "
++		  << own.sum[1] << " " << own.sum[2] << "; model of the read area "
++		  << describeWindow(centred) << ": " << expected.samples << " samples, "
++		  << (own == expected ? "equal" : "different")
++		  << "; model of the top-left window " << describeWindow(topLeft)
++		  << ": " << corner.samples << " samples, "
++		  << (own == corner ? "equal" : "different") << std::endl;
++
++	if (frames) {
++		std::vector<double> us;
++
++		for (unsigned int i = 0; i < warmup + frames; i++) {
++			timespec t0, t1;
++
++			clock_gettime(CLOCK_MONOTONIC_RAW, &t0);
++			stats_->processFrame(0, 0, mapped);
++			clock_gettime(CLOCK_MONOTONIC_RAW, &t1);
++
++			if (i >= warmup)
++				us.push_back((t1.tv_sec - t0.tv_sec) * 1e6 +
++					     (t1.tv_nsec - t0.tv_nsec) / 1e3);
++		}
++
++		double med = median(us);
++		std::cout << std::fixed << std::setprecision(1);
++		std::cout << "statsbench " << prefix << ": " << frames << " passes after "
++			  << warmup << " warm-up, " << own.samples << " samples, median "
++			  << med << " us, p95 " << percentile(us, 0.95) << " us, min "
++			  << *std::min_element(us.begin(), us.end()) << " us; one pass every "
++			  << SwStatsCpu::kStatPerNumFrames << " frames: " << med / SwStatsCpu::kStatPerNumFrames
++			  << " us per frame, " << std::setprecision(2)
++			  << med / SwStatsCpu::kStatPerNumFrames / kFramePeriodUs * 100
++			  << " % of 35.0 ms" << std::endl;
++		std::cout.copyfmt(std::ios(nullptr));
++	}
++
++	debayer->stop();
++	stats_ = nullptr;
++
++	return ok ? 0 : 1;
++}
++
+ /* -----------------------------------------------------------------------------
+  * Analysis of the outputs of one size
+  */
+@@ -1641,6 +2066,11 @@ int analyse(const FormatSpec &format, const Geometry &g, const std::vector<Job>
+ 		}
+ 	}
+ 
++	/* Marks: centred, in place, in order and in colour */
++	auto marks = images.find("marks");
++	if (marks != images.end())
++		failures += checkMarks(prefix, marks->second, g);
++
+ 	if (!opts.check)
+ 		return failures;
+ 
+@@ -1681,11 +2111,16 @@ int analyse(const FormatSpec &format, const Geometry &g, const std::vector<Job>
+ 		if (ref == refs.end())
+ 			continue;
+ 
++		/* libcamera 0.7.2 reads from the top-left corner of the sensor. */
++		Geometry topLeft = g;
++		topLeft.originX = 0;
++		topLeft.originY = 0;
++
+ 		Image refModel(ref->second.size(), 0);
+ 		if (format.packed)
+-			bilinearPackedModel(*job.data, format, g, job.params, false, refModel);
++			bilinearPackedModel(*job.data, format, topLeft, job.params, false, refModel);
+ 		else
+-			malvarModel(*job.pixels, format, g, job.params, false, refModel);
++			malvarModel(*job.pixels, format, topLeft, job.params, false, refModel);
+ 
+ 		result = compareImages(refModel, ref->second, g);
+ 		std::cout << "INFO " << prefix << " " << job.name << " ref vs "
+@@ -1810,6 +2245,10 @@ int main(int argc, char **argv)
+ 				  << g->out << " stride " << g->outStride << ", native "
+ 				  << g->native << ", scale " << g->scale << ", step "
+ 				  << g->step << " sensor pixels" << std::endl;
++			std::cout << "area " << format.name << " " << g->name << ": origin "
++				  << g->originX << "," << g->originY << ", read area "
++				  << g->out.width * g->step << "x" << g->out.height * g->step
++				  << ", statistics window " << describeWindow(g->read) << std::endl;
+ 			std::cout.copyfmt(std::ios(nullptr));
+ 
+ 			if (g->step >= kBoxFilterMinStep) {
+@@ -1866,6 +2305,21 @@ int main(int argc, char **argv)
+ 			}
+ 
+ 			failures += analyse(format, *g, jobs, images, refs, opts);
++
++			/* Statistics window, on the texture scene */
++			for (const Job &job : jobs) {
++				if (job.name != "texture")
++					continue;
++
++				int ret = runner.stats(*g, job, opts.warmup, opts.statsBench);
++				if (ret < 0) {
++					std::cout << "FAIL " << format.name << " " << g->name
++						  << ": statistics failed" << std::endl;
++					failures++;
++				} else {
++					failures += ret;
++				}
++			}
+ 		}
+ 	}
+ 
+-- 
+2.56.1
+

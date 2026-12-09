@@ -1,0 +1,177 @@
+From 327d24a29709fcde39fa0ca84bf4c897b70f4a2b Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Sun, 15 Nov 2026 12:36:39 +0100
+Subject: [PATCH 3/5] feat(packaging): Hyprnux IR-only config with the IR
+ anti-spoof model
+
+/etc/gaze/config.toml for Hyprnux: rgb = "" so only the IR camera
+authenticates, liveness.ir_model = true so the FLIR anti-spoof model runs
+on top of the eye-motion check and fails closed, emitter left to the
+sensor stack. cameras.ir is left empty for the camera work to fill in.
+
+The README lists what Gaze's capture path expects against the IR sensor
+(Y10 at 648x368 through IPU6, no auto exposure), and the tests check the
+file loads with no unknown key and keeps IR-only with ir_model on.
+---
+ crates/gazed/tests/hyprnux_packaging.rs | 34 ++++++++++++++
+ packaging/hyprnux/README.md             | 36 ++++++++++++++
+ packaging/hyprnux/config.toml           | 62 +++++++++++++++++++++++++
+ 3 files changed, 132 insertions(+)
+ create mode 100644 packaging/hyprnux/README.md
+ create mode 100644 packaging/hyprnux/config.toml
+
+diff --git a/crates/gazed/tests/hyprnux_packaging.rs b/crates/gazed/tests/hyprnux_packaging.rs
+index fe2cd47..5eca13d 100644
+--- a/crates/gazed/tests/hyprnux_packaging.rs
++++ b/crates/gazed/tests/hyprnux_packaging.rs
+@@ -109,3 +109,37 @@ fn the_models_package_leaves_the_recognition_slot_empty() {
+         assert!(!sources.contains(forbidden), "{forbidden}");
+     }
+ }
++
++const HYPRNUX_CONFIG: &str = concat!(
++    env!("CARGO_MANIFEST_DIR"),
++    "/../../packaging/hyprnux/config.toml"
++);
++
++#[test]
++fn the_hyprnux_config_sets_only_keys_gaze_reads() {
++    let contents = std::fs::read_to_string(HYPRNUX_CONFIG).unwrap();
++    assert_eq!(
++        gaze_core::config::unknown_config_keys(&contents),
++        Vec::<String>::new()
++    );
++}
++
++#[test]
++fn the_hyprnux_config_is_ir_only_with_the_ir_anti_spoof_model() {
++    let config = gaze_core::config::Config::load_from(HYPRNUX_CONFIG).unwrap();
++    assert!(
++        config.cameras.rgb.is_empty(),
++        "the RGB camera must stay off"
++    );
++    assert!(config.liveness.enabled);
++    assert!(config.liveness.ir_model);
++    assert!(config.liveness.ir_model_enabled());
++    assert_eq!(config.liveness.ir_threshold, 0.5);
++    assert!(!config.cameras.emitter_enabled);
++    assert!(config.storage.encrypt_templates);
++    assert!(config.auth.abort_if_ssh);
++    config.cameras.validate().unwrap();
++    config.liveness.validate().unwrap();
++    config.inference.validate().unwrap();
++    config.duress.validate().unwrap();
++}
+diff --git a/packaging/hyprnux/README.md b/packaging/hyprnux/README.md
+new file mode 100644
+index 0000000..934a16a
+--- /dev/null
++++ b/packaging/hyprnux/README.md
+@@ -0,0 +1,36 @@
++# Hyprnux packaging of Gaze (not built yet)
++
++Files here are Hyprnux's, not upstream's. They go to `packages/gaze/` and
++`packages/gaze-models/` in the Hyprnux repository.
++
++- `gazed.service`: unit for `gazed` built with `--no-default-features`. No
++  `AF_INET`/`AF_INET6`, `IPAddressDeny=any`, default start limit.
++  `crates/gazed/tests/hyprnux_packaging.rs` checks it against upstream's unit.
++- `gaze-models/`: package, not built yet, of the free weights (MiniFASNet-V2 Apache-2.0,
++  FLIR IR liveness MIT, open-closed-eye Apache-2.0), with the sums pinned in
++  `crates/gazed/src/models.rs`. The detection and recognition slot is empty
++  until the licence is decided; without it `gazed` does not start.
++- `config.toml`: `/etc/gaze/config.toml`, IR only (`rgb = ""`), `ir_model = true`.
++  `cameras.ir` is filled in by the camera work.
++
++## IR input: what Gaze expects and what the IR sensor gives
++
++| | Gaze | IR sensor |
++|---|---|---|
++| Capture | GStreamer `v4l2src` on `cameras.ir`, `video/x-raw` or `image/jpeg`, `videoconvert` to 8-bit BGR | MIPI CSI-2 through IPU6 ISYS, `MEDIA_BUS_FMT_Y10_1X10` |
++| Pixel format | any raw format GStreamer maps (GRAY8 and YUY2 are covered) | `Y10` (10 bits in 16) or `Y10P` (packed) on the capture node |
++| Size | free, or forced by `ir_frame_width/height` | one mode, 648x368 |
++| Pipeline setup | opens the node only | media links and subdev formats must be set first (media controller) |
++| Exposure | none (Gaze never sets it) | no auto exposure; `EXPOSURE`, `ANALOGUE_GAIN`, `DIGITAL_GAIN` by hand |
++| Emitter | UVC extension unit only | driven by the sensor stack |
++
++Model inputs on a 648x368 frame: the SCRFD detector letterboxes to 320, the
++recognizer takes an aligned 112x112 face, the FLIR IR anti-spoof model takes a
++square face crop padded by 16/112, resized to 128x128 and centre-cropped to
++112x112 (3 channels, `(x - 127.5) / 128`), at least 3 scored frames with a mean
++of `ir_threshold` or more. A face of 120 to 300 pixels fits all three.
++
++Open questions before IR-only auth can work: does GStreamer map `Y10` from this
++node; who sets the media links and exposure (a relay feeding a v4l2loopback
++node, declared with `ir_source_marker`, or a direct node); is the emitter on
++during capture; does the FLIR model score this sensor's IR band as live.
+diff --git a/packaging/hyprnux/config.toml b/packaging/hyprnux/config.toml
+new file mode 100644
+index 0000000..1ed4986
+--- /dev/null
++++ b/packaging/hyprnux/config.toml
+@@ -0,0 +1,62 @@
++# SPDX-FileCopyrightText: 2026 Gundu Labs
++# SPDX-License-Identifier: GPL-3.0-or-later
++#
++# Hyprnux /etc/gaze/config.toml: IR-only face authentication with the IR anti-spoof
++# model on. Keys and meanings are upstream's (packaging/config/config.toml); only
++# the values Hyprnux changes carry a "Hyprnux:" note.
++
++[inference]
++execution_provider = "cpu"
++device = "cpu"
++
++[security]
++# Hyprnux: the preset's detector and recognizer are InsightFace weights, which no
++# Hyprnux package ships yet. The level stays upstream's default.
++level = "medium"
++
++[cameras]
++# Hyprnux: IR only. The RGB camera never authenticates.
++rgb = ""
++# Hyprnux: the IR node is filled in by the camera work. Two shapes:
++#   direct ISYS capture node:   ir = "/dev/videoN"
++#   privileged relay (v4l2loopback) of that node, with its root-owned marker:
++#     ir = "/dev/videoM"
++#     ir_source_marker = "/run/<bridge>/source"
++#     ir_source_driver = "<bound driver of the ISYS node>"
++# Empty, gazed has no IR camera and face authentication stays off.
++ir = ""
++# Hyprnux: the IR LED is driven by the sensor stack, not by Gaze's UVC control.
++emitter_enabled = false
++# The IR sensor has a single 648x368 mode; uncomment if negotiation picks another.
++# ir_frame_width = 648
++# ir_frame_height = 368
++dark_luma_threshold = 20
++parallel_capture = "never"
++auto_rotate = true
++
++[auth]
++abort_if_ssh = true
++abort_if_lid_closed = true
++abort_before_first_resume = false
++require_confirmation_lock_screen = false
++require_confirmation_elevation = false
++resume_grace_ms = 0
++start_delay_ms = 0
++start_delay_scope = "screen_lock"
++
++[liveness]
++enabled = true
++threshold = 0.8
++max_seconds = 2.0
++# Hyprnux: IR anti-spoof model on. It fails closed: if flir_ir_liveness.onnx cannot
++# load, IR face auth falls back to the password prompt.
++ir_model = true
++ir_threshold = 0.5
++
++[storage]
++encrypt_templates = true
++unlock_gnome_keyring = false
++unlock_kwallet = false
++
++[duress]
++enabled = false
+-- 
+2.56.1
+

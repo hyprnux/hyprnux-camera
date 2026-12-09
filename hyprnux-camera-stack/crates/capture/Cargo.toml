@@ -1,0 +1,30 @@
+[package]
+name = "hyprnux-camera-stack-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: the camera daemon links it.
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "The capture path of the Hyprnux camera stack: media graph walk and setup, V4L2 stream, frame-start events and sensor control writes, behind one kernel seam with a fake kernel for tests"
+
+[features]
+# The fake kernel (graph model, buffer queue, event queue, control handling
+# over the sensor simulator). The crate's own tests always have it.
+fake = []
+
+[dependencies]
+# The sensor, bridge and platform descriptions, the control scheduler.
+hyprnux-camera-stack-sensor = { path = "../sensor" }
+# The kernel calls (the real side of the seam).
+hyprnux-camera-stack-uapi = { path = "../uapi" }
+# The library's error types.
+thiserror = "2"
+
+[[test]]
+name = "no_alloc"
+# It runs the fake kernel: `--features hyprnux-camera-stack-capture/fake`.
+required-features = ["fake"]
+
+[lints]
+workspace = true

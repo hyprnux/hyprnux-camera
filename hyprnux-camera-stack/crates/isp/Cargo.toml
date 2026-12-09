@@ -1,0 +1,39 @@
+[package]
+name = "hyprnux-camera-stack-isp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: this crate is a library others may reuse.
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "Planner, fused WGSL ISP kernels, statistics and CPU reference (the L2 lane) of the Hyprnux camera stack"
+
+[dependencies]
+# Sealed memfd mappings: the L2 lane writes straight into the output memfd.
+hyprnux-camera-stack-uapi = { path = "../uapi" }
+# The Vulkan compute device and its safe pass API; this crate has no unsafe.
+hyprnux-camera-stack-gpu = { path = "../gpu" }
+# Plans, parameters and statistics are serialised into the bench reports.
+serde = { version = "1", features = ["derive"] }
+# The library's error type.
+thiserror = "2"
+
+[build-dependencies]
+# The stack's WGSL compilation rules (naga at build time only): each kernel is
+# built once per specialization (src/spec.rs), then validated.
+hyprnux-camera-stack-kernel-build = { path = "../kernel-build" }
+
+[features]
+# Every valid kernel specialization besides the shipped ones (src/spec.rs:
+# `tests_only`): other packings, CFAs, defect and statistics choices, S5
+# colours, temporal tests, sitings and spatial switches. Off by default: a
+# stream needing one gets `NotBuilt` before any pipeline. The tool, which is
+# the bench and the exactness suite, turns it on.
+test-kernels = []
+
+[dev-dependencies]
+# spirv-val on the built kernels, by the same wrapper the build rules use.
+hyprnux-camera-stack-kernel-build = { path = "../kernel-build" }
+
+[lints]
+workspace = true

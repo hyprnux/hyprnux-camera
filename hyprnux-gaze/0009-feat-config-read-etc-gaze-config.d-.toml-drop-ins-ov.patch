@@ -1,0 +1,657 @@
+From e862f98a56ec0cd0f817d067e8ba1af602ff8f0e Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Mon, 16 Nov 2026 19:55:38 +0100
+Subject: [PATCH] feat(config): read /etc/gaze/config.d/*.toml drop-ins over
+ config.toml
+
+Root-owned, not group/world-writable *.toml files merge key by key in lexical
+order; a file that fails to parse as a Gaze config is skipped with a warning.
+Saving writes config.toml only and leaves drop-in values out of it. A new
+IrSensor D-Bus read lets `gaze config get` show the merged file-only IR keys.
+---
+ crates/gaze-core/src/config/mod.rs   | 485 ++++++++++++++++++++++++---
+ crates/gaze-core/src/dbus.rs         |  16 +
+ crates/gazed/src/daemon/config.rs    |   2 +-
+ crates/gazed/src/daemon/interface.rs |  16 +
+ crates/gazed/src/main.rs             |   2 +-
+ 5 files changed, 472 insertions(+), 49 deletions(-)
+
+diff --git a/crates/gaze-core/src/config/mod.rs b/crates/gaze-core/src/config/mod.rs
+index ab99b45..a72d098 100644
+--- a/crates/gaze-core/src/config/mod.rs
++++ b/crates/gaze-core/src/config/mod.rs
+@@ -13,6 +13,9 @@ mod security;
+ pub use security::{CustomSecurityForm, SecurityField, SecurityLevel, SecurityValidationError};
+ 
+ pub const CONFIG_PATH: &str = "/etc/gaze/config.toml";
++/// Drop-ins read over `CONFIG_PATH`: `*.toml` files in lexical order, each key overriding
++/// the main file. Only root-owned files that group and others cannot write are read.
++pub const CONFIG_DROPIN_DIR: &str = "/etc/gaze/config.d";
+ pub const USERS_DIR: &str = "/var/lib/gaze/users";
+ pub const MODELS_DIR: &str = "/var/cache/gaze";
+ pub const DEFAULT_RGB_CAMERA: &str = "primary";
+@@ -1156,8 +1159,9 @@ fn replace_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+ }
+ 
+ impl Config {
++    /// `CONFIG_PATH` with the drop-ins of `CONFIG_DROPIN_DIR` merged over it.
+     pub fn load() -> anyhow::Result<Self> {
+-        Self::load_from(CONFIG_PATH)
++        Self::load_layered(CONFIG_PATH, CONFIG_DROPIN_DIR, 0)
+     }
+ 
+     pub fn to_toml(&self) -> anyhow::Result<String> {
+@@ -1257,60 +1261,97 @@ impl Config {
+     }
+ 
+     pub fn load_from(path: &str) -> anyhow::Result<Self> {
+-        if Path::new(path).exists() {
++        Self::load_with(path, None)
++    }
++
++    /// `path` with the drop-ins of `dropin_dir` owned by `owner_uid` merged over it.
++    pub fn load_layered(path: &str, dropin_dir: &str, owner_uid: u32) -> anyhow::Result<Self> {
++        Self::load_with(path, Some(read_config_dropins(dropin_dir, owner_uid)))
++    }
++
++    fn load_with(path: &str, overlay: Option<toml_edit::DocumentMut>) -> anyhow::Result<Self> {
++        let overlay = overlay.filter(|overlay| !overlay.as_table().is_empty());
++        let base = if Path::new(path).exists() {
+             let contents = std::fs::read_to_string(path)?;
+             let contents = migrate_legacy_config_contents(&contents).unwrap_or(contents);
+-            let config: Config = toml_edit::de::from_str(&contents)?;
++            toml_edit::de::from_str::<Config>(&contents)?;
+             for key in unknown_config_keys(&contents) {
+                 tracing::warn!(
+                     "{path} sets {key}, which Gaze does not read; it has no effect and is probably a typo"
+                 );
+             }
+-            // Keep startup available for an invalid level: warn and let the total
+-            // accessors fall back. `set_config` rejects invalid admin input earlier.
+-            if let Err(e) = config.security.validate() {
+-                tracing::warn!("{e}; using safe fallbacks for invalid security fields");
+-            }
+-            if let Err(e) = config.enrollment.validate() {
+-                tracing::warn!("{e}; using the default enrollment face-size ratio");
+-            }
+-            if let Err(e) = config.inference.validate() {
+-                tracing::warn!("{e}; inference configuration will be checked when models load");
+-            }
+-            if let Err(e) = config.liveness.validate() {
+-                tracing::warn!("{e}; using the default liveness settings");
+-            }
+-            if let Err(e) = config.cameras.validate() {
+-                tracing::warn!("{e}; using the default for the invalid camera setting");
+-            }
+-            if let Err(e) = config.duress.validate() {
+-                tracing::warn!(
+-                    "{e}; an invalid duress.closed_threshold uses the default and duress.hold_ms is capped at {MAX_DURESS_HOLD_MS}"
+-                );
+-            }
+-            Ok(config)
++            Some(contents)
+         } else {
+-            Ok(Config::default())
++            None
++        };
++        let config: Config = match (base, overlay) {
++            (None, None) => return Ok(Config::default()),
++            (Some(contents), None) => toml_edit::de::from_str(&contents)?,
++            (base, Some(overlay)) => {
++                let mut doc: toml_edit::DocumentMut = base.as_deref().unwrap_or("").parse()?;
++                if !merge_into_toml_table(doc.as_table_mut(), overlay.as_table()) {
++                    anyhow::bail!("{path} cannot take the settings of its drop-ins");
++                }
++                toml_edit::de::from_str(&doc.to_string())?
++            }
++        };
++        config.warn_invalid_settings();
++        Ok(config)
++    }
++
++    fn warn_invalid_settings(&self) {
++        // Keep startup available for an invalid level: warn and let the total
++        // accessors fall back. `set_config` rejects invalid admin input earlier.
++        if let Err(e) = self.security.validate() {
++            tracing::warn!("{e}; using safe fallbacks for invalid security fields");
++        }
++        if let Err(e) = self.enrollment.validate() {
++            tracing::warn!("{e}; using the default enrollment face-size ratio");
++        }
++        if let Err(e) = self.inference.validate() {
++            tracing::warn!("{e}; inference configuration will be checked when models load");
++        }
++        if let Err(e) = self.liveness.validate() {
++            tracing::warn!("{e}; using the default liveness settings");
++        }
++        if let Err(e) = self.cameras.validate() {
++            tracing::warn!("{e}; using the default for the invalid camera setting");
++        }
++        if let Err(e) = self.duress.validate() {
++            tracing::warn!(
++                "{e}; an invalid duress.closed_threshold uses the default and duress.hold_ms is capped at {MAX_DURESS_HOLD_MS}"
++            );
+         }
+     }
+ 
++    /// Writes `CONFIG_PATH`, leaving out what the drop-ins of `CONFIG_DROPIN_DIR` set.
+     pub fn save(&self) -> anyhow::Result<()> {
+-        self.save_to(CONFIG_PATH)
++        self.save_layered(CONFIG_PATH, CONFIG_DROPIN_DIR, 0)
++    }
++
++    /// Writes `path` only: a value a drop-in of `dropin_dir` sets is kept as `path` had it
++    /// when this config holds the drop-in's value, so the main file never copies a drop-in.
++    pub fn save_layered(&self, path: &str, dropin_dir: &str, owner_uid: u32) -> anyhow::Result<()> {
++        let overlay = read_config_dropins(dropin_dir, owner_uid);
++        self.write_config(path, Some(&overlay))
+     }
+ 
+     pub fn save_to(&self, path: &str) -> anyhow::Result<()> {
++        self.write_config(path, None)
++    }
++
++    fn write_config(
++        &self,
++        path: &str,
++        overlay: Option<&toml_edit::DocumentMut>,
++    ) -> anyhow::Result<()> {
+         let path = Path::new(path);
+         let existing = std::fs::read_to_string(path).ok();
+         let existing_mode = std::fs::metadata(path)
+             .ok()
+             .map(|meta| meta.permissions().mode() & 0o777);
+ 
+-        let encoded = self
+-            .rewrite_preserving_comments(existing.as_deref())
+-            .unwrap_or_else(|| {
+-                toml_edit::ser::to_string_pretty(self)
+-                    .unwrap_or_else(|_| String::from("# unwritable\n"))
+-            });
++        let encoded = self.encode_for_file(existing.as_deref(), overlay);
+         let parent = path
+             .parent()
+             .map(|parent| {
+@@ -1350,24 +1391,221 @@ impl Config {
+         Ok(())
+     }
+ 
++    fn encode_for_file(
++        &self,
++        existing: Option<&str>,
++        overlay: Option<&toml_edit::DocumentMut>,
++    ) -> String {
++        let fallback = || {
++            toml_edit::ser::to_string_pretty(self)
++                .unwrap_or_else(|_| String::from("# unwritable\n"))
++        };
++        let overlay = overlay.filter(|overlay| !overlay.as_table().is_empty());
++        let (Some(overlay), Ok(mut desired)) = (overlay, toml_edit::ser::to_document(self)) else {
++            return self
++                .rewrite_preserving_comments(existing)
++                .unwrap_or_else(fallback);
++        };
++        let base = existing
++            .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
++            .unwrap_or_default();
++        leave_dropin_keys(
++            desired.as_table_mut(),
++            Some(base.as_table()),
++            overlay.as_table(),
++            "",
++        );
++        match existing {
++            Some(existing) => {
++                rewrite_with_desired(existing, &desired).unwrap_or_else(|| desired.to_string())
++            }
++            None => desired.to_string(),
++        }
++    }
++
+     fn rewrite_preserving_comments(&self, existing: Option<&str>) -> Option<String> {
+-        let mut doc = existing?.parse::<toml_edit::DocumentMut>().ok()?;
+         let desired_doc = toml_edit::ser::to_document(self).ok()?;
+-        if !merge_into_toml_table(doc.as_table_mut(), desired_doc.as_table()) {
+-            return None;
+-        }
+-        for (table, key) in OPTIONAL_CONFIG_KEYS {
+-            let unset = desired_doc
+-                .get(table)
+-                .and_then(|item| item.as_table_like())
+-                .is_none_or(|desired| !desired.contains_key(key));
+-            if unset
+-                && let Some(target) = doc.get_mut(table).and_then(|item| item.as_table_like_mut())
++        rewrite_with_desired(existing?, &desired_doc)
++    }
++}
++
++fn rewrite_with_desired(existing: &str, desired_doc: &toml_edit::DocumentMut) -> Option<String> {
++    let mut doc = existing.parse::<toml_edit::DocumentMut>().ok()?;
++    if !merge_into_toml_table(doc.as_table_mut(), desired_doc.as_table()) {
++        return None;
++    }
++    for (table, key) in OPTIONAL_CONFIG_KEYS {
++        let unset = desired_doc
++            .get(table)
++            .and_then(|item| item.as_table_like())
++            .is_none_or(|desired| !desired.contains_key(key));
++        if unset && let Some(target) = doc.get_mut(table).and_then(|item| item.as_table_like_mut())
++        {
++            target.remove(key);
++        }
++    }
++    Some(doc.to_string())
++}
++
++/// Unix ownership and mode test a config file or directory must pass to be read.
++fn trusted_config_entry(
++    meta: &std::fs::Metadata,
++    owner_uid: u32,
++    directory: bool,
++) -> Result<(), String> {
++    use std::os::unix::fs::MetadataExt;
++    if directory && !meta.is_dir() {
++        return Err("is not a directory".into());
++    }
++    if !directory && !meta.file_type().is_file() {
++        return Err("is not a regular file".into());
++    }
++    if meta.uid() != owner_uid {
++        return Err(format!("is owned by UID {}, not {owner_uid}", meta.uid()));
++    }
++    if meta.mode() & 0o022 != 0 {
++        return Err(format!("has writable mode {:o}", meta.mode() & 0o777));
++    }
++    Ok(())
++}
++
++/// The keys set by the `*.toml` drop-ins of `dir`, merged in lexical file order. A file
++/// counts when `owner_uid` owns it and the directory, group and others cannot write them,
++/// and it is a valid Gaze config on its own; any other file is skipped with a warning.
++pub fn read_config_dropins(dir: &str, owner_uid: u32) -> toml_edit::DocumentMut {
++    let mut overlay = toml_edit::DocumentMut::new();
++    let dir_meta = match std::fs::metadata(dir) {
++        Ok(meta) => meta,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return overlay,
++        Err(e) => {
++            tracing::warn!("cannot read {dir}: {e}; ignoring its drop-ins");
++            return overlay;
++        }
++    };
++    if let Err(why) = trusted_config_entry(&dir_meta, owner_uid, true) {
++        tracing::warn!("ignoring the drop-ins in {dir}: it {why}");
++        return overlay;
++    }
++    let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
++        Ok(entries) => entries
++            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
++            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
++            .collect(),
++        Err(e) => {
++            tracing::warn!("cannot list {dir}: {e}; ignoring its drop-ins");
++            return overlay;
++        }
++    };
++    paths.sort();
++    for path in paths {
++        let shown = path.display();
++        let trusted = std::fs::symlink_metadata(&path)
++            .map_err(|e| e.to_string())
++            .and_then(|meta| trusted_config_entry(&meta, owner_uid, false));
++        if let Err(why) = trusted {
++            tracing::warn!("ignoring {shown}: it {why}");
++            continue;
++        }
++        let contents = match std::fs::read_to_string(&path) {
++            Ok(contents) => contents,
++            Err(e) => {
++                tracing::warn!("ignoring {shown}: {e}");
++                continue;
++            }
++        };
++        let contents = migrate_legacy_config_contents(&contents).unwrap_or(contents);
++        let doc = match toml_edit::de::from_str::<Config>(&contents)
++            .map_err(anyhow::Error::from)
++            .and_then(|_| Ok(contents.parse::<toml_edit::DocumentMut>()?))
++        {
++            Ok(doc) => doc,
++            Err(e) => {
++                tracing::warn!("ignoring {shown}: {e}");
++                continue;
++            }
++        };
++        for key in unknown_config_keys(&contents) {
++            tracing::warn!(
++                "{shown} sets {key}, which Gaze does not read; it has no effect and is probably a typo"
++            );
++        }
++        let mut merged = overlay.clone();
++        if merge_into_toml_table(merged.as_table_mut(), doc.as_table()) {
++            tracing::debug!("{shown} applies over the main config");
++            overlay = merged;
++        } else {
++            tracing::warn!("ignoring {shown}: its layout cannot be merged over the main config");
++        }
++    }
++    overlay
++}
++
++/// In `desired`, gives each key `overlay` sets back the value `base` has for it (or drops
++/// it) when `desired` holds the overlay's value, so saving does not copy drop-in values
++/// into the main file. A different value is kept, with a warning that the drop-in wins.
++fn leave_dropin_keys(
++    desired: &mut dyn toml_edit::TableLike,
++    base: Option<&dyn toml_edit::TableLike>,
++    overlay: &dyn toml_edit::TableLike,
++    prefix: &str,
++) {
++    for (key, item) in overlay.iter() {
++        let name = if prefix.is_empty() {
++            key.to_string()
++        } else {
++            format!("{prefix}.{key}")
++        };
++        let base_item = base.and_then(|base| base.get(key));
++        if let Some(overlay_sub) = item.as_table_like() {
++            if let Some(desired_sub) = desired
++                .get_mut(key)
++                .and_then(|item| item.as_table_like_mut())
+             {
+-                target.remove(key);
++                let base_sub = base_item.and_then(|item| item.as_table_like());
++                leave_dropin_keys(desired_sub, base_sub, overlay_sub, &name);
+             }
++            continue;
+         }
+-        Some(doc.to_string())
++        let (Some(wanted), Some(dropin)) = (
++            desired.get(key).and_then(|item| item.as_value()),
++            item.as_value(),
++        ) else {
++            continue;
++        };
++        if same_toml_value(wanted, dropin) {
++            match base_item {
++                Some(base_item) => {
++                    desired.insert(key, base_item.clone());
++                }
++                None => {
++                    desired.remove(key);
++                }
++            }
++        } else {
++            tracing::warn!(
++                "{name} is saved to the main config, but a drop-in in {CONFIG_DROPIN_DIR} sets it and wins"
++            );
++        }
++    }
++}
++
++fn same_toml_value(a: &toml_edit::Value, b: &toml_edit::Value) -> bool {
++    use toml_edit::Value;
++    match (a, b) {
++        (Value::String(a), Value::String(b)) => a.value() == b.value(),
++        (Value::Integer(a), Value::Integer(b)) => a.value() == b.value(),
++        (Value::Float(a), Value::Float(b)) => a.value() == b.value(),
++        (Value::Boolean(a), Value::Boolean(b)) => a.value() == b.value(),
++        (Value::Datetime(a), Value::Datetime(b)) => a.value() == b.value(),
++        (Value::Array(a), Value::Array(b)) => {
++            a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same_toml_value(a, b))
++        }
++        (Value::InlineTable(a), Value::InlineTable(b)) => {
++            a.len() == b.len()
++                && a.iter()
++                    .all(|(key, a)| b.get(key).is_some_and(|b| same_toml_value(a, b)))
++        }
++        _ => false,
+     }
+ }
+ 
+@@ -3026,4 +3264,157 @@ level = "low""#,
+             None
+         );
+     }
++
++    fn write_config_file(path: &Path, contents: &str, mode: u32) {
++        std::fs::write(path, contents).unwrap();
++        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
++    }
++
++    fn layered_fixture(base: Option<&str>) -> (tempfile::TempDir, String, String, u32) {
++        use std::os::unix::fs::MetadataExt;
++        let directory = tempfile::tempdir().unwrap();
++        let path = directory.path().join("config.toml");
++        if let Some(base) = base {
++            write_config_file(&path, base, 0o644);
++        }
++        let dropins = directory.path().join("config.d");
++        std::fs::create_dir(&dropins).unwrap();
++        std::fs::set_permissions(&dropins, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let uid = std::fs::metadata(&dropins).unwrap().uid();
++        (
++            directory,
++            path.to_str().unwrap().to_string(),
++            dropins.to_str().unwrap().to_string(),
++            uid,
++        )
++    }
++
++    #[test]
++    fn dropins_override_the_main_file_key_by_key_in_lexical_order() {
++        let (_dir, path, dropins, uid) = layered_fixture(Some(
++            "[security]\nlevel = \"medium\"\n\n[cameras]\nir = \"/dev/video2\"\n",
++        ));
++        let dir = Path::new(&dropins);
++        write_config_file(
++            &dir.join("60-later.toml"),
++            "[cameras]\nir = \"name:Later\"\n",
++            0o644,
++        );
++        write_config_file(
++            &dir.join("50-profile.toml"),
++            "[cameras]\nir = \"name:Earlier\"\nemitter_enabled = true\n",
++            0o644,
++        );
++        write_config_file(&dir.join("70-notes.txt"), "[cameras]\nir = \"x\"\n", 0o644);
++
++        let config = Config::load_layered(&path, &dropins, uid).unwrap();
++        assert_eq!(config.cameras.ir, "name:Later");
++        assert!(config.cameras.emitter_enabled);
++        assert_eq!(config.security.level, "medium");
++        assert_eq!(Config::load_from(&path).unwrap().cameras.ir, "/dev/video2");
++    }
++
++    #[test]
++    fn untrusted_or_invalid_dropins_are_skipped() {
++        let (_dir, path, dropins, uid) = layered_fixture(Some("[cameras]\nir = \"/dev/video2\"\n"));
++        let dir = Path::new(&dropins);
++        write_config_file(
++            &dir.join("10-ok.toml"),
++            "[cameras]\nemitter_enabled = true\n",
++            0o644,
++        );
++        write_config_file(
++            &dir.join("20-writable.toml"),
++            "[cameras]\nir = \"name:W\"\n",
++            0o664,
++        );
++        write_config_file(
++            &dir.join("30-invalid.toml"),
++            "[cameras]\nir_rotation = \"half\"\n",
++            0o644,
++        );
++        write_config_file(
++            &dir.join("40-broken.toml"),
++            "[cameras\nir = \"name:B\"\n",
++            0o644,
++        );
++        std::os::unix::fs::symlink(dir.join("10-ok.toml"), dir.join("50-link.toml")).unwrap();
++
++        let config = Config::load_layered(&path, &dropins, uid).unwrap();
++        assert!(config.cameras.emitter_enabled);
++        assert_eq!(config.cameras.ir, "/dev/video2");
++        assert_eq!(config.cameras.ir_rotation, None);
++
++        let foreign = Config::load_layered(&path, &dropins, uid.wrapping_add(1)).unwrap();
++        assert!(!foreign.cameras.emitter_enabled);
++
++        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
++        let open_dir = Config::load_layered(&path, &dropins, uid).unwrap();
++        assert!(!open_dir.cameras.emitter_enabled);
++    }
++
++    #[test]
++    fn the_ipu6_hm1092_profile_reads_back_through_get_key_without_a_main_file() {
++        let (_dir, path, dropins, uid) = layered_fixture(None);
++        write_config_file(
++            &Path::new(&dropins).join("50-ipu6-hm1092.toml"),
++            "[cameras]\nir = \"name:Intel IPU6 ISYS Capture 8\"\nemitter_enabled = true\n\
++             ir_emitter_device = \"name:hm1092\"\nir_emitter_control = \"illuminator_1\"\n\
++             ir_rotation = 180\nir_mirror = false\n",
++            0o644,
++        );
++        let config = Config::load_layered(&path, &dropins, uid).unwrap();
++        for (key, value) in [
++            ("cameras.ir", "name:Intel IPU6 ISYS Capture 8"),
++            ("cameras.emitter_enabled", "true"),
++            ("cameras.ir_emitter_device", "name:hm1092"),
++            ("cameras.ir_emitter_control", "illuminator_1"),
++            ("cameras.ir_rotation", "180"),
++            ("cameras.ir_mirror", "false"),
++        ] {
++            assert_eq!(config.get_key(key).unwrap(), value, "{key}");
++        }
++        assert_eq!(config.security.level, Config::default().security.level);
++    }
++
++    #[test]
++    fn saving_a_layered_config_writes_the_main_file_only() {
++        let base =
++            "# admin notes\n[security]\nlevel = \"medium\"\n\n[cameras]\nir = \"/dev/video2\"\n";
++        let (_dir, path, dropins, uid) = layered_fixture(Some(base));
++        write_config_file(
++            &Path::new(&dropins).join("50-profile.toml"),
++            "[cameras]\nir = \"name:Profile\"\nemitter_enabled = true\nir_rotation = 180\n",
++            0o644,
++        );
++        let mut config = Config::load_layered(&path, &dropins, uid).unwrap();
++        config.security.level = "high".into();
++        config.save_layered(&path, &dropins, uid).unwrap();
++
++        let written = std::fs::read_to_string(&path).unwrap();
++        assert!(written.contains("# admin notes"), "{written}");
++        assert!(written.contains("level = \"high\""), "{written}");
++        assert!(written.contains("ir = \"/dev/video2\""), "{written}");
++        assert!(!written.contains("name:Profile"), "{written}");
++        assert!(!written.contains("ir_rotation"), "{written}");
++        assert!(!written.contains("emitter_enabled = true"), "{written}");
++        let reloaded = Config::load_layered(&path, &dropins, uid).unwrap();
++        assert_eq!(reloaded.security.level, "high");
++        assert_eq!(reloaded.cameras.ir, "name:Profile");
++        assert_eq!(reloaded.cameras.ir_rotation(), 180);
++
++        let mut changed = reloaded.clone();
++        changed.cameras.ir_rotation = Some(0);
++        changed.save_layered(&path, &dropins, uid).unwrap();
++        let written = std::fs::read_to_string(&path).unwrap();
++        assert!(written.contains("ir_rotation = 0"), "{written}");
++        let still = Config::load_layered(&path, &dropins, uid).unwrap();
++        assert_eq!(still.cameras.ir_rotation(), 180);
++
++        std::fs::remove_file(&path).unwrap();
++        reloaded.save_layered(&path, &dropins, uid).unwrap();
++        let fresh = std::fs::read_to_string(&path).unwrap();
++        assert!(!fresh.contains("name:Profile"), "{fresh}");
++        assert!(!fresh.contains("ir_rotation"), "{fresh}");
++    }
+ }
+diff --git a/crates/gaze-core/src/dbus.rs b/crates/gaze-core/src/dbus.rs
+index a0d9e68..601a4fb 100644
+--- a/crates/gaze-core/src/dbus.rs
++++ b/crates/gaze-core/src/dbus.rs
+@@ -721,6 +721,21 @@ pub async fn load_config_with_keyring_from_daemon(
+             return Err(anyhow::anyhow!("Failed to read the IR frame size: {error}"));
+         }
+     }
++    match proxy.ir_sensor().await {
++        Ok((device, control, rotation, mirror)) => {
++            let cameras = &mut config.cameras;
++            cameras.ir_emitter_device = (!device.is_empty()).then_some(device);
++            cameras.ir_emitter_control = (!control.is_empty()).then_some(control);
++            cameras.ir_rotation = Some(rotation);
++            cameras.ir_mirror = Some(mirror);
++        }
++        Err(error) if dbus_is_unknown_method(&error) => {}
++        Err(error) => {
++            return Err(anyhow::anyhow!(
++                "Failed to read the IR sensor settings: {error}"
++            ));
++        }
++    }
+     Ok((
+         config,
+         KeyringSupport {
+@@ -971,6 +986,7 @@ pub trait Gaze {
+     async fn keyring_enabled(&self) -> zbus::Result<bool>;
+     async fn kwallet_enabled(&self) -> zbus::Result<bool>;
+     async fn ir_frame_size(&self) -> zbus::Result<(u32, u32)>;
++    async fn ir_sensor(&self) -> zbus::Result<(String, String, u16, bool)>;
+ 
+     #[zbus(allow_interactive_auth)]
+     async fn set_ir_frame_size(&self, width: u32, height: u32) -> zbus::Result<()>;
+diff --git a/crates/gazed/src/daemon/config.rs b/crates/gazed/src/daemon/config.rs
+index 2b63bf9..c9e64c7 100644
+--- a/crates/gazed/src/daemon/config.rs
++++ b/crates/gazed/src/daemon/config.rs
+@@ -354,7 +354,7 @@ impl AuthDaemon {
+                                 .recognizer
+                                 .then_some(requested.security.recognizer()),
+                             requested.enrollment.max_templates as usize,
+-                            || requested.save_to(CONFIG_PATH),
++                            || requested.save(),
+                         )
+                         .map_err(|e| {
+                             fdo::Error::Failed(format!(
+diff --git a/crates/gazed/src/daemon/interface.rs b/crates/gazed/src/daemon/interface.rs
+index 8366330..fe5e722 100644
+--- a/crates/gazed/src/daemon/interface.rs
++++ b/crates/gazed/src/daemon/interface.rs
+@@ -269,6 +269,22 @@ impl AuthDaemon {
+             .unwrap_or((0, 0)))
+     }
+ 
++    /// The IR sensor settings only config files set: emitter sub-device and control ("" when
++    /// unset), frame rotation in degrees and mirror, as merged from the drop-ins.
++    async fn ir_sensor(
++        &self,
++        #[zbus(header)] header: Header<'_>,
++    ) -> fdo::Result<(String, String, u16, bool)> {
++        Self::ensure_config_read_access(&header).await?;
++        let cameras = self.current_config().await.cameras;
++        Ok((
++            cameras.ir_emitter_device.clone().unwrap_or_default(),
++            cameras.ir_emitter_control.clone().unwrap_or_default(),
++            cameras.ir_rotation(),
++            cameras.ir_mirror(),
++        ))
++    }
++
+     async fn set_ir_frame_size(
+         &self,
+         #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+diff --git a/crates/gazed/src/main.rs b/crates/gazed/src/main.rs
+index a1958b2..09a2ac1 100644
+--- a/crates/gazed/src/main.rs
++++ b/crates/gazed/src/main.rs
+@@ -243,7 +243,7 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
+             std::fs::symlink_metadata(CONFIG_PATH).is_ok_and(|meta| meta.file_type().is_symlink());
+         if managed {
+             record_store_format = false;
+-        } else if let Err(e) = config.save_to(CONFIG_PATH) {
++        } else if let Err(e) = config.save() {
+             warn!("Could not record encrypt_templates = false in {CONFIG_PATH}: {e}");
+             record_store_format = false;
+         }
+-- 
+2.56.1
+

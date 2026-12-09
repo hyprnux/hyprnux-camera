@@ -1,0 +1,55 @@
+[package]
+name = "hyprnux-camera-stack-tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: this crate is an application.
+license = "GPL-3.0-or-later"
+authors.workspace = true
+description = "Probe and synthetic benches of the Hyprnux camera stack"
+
+# The library half holds the bench (frame writer, runs, verdicts) so that it is
+# tested without the binary; `main.rs` only parses arguments and writes reports.
+[lib]
+name = "hyprnux_camera_stack_tool"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hyprnux-camera-stack-tool"
+path = "src/main.rs"
+
+[dependencies]
+# The stack itself: the kernel calls and the GPU device.
+hyprnux-camera-stack-uapi = { path = "../uapi" }
+# `fault-injection`: S9 arms device losses on the frame path.
+hyprnux-camera-stack-gpu = { path = "../gpu", features = ["fault-injection"] }
+# The ISP's CPU lane, and the synthetic frames and metrics that judge it
+# (`isp-quality`). `test-kernels`: the benches run every kernel
+# specialization, not only the shipped ones.
+hyprnux-camera-stack-isp = { path = "../isp", features = ["test-kernels"] }
+hyprnux-camera-stack-synth = { path = "../synth" }
+# The floor research front (`isp-floor`).
+hyprnux-camera-stack-floor = { path = "../floor" }
+# `isp-render --lift auto`: the exposure loop's own split of a frame's
+# statistics, and the sensor file and statistics form it reads.
+hyprnux-camera-stack-aaa = { path = "../aaa" }
+# The sensor file and statistics form (`isp-render --lift auto`), and the
+# settings reader and merge: `settings` calls the daemon's own, no second parser.
+hyprnux-camera-stack-sensor = { path = "../sensor" }
+# `isp-render --daemon-path`: the daemon's own choice of path (the light path,
+# the economy profile or the full pipeline), made on the CPU by the one crate
+# both call.
+hyprnux-camera-stack-route = { path = "../route" }
+# `isp-render --daemon-path`: the relay's NV12 layout the choice is made against.
+hyprnux-camera-stack-proto = { path = "../proto" }
+# Errors at the application boundary, with context.
+anyhow = "1"
+# `settings provider`: edits config.toml keeping every other byte (the
+# version a build dependency already locks).
+toml_edit = "0.25.17"
+# The JSON reports.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

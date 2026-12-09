@@ -1,0 +1,67 @@
+[package]
+name = "hyprnux-camera-stack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: this crate is an application.
+license = "GPL-3.0-or-later"
+authors.workspace = true
+description = "The Hyprnux camera daemon: the one process that holds the camera"
+
+[[bin]]
+name = "hyprnux-camera-stack"
+path = "src/main.rs"
+
+[features]
+# `--pipeline fake:<scenario>`: the paced fake camera (real memory, real
+# clock, real GPU) behind the same generic code as `ipu6`. Never enabled by
+# the package: a build without it refuses `--pipeline fake:*` with exit 64.
+fake-camera = ["hyprnux-camera-stack-capture/fake"]
+
+[dependencies]
+# The socket protocol shared with the relay.
+hyprnux-camera-stack-proto = { path = "../proto" }
+# The capture path: the media graph, the V4L2 stream, the kernel seam whose
+# one epoll set the daemon's own fds share.
+hyprnux-camera-stack-capture = { path = "../capture" }
+# The sensor, bridge and platform files (the catalog the graph walk reads).
+hyprnux-camera-stack-sensor = { path = "../sensor" }
+# The exposure, white-balance and colour loops fed by the GPU statistics.
+hyprnux-camera-stack-aaa = { path = "../aaa" }
+# The Vulkan compute device and the zero-copy imports.
+hyprnux-camera-stack-gpu = { path = "../gpu" }
+# The ISP pass and its CPU reference (the exactness check).
+hyprnux-camera-stack-isp = { path = "../isp" }
+# The light path (`treatment = "light"`): the floor's one pass from packed
+# RAW10 to NV12, streaming into the relay's buffers.
+hyprnux-camera-stack-floor = { path = "../floor" }
+# The choice of the path (light, economy or full pipeline), made on the CPU
+# and shared with the offline tool: the daemon builds the GPU pass from it.
+hyprnux-camera-stack-route = { path = "../route" }
+# Kernel calls with their `unsafe` kept in one crate: the epoll set, sealed
+# memfd mappings, udmabuf and dma-buf checks, the cache write-back before a
+# frame is published.
+hyprnux-camera-stack-uapi = { path = "../uapi" }
+# `event`: epoll and eventfd. `fs`: seals and fstat of the relay's buffers.
+# `net`: the listener. `process`: uids for the role check. `time`: the
+# virtual pipeline's frame timer (a timerfd, armed only while streaming).
+rustix = { version = "1.1", features = ["event", "fs", "net", "process", "time", "std"] }
+# Typed errors inside the daemon's modules; `anyhow` at its edges.
+thiserror = "2"
+anyhow = "1"
+
+[dev-dependencies]
+# The fake relay that drives the daemon's side of the protocol in tests.
+hyprnux-camera-stack-proto = { path = "../proto", features = ["test-support"] }
+# The camera-sink example only: SIGTERM read from a signalfd (already in
+# Cargo.lock through rustix; no new package).
+libc = "0.2"
+
+# A consumer that discards the frames, for runs without PipeWire: the
+# comparison runners and the real takes. Never packaged.
+[[example]]
+name = "camera-sink"
+path = "examples/camera-sink.rs"
+
+[lints]
+workspace = true

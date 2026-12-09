@@ -1,0 +1,1 @@
+~/.config/hyprnux/camera/config.toml: no setting in this file

@@ -1,0 +1,1966 @@
+From 7aa25749b5dd1b2514713e41356329f4119a54b1 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Mon, 16 Nov 2026 18:56:35 +0100
+Subject: [PATCH] feat(ir): emitter on a V4L2 sub-device control, IR nodes by
+ entity name, IR frame rotation and mirror
+
+---
+ crates/gaze-core/src/config/mod.rs      | 189 ++++++-
+ crates/gaze-core/src/dbus.rs            |   4 +
+ crates/gaze-core/src/ir/led.rs          |  45 +-
+ crates/gaze-core/src/ir/mod.rs          |   1 +
+ crates/gaze-core/src/ir/v4l2.rs         | 711 ++++++++++++++++++++++++
+ crates/gaze-vision/src/camera/mod.rs    |  90 ++-
+ crates/gaze-vision/src/camera/source.rs |  61 ++
+ crates/gazed/src/daemon/config.rs       |   3 +
+ crates/gazed/src/daemon/interface.rs    |  20 +-
+ crates/gazed/src/daemon/mod.rs          | 144 ++++-
+ crates/gazed/src/daemon/verify.rs       |  10 +-
+ crates/gazed/src/main.rs                |  11 +
+ crates/gazed/tests/hyprnux_packaging.rs |  56 +-
+ packaging/hyprnux/README.md             |  14 +-
+ packaging/hyprnux/config.toml           |  24 +-
+ 15 files changed, 1332 insertions(+), 51 deletions(-)
+ create mode 100644 crates/gaze-core/src/ir/v4l2.rs
+
+diff --git a/crates/gaze-core/src/config/mod.rs b/crates/gaze-core/src/config/mod.rs
+index d999c00..ab99b45 100644
+--- a/crates/gaze-core/src/config/mod.rs
++++ b/crates/gaze-core/src/config/mod.rs
+@@ -60,6 +60,8 @@ pub const MAX_DURESS_CLOSED_THRESHOLD: f64 = 0.99;
+ pub const DEFAULT_DURESS_HOLD_MS: u64 = 600;
+ pub const MAX_DURESS_HOLD_MS: u64 = 5000;
+ pub const MAX_IR_FRAME_DIMENSION: u32 = 4096;
++/// Accepted `cameras.ir_rotation` values, in degrees.
++pub const IR_ROTATIONS: [u16; 2] = [0, 180];
+ const DEFAULT_CONFIG_MODE: u32 = 0o644;
+ 
+ pub fn index_of(options: &[&str], value: &str, fallback: u32) -> u32 {
+@@ -486,6 +488,22 @@ pub struct CameraConfig {
+     pub ir_source_marker: Option<String>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub ir_source_driver: Option<String>,
++    /// V4L2 sub-device whose control switches the IR emitter (MIPI sensors), as
++    /// `name:<entity>`, a `/dev/v4l/` link or a node path. Unset, the emitter is found from
++    /// `ir` (UVC extension unit or I2C profile). Only used with `emitter_enabled`.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub ir_emitter_device: Option<String>,
++    /// Control on `ir_emitter_device`, by kernel or `v4l2-ctl` name; defaults to
++    /// `illuminator_1`.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub ir_emitter_control: Option<String>,
++    /// Rotation of the IR frames in degrees, 0 or 180, for a sensor mounted upside down.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub ir_rotation: Option<u16>,
++    /// Mirror the IR frames left to right, after `ir_rotation`, for a sensor that reads its
++    /// lines backwards. A sensor set to mirror and flip is `ir_rotation = 180` alone.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub ir_mirror: Option<bool>,
+     #[serde(default = "default_dark_luma_threshold")]
+     pub dark_luma_threshold: u8,
+     #[serde(default = "default_parallel_capture")]
+@@ -539,6 +557,7 @@ impl CameraConfig {
+             );
+         }
+         self.validate_ir_bridge_source()?;
++        self.validate_ir_emitter_and_rotation()?;
+         if self.allow_untrusted_rgb_writers && !self.allow_nonphysical_rgb {
+             anyhow::bail!(
+                 "cameras.allow_untrusted_rgb_writers requires cameras.allow_nonphysical_rgb"
+@@ -586,6 +605,54 @@ impl CameraConfig {
+         }
+     }
+ 
++    pub fn validate_ir_emitter_and_rotation(&self) -> anyhow::Result<()> {
++        if let Some(rotation) = self.ir_rotation
++            && !IR_ROTATIONS.contains(&rotation)
++        {
++            anyhow::bail!("cameras.ir_rotation must be one of {IR_ROTATIONS:?}, got {rotation}");
++        }
++        let blank = |value: &Option<String>| value.as_deref().is_some_and(|v| v.trim().is_empty());
++        if blank(&self.ir_emitter_device) || blank(&self.ir_emitter_control) {
++            anyhow::bail!(
++                "cameras.ir_emitter_device and cameras.ir_emitter_control cannot be empty"
++            );
++        }
++        if self.ir_emitter_control.is_some() && self.ir_emitter_device.is_none() {
++            anyhow::bail!("cameras.ir_emitter_control requires cameras.ir_emitter_device");
++        }
++        Ok(())
++    }
++
++    /// Rotation applied to IR frames: 180 only when configured so, 0 for anything else.
++    pub fn ir_rotation(&self) -> u16 {
++        self.ir_rotation
++            .filter(|rotation| IR_ROTATIONS.contains(rotation))
++            .unwrap_or(0)
++    }
++
++    /// Whether IR frames are mirrored left to right after `ir_rotation`.
++    pub fn ir_mirror(&self) -> bool {
++        self.ir_mirror.unwrap_or(false)
++    }
++
++    /// The emitter sub-device and control, when set and valid. `None` keeps the emitter lookup
++    /// on the IR capture node.
++    pub fn ir_emitter_subdev(&self) -> Option<(&str, Option<&str>)> {
++        self.validate_ir_emitter_and_rotation().ok()?;
++        self.ir_emitter_device
++            .as_deref()
++            .map(|device| (device, self.ir_emitter_control.as_deref()))
++    }
++
++    /// Copies the file-only emitter sub-device and rotation keys from `current`; D-Bus config
++    /// updates cannot carry them.
++    pub fn inherit_ir_emitter_and_rotation(&mut self, current: &CameraConfig) {
++        self.ir_emitter_device = current.ir_emitter_device.clone();
++        self.ir_emitter_control = current.ir_emitter_control.clone();
++        self.ir_rotation = current.ir_rotation;
++        self.ir_mirror = current.ir_mirror;
++    }
++
+     pub fn ir_bridge_source(&self) -> Option<BridgeSource<'_>> {
+         self.validate_ir_bridge_source().ok()?;
+         self.ir_source_marker.as_deref().map(|marker| BridgeSource {
+@@ -899,25 +966,37 @@ impl Default for CameraConfig {
+             ir_frame_height: None,
+             ir_source_marker: None,
+             ir_source_driver: None,
++            ir_emitter_device: None,
++            ir_emitter_control: None,
++            ir_rotation: None,
++            ir_mirror: None,
+             auto_rotate: true,
+         }
+     }
+ }
+ 
+-const OPTIONAL_CONFIG_KEYS: [(&str, &str); 4] = [
++const OPTIONAL_CONFIG_KEYS: [(&str, &str); 8] = [
+     ("cameras", "ir_frame_width"),
+     ("cameras", "ir_frame_height"),
+     ("cameras", "ir_source_marker"),
+     ("cameras", "ir_source_driver"),
++    ("cameras", "ir_emitter_device"),
++    ("cameras", "ir_emitter_control"),
++    ("cameras", "ir_rotation"),
++    ("cameras", "ir_mirror"),
+ ];
+ 
+-const FILE_ONLY_CONFIG_KEYS: [&str; 7] = [
++const FILE_ONLY_CONFIG_KEYS: [&str; 11] = [
+     "liveness.ir_model",
+     "liveness.ir_threshold",
+     "cameras.allow_nonphysical_rgb",
+     "cameras.allow_untrusted_rgb_writers",
+     "cameras.ir_source_marker",
+     "cameras.ir_source_driver",
++    "cameras.ir_emitter_device",
++    "cameras.ir_emitter_control",
++    "cameras.ir_rotation",
++    "cameras.ir_mirror",
+     "storage.host_key_fallback",
+ ];
+ const FILE_ONLY_CONFIG_SECTIONS: [&str; 1] = ["duress"];
+@@ -2088,6 +2167,10 @@ mod tests {
+                 ir_frame_height: Some(340),
+                 ir_source_marker: Some("/run/surface_ir_bridge_dev".to_string()),
+                 ir_source_driver: None,
++                ir_emitter_device: Some("name:hm1092 17-0024".to_string()),
++                ir_emitter_control: Some("illuminator_1".to_string()),
++                ir_rotation: Some(180),
++                ir_mirror: Some(true),
+             },
+             auth: AuthConfig {
+                 abort_if_ssh: true,
+@@ -2145,6 +2228,12 @@ mod tests {
+         assert_eq!(loaded.cameras.parallel_capture(), "auto");
+         assert_eq!(loaded.cameras.ir_frame_size(), Some((340, 340)));
+         assert!(!loaded.cameras.auto_rotate);
++        assert_eq!(loaded.cameras.ir_rotation(), 180);
++        assert!(loaded.cameras.ir_mirror());
++        assert_eq!(
++            loaded.cameras.ir_emitter_subdev(),
++            Some(("name:hm1092 17-0024", Some("illuminator_1")))
++        );
+         assert!(loaded.auth.abort_if_ssh);
+         assert!(!loaded.auth.abort_if_lid_closed);
+         assert!(loaded.auth.abort_before_first_resume);
+@@ -2743,6 +2832,102 @@ level = "low""#,
+         assert!(unknown_config_keys(contents).is_empty());
+     }
+ 
++    #[test]
++    fn ir_emitter_device_and_rotation_are_parsed_as_known_keys() {
++        let contents = r#"
++            [cameras]
++            ir = "name:Intel IPU6 ISYS Capture 8"
++            emitter_enabled = true
++            ir_emitter_device = "name:hm1092 17-0024"
++            ir_emitter_control = "illuminator_1"
++            ir_rotation = 180
++            ir_mirror = false
++            "#;
++        let config: Config = toml_edit::de::from_str(contents).unwrap();
++
++        config.cameras.validate().unwrap();
++        assert_eq!(config.cameras.ir_rotation(), 180);
++        assert!(!config.cameras.ir_mirror());
++        assert_eq!(
++            config.cameras.ir_emitter_subdev(),
++            Some(("name:hm1092 17-0024", Some("illuminator_1")))
++        );
++        assert!(unknown_config_keys(contents).is_empty());
++    }
++
++    #[test]
++    fn ir_emitter_device_and_rotation_default_to_off() {
++        let config: Config = toml_edit::de::from_str("[cameras]\nir = \"/dev/video2\"").unwrap();
++
++        config.cameras.validate().unwrap();
++        assert_eq!(config.cameras.ir_rotation(), 0);
++        assert!(!config.cameras.ir_mirror());
++        assert!(config.cameras.ir_emitter_subdev().is_none());
++        assert!(!config.cameras.emitter_enabled);
++        let zero: Config = toml_edit::de::from_str("[cameras]\nir_rotation = 0").unwrap();
++        zero.cameras.validate().unwrap();
++        assert_eq!(zero.cameras.ir_rotation(), 0);
++    }
++
++    #[test]
++    fn validate_rejects_a_bad_rotation_or_emitter_control() {
++        for rotation in [90, 270, 360, 1] {
++            let cameras = CameraConfig {
++                ir_rotation: Some(rotation),
++                ..CameraConfig::default()
++            };
++            assert!(cameras.validate().is_err(), "{rotation}");
++            assert_eq!(cameras.ir_rotation(), 0, "an invalid rotation is ignored");
++        }
++        assert!(toml_edit::de::from_str::<Config>("[cameras]\nir_rotation = -180").is_err());
++        assert!(toml_edit::de::from_str::<Config>("[cameras]\nir_rotation = \"180\"").is_err());
++        assert!(toml_edit::de::from_str::<Config>("[cameras]\nir_mirror = 1").is_err());
++        let mirrored: Config = toml_edit::de::from_str("[cameras]\nir_mirror = true").unwrap();
++        assert!(mirrored.cameras.ir_mirror());
++
++        for (device, control) in [
++            (None, Some("illuminator_1")),
++            (Some(""), None),
++            (Some("name:hm1092 17-0024"), Some(" ")),
++        ] {
++            let cameras = CameraConfig {
++                ir_emitter_device: device.map(str::to_string),
++                ir_emitter_control: control.map(str::to_string),
++                ..CameraConfig::default()
++            };
++            assert!(cameras.validate().is_err(), "{device:?} / {control:?}");
++            assert!(
++                cameras.ir_emitter_subdev().is_none(),
++                "{device:?} / {control:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn ir_emitter_and_rotation_are_file_only_and_survive_a_dbus_update() {
++        let current = CameraConfig {
++            ir_emitter_device: Some("name:hm1092 17-0024".to_string()),
++            ir_rotation: Some(180),
++            ir_mirror: Some(true),
++            ..CameraConfig::default()
++        };
++        let mut requested = CameraConfig::default();
++        requested.inherit_ir_emitter_and_rotation(&current);
++        assert_eq!(requested.ir_emitter_device, current.ir_emitter_device);
++        assert_eq!(requested.ir_rotation(), 180);
++        assert!(requested.ir_mirror());
++
++        let config = Config::default();
++        for key in [
++            "cameras.ir_emitter_device",
++            "cameras.ir_emitter_control",
++            "cameras.ir_rotation",
++            "cameras.ir_mirror",
++        ] {
++            assert!(config.with_key(key, "1").is_err(), "{key}");
++        }
++    }
++
+     #[test]
+     fn ir_bridge_source_defaults_to_none() {
+         let config: Config = toml_edit::de::from_str("[cameras]\nir = \"/dev/video2\"").unwrap();
+diff --git a/crates/gaze-core/src/dbus.rs b/crates/gaze-core/src/dbus.rs
+index c13bb76..a0d9e68 100644
+--- a/crates/gaze-core/src/dbus.rs
++++ b/crates/gaze-core/src/dbus.rs
+@@ -223,6 +223,10 @@ impl From<DbusCameraConfig> for CameraConfig {
+             ir_frame_height: None,
+             ir_source_marker: None,
+             ir_source_driver: None,
++            ir_emitter_device: None,
++            ir_emitter_control: None,
++            ir_rotation: None,
++            ir_mirror: None,
+             emitter_enabled: cameras.emitter_enabled,
+             dark_luma_threshold: cameras.dark_luma_threshold,
+             parallel_capture: cameras.parallel_capture,
+diff --git a/crates/gaze-core/src/ir/led.rs b/crates/gaze-core/src/ir/led.rs
+index 4a97a91..c284c29 100644
+--- a/crates/gaze-core/src/ir/led.rs
++++ b/crates/gaze-core/src/ir/led.rs
+@@ -5,9 +5,11 @@ use crate::ir::devices::{
+     CameraBus, IrControl, IrDevice, IrQuery, camera_bus, find_device, usb_ids_of,
+ };
+ use crate::ir::i2c::I2cEmitter;
++use crate::ir::v4l2::{MAX_LIT_STREAM, SubdevEmitter};
+ use std::collections::HashMap;
+ use std::os::unix::io::AsRawFd;
+ use std::sync::{Mutex, OnceLock};
++use std::time::Duration;
+ 
+ // UVCIOC_CTRL_QUERY, i.e. _IOWR('u', 0x21, struct uvc_xu_control_query). Hardcoded because
+ // libc exposes no uvcvideo bindings; the 0x0010 in the middle is this struct's 16-byte size.
+@@ -99,6 +101,7 @@ pub struct IrLed {
+ enum IrLedBackend {
+     Uvc(IrProfile),
+     I2c(I2cEmitter),
++    Subdev(SubdevEmitter),
+ }
+ 
+ impl IrLed {
+@@ -124,24 +127,48 @@ impl IrLed {
+         })
+     }
+ 
++    /// An emitter switched by a control on a V4L2 sub-device, named by `spec` (see
++    /// [`crate::ir::v4l2::resolve_node`]) instead of being found from the capture node.
++    pub fn for_subdev(spec: &str, control: Option<&str>) -> anyhow::Result<Self> {
++        let emitter = SubdevEmitter::resolve(spec, control)?;
++        Ok(Self {
++            node: emitter.node().to_string(),
++            backend: IrLedBackend::Subdev(emitter),
++        })
++    }
++
+     pub fn node(&self) -> &str {
+         &self.node
+     }
+ 
+-    pub fn device_name(&self) -> &str {
++    pub fn device_name(&self) -> String {
+         match &self.backend {
+-            IrLedBackend::Uvc(profile) => &profile.name,
+-            IrLedBackend::I2c(backend) => backend.name(),
++            IrLedBackend::Uvc(profile) => profile.name.clone(),
++            IrLedBackend::I2c(backend) => backend.name().to_string(),
++            IrLedBackend::Subdev(backend) => backend.name(),
+         }
+     }
+ 
+     pub fn needs_stream_refresh(&self) -> bool {
+-        matches!(self.backend, IrLedBackend::I2c(_))
++        matches!(self.backend, IrLedBackend::I2c(_) | IrLedBackend::Subdev(_))
++    }
++
++    /// True when the emitter only lights while a stream runs, so writing it before the stream
++    /// starts does nothing: the first write waits for the first frame.
++    pub fn arms_after_stream(&self) -> bool {
++        matches!(self.backend, IrLedBackend::Subdev(_))
++    }
++
++    /// How long a stream stays lit, for an emitter its driver cuts partway through a stream
++    /// and lights again only on the next stream start.
++    pub fn max_lit_stream(&self) -> Option<Duration> {
++        matches!(self.backend, IrLedBackend::Subdev(_)).then_some(MAX_LIT_STREAM)
+     }
+ 
+     pub fn set(&self, on: bool) -> anyhow::Result<()> {
+         match &self.backend {
+             IrLedBackend::I2c(backend) => backend.set(on),
++            IrLedBackend::Subdev(backend) => backend.set(on),
+             IrLedBackend::Uvc(profile) => {
+                 let sequence = if on {
+                     &profile.on_sequence
+@@ -513,6 +540,16 @@ mod tests {
+         assert!(message.contains("size=9"), "{message}");
+     }
+ 
++    #[test]
++    fn only_the_subdev_backend_waits_for_the_stream_and_needs_restarts() {
++        let uvc = led_with("/dev/null", Vec::new(), Vec::new());
++        assert!(!uvc.arms_after_stream());
++        assert!(!uvc.needs_stream_refresh());
++        assert_eq!(uvc.max_lit_stream(), None);
++        assert!(IrLed::for_subdev("/dev/v4l-subdev-absent", None).is_err());
++        assert!(IrLed::for_subdev("/dev/video0", Some("illuminator_1")).is_err());
++    }
++
+     #[test]
+     fn for_path_ignores_a_path_that_is_not_a_video_node() {
+         assert!(IrLed::for_path("/dev/null").is_none());
+diff --git a/crates/gaze-core/src/ir/mod.rs b/crates/gaze-core/src/ir/mod.rs
+index 8b3a71e..29391b5 100644
+--- a/crates/gaze-core/src/ir/mod.rs
++++ b/crates/gaze-core/src/ir/mod.rs
+@@ -5,3 +5,4 @@ pub mod bridge;
+ pub mod devices;
+ pub mod i2c;
+ pub mod led;
++pub mod v4l2;
+diff --git a/crates/gaze-core/src/ir/v4l2.rs b/crates/gaze-core/src/ir/v4l2.rs
+new file mode 100644
+index 0000000..e8b2986
+--- /dev/null
++++ b/crates/gaze-core/src/ir/v4l2.rs
+@@ -0,0 +1,711 @@
++// SPDX-FileCopyrightText: 2026 Gundu Labs
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//! V4L2 nodes named by a stable identifier, and an IR emitter driven by a control on a V4L2
++//! sub-device (MIPI sensors behind a media controller, such as Intel IPU6).
++//!
++//! `/dev/videoN` and `/dev/v4l-subdevN` numbers move between boots and whenever another driver
++//! (a v4l2loopback relay, a second camera) registers first, so a configuration can name a node
++//! by its media entity name (`name:<entity>`, the `name` file under
++//! `/sys/class/video4linux/<node>/`) or by a udev link under `/dev/v4l/`. An I2C sensor's entity
++//! name ends with its bus and address (`hm1092 17-0024`), and the bus number is dynamic too, so
++//! `name:hm1092` also matches `hm1092 <bus>-<address>` when no entity is named exactly `hm1092`.
++
++use std::os::unix::io::AsRawFd;
++use std::path::Path;
++use std::time::{Duration, Instant};
++
++/// Prefix of a node named by its media entity name, for example `name:hm1092 17-0024`.
++pub const ENTITY_SPEC_PREFIX: &str = "name:";
++const UDEV_LINK_PREFIX: &str = "/dev/v4l/";
++const SYSFS_ROOT: &str = "/sys";
++
++/// Control written when `cameras.ir_emitter_control` is unset: `V4L2_CID_ILLUMINATORS_1`,
++/// named "Illuminator 1" by the kernel and `illuminator_1` by `v4l2-ctl`.
++pub const DEFAULT_EMITTER_CONTROL: &str = "illuminator_1";
++
++/// How long a stream stays lit once its emitter is armed. The hm1092 driver cuts the emitter
++/// about 10 s into a stream (last lit frame measured at 9.8 s) and only lights it again on the
++/// next stream start: writing the control mid-stream, even 0 then 1, does nothing (camera team,
++/// 600 frames). A capture still running after this long restarts its stream and
++/// arms the emitter again. The camera team is to confirm the driver's timeout.
++pub const MAX_LIT_STREAM: Duration = Duration::from_secs(9);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum NodeKind {
++    /// A capture node, `/dev/videoN`.
++    Video,
++    /// A sub-device node, `/dev/v4l-subdevN`.
++    Subdev,
++}
++
++impl NodeKind {
++    fn prefix(self) -> &'static str {
++        match self {
++            Self::Video => "video",
++            Self::Subdev => "v4l-subdev",
++        }
++    }
++
++    fn label(self) -> &'static str {
++        match self {
++            Self::Video => "capture node",
++            Self::Subdev => "sub-device",
++        }
++    }
++
++    /// True for a bare node name of this kind, such as `video9` or `v4l-subdev8`.
++    fn matches(self, file_name: &str) -> bool {
++        file_name
++            .strip_prefix(self.prefix())
++            .is_some_and(|index| !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()))
++    }
++}
++
++/// True when `spec` names a node by a stable identifier rather than by its number.
++pub fn is_stable_spec(spec: &str) -> bool {
++    let spec = spec.trim();
++    spec.starts_with(ENTITY_SPEC_PREFIX) || spec.starts_with(UDEV_LINK_PREFIX)
++}
++
++/// Resolves `spec` to its `/dev` node: `name:<entity>`, a `/dev/v4l/...` udev link, or a plain
++/// `/dev/videoN` / `/dev/v4l-subdevN` path, which is returned as is.
++pub fn resolve_node(spec: &str, kind: NodeKind) -> anyhow::Result<String> {
++    resolve_node_in(Path::new(SYSFS_ROOT), spec, kind)
++}
++
++pub fn resolve_node_in(sysfs: &Path, spec: &str, kind: NodeKind) -> anyhow::Result<String> {
++    let spec = spec.trim();
++    if let Some(entity) = spec.strip_prefix(ENTITY_SPEC_PREFIX) {
++        return node_for_entity(sysfs, entity.trim(), kind);
++    }
++    if spec.starts_with(UDEV_LINK_PREFIX) {
++        let target = std::fs::canonicalize(spec)
++            .map_err(|err| anyhow::anyhow!("cannot follow V4L2 link {spec}: {err}"))?;
++        return node_from_link_target(&target, kind).ok_or_else(|| {
++            anyhow::anyhow!(
++                "{spec} leads to {}, not a V4L2 {}",
++                target.display(),
++                kind.label()
++            )
++        });
++    }
++    node_from_link_target(Path::new(spec), kind).ok_or_else(|| {
++        anyhow::anyhow!(
++            "invalid V4L2 {} {spec:?}; expected {ENTITY_SPEC_PREFIX}<entity name>, a /dev/v4l/ \
++             link or /dev/{}<number>",
++            kind.label(),
++            kind.prefix()
++        )
++    })
++}
++
++/// The `/dev` node a udev link resolved to, when it is a node of `kind`.
++fn node_from_link_target(target: &Path, kind: NodeKind) -> Option<String> {
++    let name = target.file_name()?.to_str()?;
++    (target.parent() == Some(Path::new("/dev")) && kind.matches(name))
++        .then(|| format!("/dev/{name}"))
++}
++
++/// Finds the one node of `kind` whose sysfs `name` is `entity`, or else whose name is `entity`
++/// followed by a space and an I2C sensor's `<bus>-<address>` suffix. Two candidates are
++/// refused: a loopback device can be given any name, so a guess could pick the wrong one.
++fn node_for_entity(sysfs: &Path, entity: &str, kind: NodeKind) -> anyhow::Result<String> {
++    anyhow::ensure!(
++        !entity.is_empty(),
++        "{ENTITY_SPEC_PREFIX} needs a V4L2 entity name"
++    );
++    let class = sysfs.join("class/video4linux");
++    let entries = std::fs::read_dir(&class)
++        .map_err(|err| anyhow::anyhow!("cannot list {}: {err}", class.display()))?;
++    let named: Vec<(String, String)> = entries
++        .filter_map(Result::ok)
++        .filter_map(|entry| entry.file_name().into_string().ok())
++        .filter(|node| kind.matches(node))
++        .filter_map(|node| {
++            let name = std::fs::read_to_string(class.join(&node).join("name")).ok()?;
++            Some((node, name.trim_end_matches('\n').to_string()))
++        })
++        .collect();
++    let select = |matches: &dyn Fn(&str) -> bool| {
++        let mut nodes: Vec<String> = named
++            .iter()
++            .filter(|(_, name)| matches(name))
++            .map(|(node, _)| node.clone())
++            .collect();
++        nodes.sort();
++        nodes
++    };
++    let mut matches = select(&|name| name == entity);
++    if matches.is_empty() {
++        matches = select(&|name| {
++            name.strip_prefix(entity)
++                .and_then(|rest| rest.strip_prefix(' '))
++                .is_some_and(is_i2c_client_id)
++        });
++    }
++    match matches.as_slice() {
++        [node] => Ok(format!("/dev/{node}")),
++        [] => anyhow::bail!("no V4L2 {} is named {entity:?}", kind.label()),
++        nodes => anyhow::bail!(
++            "V4L2 {} name {entity:?} is ambiguous: {}",
++            kind.label(),
++            nodes.join(", ")
++        ),
++    }
++}
++
++/// An I2C client id as the kernel prints it in an entity name: `<bus>-<4 hex digit address>`.
++fn is_i2c_client_id(id: &str) -> bool {
++    id.split_once('-').is_some_and(|(bus, address)| {
++        !bus.is_empty()
++            && bus.chars().all(|c| c.is_ascii_digit())
++            && address.len() == 4
++            && address.chars().all(|c| c.is_ascii_hexdigit())
++    })
++}
++
++// _IOWR('V', 36, struct v4l2_queryctrl) and _IOWR('V', 28, struct v4l2_control).
++const VIDIOC_QUERYCTRL: libc::c_ulong = 0xC044_5624;
++const VIDIOC_S_CTRL: libc::c_ulong = 0xC008_561C;
++const V4L2_CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
++const V4L2_CTRL_FLAG_DISABLED: u32 = 0x0001;
++const V4L2_CTRL_TYPE_CTRL_CLASS: u32 = 6;
++
++#[repr(C)]
++struct V4l2Queryctrl {
++    id: u32,
++    ctrl_type: u32,
++    name: [u8; 32],
++    minimum: i32,
++    maximum: i32,
++    step: i32,
++    default_value: i32,
++    flags: u32,
++    reserved: [u32; 2],
++}
++
++#[repr(C)]
++struct V4l2Control {
++    id: u32,
++    value: i32,
++}
++
++const _: () = assert!(std::mem::size_of::<V4l2Queryctrl>() == 68);
++const _: () = assert!(std::mem::size_of::<V4l2Control>() == 8);
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ControlInfo {
++    pub id: u32,
++    pub name: String,
++    pub ctrl_type: u32,
++    pub flags: u32,
++}
++
++/// The two control ioctls the emitter needs, behind a trait so the lookup is testable.
++pub trait ControlDevice {
++    /// The first control with an id above `after` (`VIDIOC_QUERYCTRL` with
++    /// `V4L2_CTRL_FLAG_NEXT_CTRL`), or `None` past the last one.
++    fn next_control(&self, after: u32) -> std::io::Result<Option<ControlInfo>>;
++    fn set_control(&self, id: u32, value: i32) -> std::io::Result<()>;
++}
++
++/// `v4l2-ctl`'s spelling of a control name: lowercase, every run of other characters turned
++/// into one `_` ("Illuminator 1" is `illuminator_1`).
++pub fn control_var_name(name: &str) -> String {
++    let mut var = String::new();
++    let mut pending_underscore = false;
++    for c in name.chars() {
++        if c.is_ascii_alphanumeric() {
++            if pending_underscore {
++                var.push('_');
++            }
++            pending_underscore = false;
++            var.push(c.to_ascii_lowercase());
++        } else if !var.is_empty() {
++            pending_underscore = true;
++        }
++    }
++    var
++}
++
++fn control_name_matches(control: &str, wanted: &str) -> bool {
++    control.eq_ignore_ascii_case(wanted.trim()) || control_var_name(control) == wanted.trim()
++}
++
++/// Walks the device's controls and returns the id of the enabled one called `wanted`, matched
++/// on the kernel name ("Illuminator 1") or its `v4l2-ctl` spelling (`illuminator_1`).
++pub fn find_control(device: &dyn ControlDevice, wanted: &str) -> anyhow::Result<u32> {
++    let mut after = 0;
++    // A driver never lists anywhere near this many; the cap only stops a buggy one looping.
++    for _ in 0..4096 {
++        let Some(control) = device.next_control(after)? else {
++            break;
++        };
++        anyhow::ensure!(
++            control.id > after,
++            "control enumeration did not advance past {after:#x}"
++        );
++        after = control.id;
++        if control.ctrl_type != V4L2_CTRL_TYPE_CTRL_CLASS
++            && control.flags & V4L2_CTRL_FLAG_DISABLED == 0
++            && control_name_matches(&control.name, wanted)
++        {
++            return Ok(control.id);
++        }
++    }
++    anyhow::bail!("no control named {wanted:?}")
++}
++
++struct SubdevFile(std::fs::File);
++
++impl ControlDevice for SubdevFile {
++    fn next_control(&self, after: u32) -> std::io::Result<Option<ControlInfo>> {
++        let mut query = V4l2Queryctrl {
++            id: after | V4L2_CTRL_FLAG_NEXT_CTRL,
++            ctrl_type: 0,
++            name: [0; 32],
++            minimum: 0,
++            maximum: 0,
++            step: 0,
++            default_value: 0,
++            flags: 0,
++            reserved: [0; 2],
++        };
++        let ret = unsafe {
++            libc::ioctl(
++                self.0.as_raw_fd(),
++                VIDIOC_QUERYCTRL,
++                &mut query as *mut V4l2Queryctrl,
++            )
++        };
++        if ret < 0 {
++            let err = std::io::Error::last_os_error();
++            // EINVAL past the last control ends the walk.
++            return if err.raw_os_error() == Some(libc::EINVAL) {
++                Ok(None)
++            } else {
++                Err(err)
++            };
++        }
++        let len = query
++            .name
++            .iter()
++            .position(|b| *b == 0)
++            .unwrap_or(query.name.len());
++        Ok(Some(ControlInfo {
++            id: query.id,
++            name: String::from_utf8_lossy(&query.name[..len]).into_owned(),
++            ctrl_type: query.ctrl_type,
++            flags: query.flags,
++        }))
++    }
++
++    fn set_control(&self, id: u32, value: i32) -> std::io::Result<()> {
++        let mut control = V4l2Control { id, value };
++        let ret = unsafe {
++            libc::ioctl(
++                self.0.as_raw_fd(),
++                VIDIOC_S_CTRL,
++                &mut control as *mut V4l2Control,
++            )
++        };
++        if ret < 0 {
++            Err(std::io::Error::last_os_error())
++        } else {
++            Ok(())
++        }
++    }
++}
++
++/// An IR emitter switched by a control on a V4L2 sub-device. The node and the control id are
++/// resolved when the emitter is built, so a renumbered node is found again on the next capture.
++pub struct SubdevEmitter {
++    spec: String,
++    node: String,
++    control: String,
++    control_id: u32,
++}
++
++impl SubdevEmitter {
++    pub fn resolve(spec: &str, control: Option<&str>) -> anyhow::Result<Self> {
++        let control = control
++            .map(str::trim)
++            .filter(|name| !name.is_empty())
++            .unwrap_or(DEFAULT_EMITTER_CONTROL)
++            .to_string();
++        let node = resolve_node(spec, NodeKind::Subdev)?;
++        let file = open_node(&node)?;
++        let control_id = find_control(&file, &control)
++            .map_err(|err| anyhow::anyhow!("{node} ({spec}): {err:#}"))?;
++        Ok(Self {
++            spec: spec.trim().to_string(),
++            node,
++            control,
++            control_id,
++        })
++    }
++
++    pub fn node(&self) -> &str {
++        &self.node
++    }
++
++    pub fn name(&self) -> String {
++        format!("V4L2 control {} on {}", self.control, self.spec)
++    }
++
++    pub fn set(&self, on: bool) -> anyhow::Result<()> {
++        let file = open_node(&self.node)?;
++        file.set_control(self.control_id, i32::from(on))
++            .map_err(|err| {
++                anyhow::anyhow!(
++                    "setting V4L2 control {} ({:#x}) to {} on {} failed: {err}",
++                    self.control,
++                    self.control_id,
++                    i32::from(on),
++                    self.node
++                )
++            })
++    }
++}
++
++fn open_node(node: &str) -> anyhow::Result<SubdevFile> {
++    std::fs::OpenOptions::new()
++        .read(true)
++        .write(true)
++        .open(node)
++        .map(SubdevFile)
++        .map_err(|err| anyhow::anyhow!("cannot open {node}: {err}"))
++}
++
++/// How long the current stream's emitter has been lit, for an emitter that goes dark on its
++/// own partway through a stream.
++#[derive(Clone, Copy, Debug)]
++pub struct LitWindow {
++    max: Duration,
++    lit_at: Option<Instant>,
++}
++
++impl LitWindow {
++    pub fn new(max: Duration) -> Self {
++        Self { max, lit_at: None }
++    }
++
++    /// The emitter was armed on a freshly started stream.
++    pub fn lit(&mut self, now: Instant) {
++        self.lit_at = Some(now);
++    }
++
++    /// The stream stopped; the next arm opens a new window.
++    pub fn closed(&mut self) {
++        self.lit_at = None;
++    }
++
++    /// True once the emitter was armed and `max` has passed since: the stream has to restart
++    /// for the emitter to light again. Never before an arm.
++    pub fn expired(&self, now: Instant) -> bool {
++        self.lit_at
++            .is_some_and(|lit| now.saturating_duration_since(lit) >= self.max)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cell::RefCell;
++
++    fn fake_sysfs(nodes: &[(&str, &str)]) -> tempfile::TempDir {
++        let root = tempfile::tempdir().unwrap();
++        for (node, name) in nodes {
++            let dir = root.path().join("class/video4linux").join(node);
++            std::fs::create_dir_all(&dir).unwrap();
++            std::fs::write(dir.join("name"), format!("{name}\n")).unwrap();
++        }
++        root
++    }
++
++    #[test]
++    fn an_entity_name_resolves_to_its_node_of_the_right_kind() {
++        let sysfs = fake_sysfs(&[
++            ("video0", "Gaze IR relay"),
++            ("video9", "Intel IPU6 ISYS Capture 8"),
++            ("v4l-subdev8", "hm1092 17-0024"),
++            ("v4l-subdev3", "Intel IPU6 CSI2 1"),
++        ]);
++        let root = sysfs.path();
++
++        assert_eq!(
++            resolve_node_in(root, "name:Intel IPU6 ISYS Capture 8", NodeKind::Video).unwrap(),
++            "/dev/video9"
++        );
++        assert_eq!(
++            resolve_node_in(root, " name:hm1092 17-0024 ", NodeKind::Subdev).unwrap(),
++            "/dev/v4l-subdev8"
++        );
++        // A sub-device name never resolves to a capture node, nor the reverse.
++        assert!(resolve_node_in(root, "name:hm1092 17-0024", NodeKind::Video).is_err());
++        assert!(resolve_node_in(root, "name:Intel IPU6 ISYS Capture 8", NodeKind::Subdev).is_err());
++    }
++
++    #[test]
++    fn an_unknown_empty_or_ambiguous_entity_name_is_refused() {
++        let sysfs = fake_sysfs(&[
++            ("video2", "Same Name"),
++            ("video5", "Same Name"),
++            ("video7", "Intel IPU6 ISYS Capture 8"),
++        ]);
++        let root = sysfs.path();
++
++        let missing = resolve_node_in(root, "name:Intel IPU6 ISYS Capture 1", NodeKind::Video);
++        assert!(
++            missing
++                .unwrap_err()
++                .to_string()
++                .contains("no V4L2 capture node")
++        );
++        assert!(resolve_node_in(root, "name:", NodeKind::Video).is_err());
++        let ambiguous = resolve_node_in(root, "name:Same Name", NodeKind::Video)
++            .unwrap_err()
++            .to_string();
++        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
++        assert!(
++            ambiguous.contains("video2") && ambiguous.contains("video5"),
++            "{ambiguous}"
++        );
++        // A prefix of a name is not the name.
++        assert!(resolve_node_in(root, "name:Intel IPU6", NodeKind::Video).is_err());
++    }
++
++    #[test]
++    fn a_missing_sysfs_class_is_an_error_not_a_guess() {
++        let root = tempfile::tempdir().unwrap();
++        assert!(resolve_node_in(root.path(), "name:anything", NodeKind::Video).is_err());
++    }
++
++    #[test]
++    fn plain_node_paths_keep_working() {
++        let root = tempfile::tempdir().unwrap();
++        assert_eq!(
++            resolve_node_in(root.path(), "/dev/video2", NodeKind::Video).unwrap(),
++            "/dev/video2"
++        );
++        assert_eq!(
++            resolve_node_in(root.path(), "/dev/v4l-subdev8", NodeKind::Subdev).unwrap(),
++            "/dev/v4l-subdev8"
++        );
++        assert!(resolve_node_in(root.path(), "/dev/video2", NodeKind::Subdev).is_err());
++        assert!(resolve_node_in(root.path(), "/dev/video", NodeKind::Video).is_err());
++        assert!(resolve_node_in(root.path(), "/dev/i2c-3", NodeKind::Subdev).is_err());
++        assert!(resolve_node_in(root.path(), "hm1092", NodeKind::Subdev).is_err());
++    }
++
++    #[test]
++    fn a_udev_link_must_lead_to_a_dev_node_of_the_right_kind() {
++        assert_eq!(
++            node_from_link_target(Path::new("/dev/video9"), NodeKind::Video).as_deref(),
++            Some("/dev/video9")
++        );
++        assert_eq!(
++            node_from_link_target(Path::new("/dev/v4l-subdev8"), NodeKind::Subdev).as_deref(),
++            Some("/dev/v4l-subdev8")
++        );
++        assert!(node_from_link_target(Path::new("/dev/v4l-subdev8"), NodeKind::Video).is_none());
++        assert!(node_from_link_target(Path::new("/tmp/video9"), NodeKind::Video).is_none());
++        assert!(node_from_link_target(Path::new("/dev/videox"), NodeKind::Video).is_none());
++        assert!(
++            resolve_node_in(
++                Path::new("/"),
++                "/dev/v4l/by-path/gaze-no-such-link",
++                NodeKind::Video
++            )
++            .is_err()
++        );
++    }
++
++    #[test]
++    fn stable_specs_are_told_apart_from_node_numbers() {
++        assert!(is_stable_spec("name:hm1092 17-0024"));
++        assert!(is_stable_spec(
++            " /dev/v4l/by-path/pci-0000:00:05.0-video-index8"
++        ));
++        assert!(!is_stable_spec("/dev/video9"));
++        assert!(!is_stable_spec("usb:046d:085e"));
++        assert!(!is_stable_spec("libcamera:\\_SB_.PC00.LNK0"));
++    }
++
++    #[test]
++    fn control_names_follow_v4l2_ctl_spelling() {
++        assert_eq!(control_var_name("Illuminator 1"), "illuminator_1");
++        assert_eq!(
++            control_var_name("Exposure, Dynamic Framerate"),
++            "exposure_dynamic_framerate"
++        );
++        assert_eq!(control_var_name("  Analogue Gain  "), "analogue_gain");
++        assert!(control_name_matches("Illuminator 1", "illuminator_1"));
++        assert!(control_name_matches("Illuminator 1", "illuminator 1"));
++        assert!(!control_name_matches("Illuminator 2", "illuminator_1"));
++    }
++
++    struct FakeDevice {
++        controls: Vec<ControlInfo>,
++        writes: RefCell<Vec<(u32, i32)>>,
++    }
++
++    impl FakeDevice {
++        fn new(controls: &[(u32, &str, u32, u32)]) -> Self {
++            Self {
++                controls: controls
++                    .iter()
++                    .map(|(id, name, ctrl_type, flags)| ControlInfo {
++                        id: *id,
++                        name: name.to_string(),
++                        ctrl_type: *ctrl_type,
++                        flags: *flags,
++                    })
++                    .collect(),
++                writes: RefCell::new(Vec::new()),
++            }
++        }
++    }
++
++    impl ControlDevice for FakeDevice {
++        fn next_control(&self, after: u32) -> std::io::Result<Option<ControlInfo>> {
++            Ok(self.controls.iter().find(|c| c.id > after).cloned())
++        }
++
++        fn set_control(&self, id: u32, value: i32) -> std::io::Result<()> {
++            self.writes.borrow_mut().push((id, value));
++            Ok(())
++        }
++    }
++
++    #[test]
++    fn a_control_is_found_by_name_past_classes_and_disabled_twins() {
++        let device = FakeDevice::new(&[
++            (0x0098_0001, "User Controls", V4L2_CTRL_TYPE_CTRL_CLASS, 0),
++            (0x0098_0911, "Exposure", 1, 0),
++            (0x0098_0925, "Illuminator 1", 2, V4L2_CTRL_FLAG_DISABLED),
++            (0x0098_0926, "Illuminator 2", 2, 0),
++            (0x009a_0001, "Illuminator 1", 2, 0),
++        ]);
++
++        assert_eq!(find_control(&device, "illuminator_1").unwrap(), 0x009a_0001);
++        assert_eq!(find_control(&device, "Illuminator 2").unwrap(), 0x0098_0926);
++        assert!(
++            find_control(&device, "user_controls").is_err(),
++            "a class is not a control"
++        );
++        assert!(find_control(&device, "illuminator_3").is_err());
++        assert!(device.writes.borrow().is_empty(), "lookup never writes");
++    }
++
++    #[test]
++    fn a_driver_that_does_not_advance_cannot_loop_the_lookup() {
++        struct Stuck;
++        impl ControlDevice for Stuck {
++            fn next_control(&self, _after: u32) -> std::io::Result<Option<ControlInfo>> {
++                Ok(Some(ControlInfo {
++                    id: 0,
++                    name: "Stuck".into(),
++                    ctrl_type: 1,
++                    flags: 0,
++                }))
++            }
++            fn set_control(&self, _id: u32, _value: i32) -> std::io::Result<()> {
++                Ok(())
++            }
++        }
++        assert!(find_control(&Stuck, "illuminator_1").is_err());
++    }
++
++    #[test]
++    fn the_ioctl_numbers_match_the_kernels_iowr_encoding() {
++        let iowr = |nr: libc::c_ulong, size: usize| {
++            (3 << 30) | ((size as libc::c_ulong) << 16) | ((b'V' as libc::c_ulong) << 8) | nr
++        };
++        assert_eq!(
++            VIDIOC_QUERYCTRL,
++            iowr(36, std::mem::size_of::<V4l2Queryctrl>())
++        );
++        assert_eq!(VIDIOC_S_CTRL, iowr(28, std::mem::size_of::<V4l2Control>()));
++    }
++
++    #[test]
++    fn a_non_v4l2_node_fails_the_control_walk() {
++        let file = SubdevFile(std::fs::File::open("/dev/null").unwrap());
++        assert!(file.next_control(0).is_err());
++        assert!(SubdevEmitter::resolve("/dev/v4l-subdev-absent", None).is_err());
++        assert!(SubdevEmitter::resolve("name:gaze no such entity", None).is_err());
++    }
++
++    #[test]
++    fn the_lit_window_expires_only_after_an_arm_and_the_full_duration() {
++        let start = Instant::now();
++        let mut window = LitWindow::new(MAX_LIT_STREAM);
++
++        assert!(!window.expired(start), "no window before the first arm");
++        assert!(!window.expired(start + Duration::from_secs(60)));
++
++        window.lit(start);
++        assert!(!window.expired(start));
++        assert!(!window.expired(start + MAX_LIT_STREAM - Duration::from_millis(1)));
++        assert!(window.expired(start + MAX_LIT_STREAM));
++
++        window.closed();
++        assert!(
++            !window.expired(start + MAX_LIT_STREAM),
++            "a stopped stream has no window"
++        );
++
++        let restarted = start + MAX_LIT_STREAM + Duration::from_millis(300);
++        window.lit(restarted);
++        assert!(!window.expired(restarted + Duration::from_secs(1)));
++        assert!(window.expired(restarted + MAX_LIT_STREAM));
++        // A clock that went backwards never expires the window early.
++        assert!(!window.expired(start));
++    }
++
++    #[test]
++    fn a_lit_stream_restarts_before_the_drivers_cut_off() {
++        // Last lit frame measured at 9.8 s; the restart must come before it.
++        const { assert!(MAX_LIT_STREAM.as_millis() >= 1000) };
++        assert!(MAX_LIT_STREAM < Duration::from_millis(9800));
++    }
++
++    #[test]
++    fn a_sensor_name_without_its_dynamic_i2c_suffix_still_resolves() {
++        let sysfs = fake_sysfs(&[
++            ("v4l-subdev8", "hm1092 17-0024"),
++            ("v4l-subdev3", "Intel IPU6 CSI2 1"),
++            ("v4l-subdev4", "Intel IPU6 CSI2 4"),
++            ("v4l-subdev9", "ov08x40 16-0036"),
++            ("v4l-subdev2", "hm1092x 3-0010"),
++            ("v4l-subdev5", "ov2740 3-0036"),
++            ("v4l-subdev6", "ov2740 4-0036"),
++        ]);
++        let root = sysfs.path();
++
++        assert_eq!(
++            resolve_node_in(root, "name:hm1092", NodeKind::Subdev).unwrap(),
++            "/dev/v4l-subdev8"
++        );
++        // An exact name wins over a longer one it prefixes.
++        assert_eq!(
++            resolve_node_in(root, "name:Intel IPU6 CSI2 1", NodeKind::Subdev).unwrap(),
++            "/dev/v4l-subdev3"
++        );
++        // The suffix starts at a space and is an I2C id: "hm109" is not "hm1092", and
++        // "Intel IPU6 CSI2" is not a sensor whose bus moved.
++        assert!(resolve_node_in(root, "name:hm109", NodeKind::Subdev).is_err());
++        assert!(resolve_node_in(root, "name:Intel IPU6 CSI2", NodeKind::Subdev).is_err());
++        assert!(is_i2c_client_id("17-0024"));
++        assert!(!is_i2c_client_id("1"));
++        assert!(!is_i2c_client_id("17-24"));
++        assert!(!is_i2c_client_id("-0024"));
++        // Two sensors of one model on two buses are ambiguous.
++        let ambiguous = resolve_node_in(root, "name:ov2740", NodeKind::Subdev)
++            .unwrap_err()
++            .to_string();
++        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
++    }
++}
+diff --git a/crates/gaze-vision/src/camera/mod.rs b/crates/gaze-vision/src/camera/mod.rs
+index e2b7102..e7463a6 100644
+--- a/crates/gaze-vision/src/camera/mod.rs
++++ b/crates/gaze-vision/src/camera/mod.rs
+@@ -215,6 +215,16 @@ pub struct Camera {
+     stream_error: Option<String>,
+     fps: Mutex<Option<f64>>,
+     v4l2_retry: Option<V4l2Retry>,
++    mount: SensorMount,
++}
++
++/// How a sensor's frames come out, from `cameras.ir_rotation` and `cameras.ir_mirror`.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct SensorMount {
++    /// Turned by 180 degrees.
++    upside_down: bool,
++    /// Mirrored left to right, after the turn.
++    mirrored: bool,
+ }
+ 
+ fn stop_pipeline(pipeline: &gstreamer::Pipeline) {
+@@ -297,9 +307,11 @@ fn video_info_fps(video_info: &gstreamer_video::VideoInfo) -> Option<f64> {
+     (num > 0 && denom > 0).then(|| num as f64 / denom as f64)
+ }
+ 
++/// Copies the frame out mirrored, like a selfie view, after undoing how the sensor is mounted.
+ fn mirrored_bgr_frame(
+     buffer: &gstreamer::BufferRef,
+     info: &gstreamer_video::VideoInfo,
++    mount: SensorMount,
+ ) -> anyhow::Result<Mat> {
+     anyhow::ensure!(
+         info.format() == gstreamer_video::VideoFormat::Bgr,
+@@ -352,10 +364,26 @@ fn mirrored_bgr_frame(
+         )?
+     };
+     let mut mirrored = Mat::default();
+-    opencv::core::flip(&frame, &mut mirrored, 1)?;
++    match flip_code(mount) {
++        Some(code) => opencv::core::flip(&frame, &mut mirrored, code)?,
++        None => frame.copy_to(&mut mirrored)?,
++    }
+     Ok(mirrored)
+ }
+ 
++/// The one OpenCV flip that does the sensor turn, the sensor mirror and the selfie mirror in
++/// turn: a 180-degree turn is a left-right plus a top-bottom flip, and two left-right flips
++/// cancel. 1 flips left-right, 0 top-bottom, -1 both; `None` keeps the frame as captured.
++fn flip_code(mount: SensorMount) -> Option<i32> {
++    let left_right = !(mount.upside_down ^ mount.mirrored);
++    match (left_right, mount.upside_down) {
++        (true, false) => Some(1),
++        (false, true) => Some(0),
++        (true, true) => Some(-1),
++        (false, false) => None,
++    }
++}
++
+ /// Retry only camera-open failures, never recognition or liveness failures.
+ fn open_ordered<T>(
+     sources: &gaze_core::config::CameraSources,
+@@ -417,6 +445,29 @@ impl Camera {
+         Self::open_privileged_kind(camera_source, true, None, None, opt_in)
+     }
+ 
++    /// Undoes how the sensor is mounted on every frame: `degrees` is `cameras.ir_rotation`
++    /// (180 turns frames over, anything else leaves them), `mirror` is `cameras.ir_mirror`.
++    pub fn with_sensor_mount(mut self, degrees: u16, mirror: bool) -> Self {
++        self.mount = SensorMount {
++            upside_down: degrees == 180,
++            mirrored: mirror,
++        };
++        self
++    }
++
++    /// Stops the stream and starts it again on the same pipeline, for an IR emitter that only
++    /// lights at a stream start. Frames from the old stream are flushed with it.
++    pub fn restart_stream(&mut self) -> anyhow::Result<()> {
++        self.pipeline
++            .set_state(gstreamer::State::Null)
++            .map_err(|err| anyhow::anyhow!("Failed to stop the camera stream: {err}"))?;
++        let _ = self
++            .pipeline
++            .state(Some(gstreamer::ClockTime::from_seconds(2)));
++        self.stream_error = None;
++        Self::start_pipeline(&self.pipeline, "the restarted camera stream")
++    }
++
+     pub fn open_ir_privileged(
+         camera_source: &str,
+         frame_size: Option<(u32, u32)>,
+@@ -729,6 +780,7 @@ impl Camera {
+             stream_error: None,
+             fps: Mutex::new(None),
+             v4l2_retry: None,
++            mount: SensorMount::default(),
+         })
+     }
+ 
+@@ -750,7 +802,7 @@ impl Camera {
+             *guard = Some(fps_val);
+         }
+ 
+-        mirrored_bgr_frame(buffer, &video_info)
++        mirrored_bgr_frame(buffer, &video_info, self.mount)
+     }
+ 
+     fn poll_frame(&mut self, timeout: gstreamer::ClockTime) -> FramePoll {
+@@ -848,7 +900,9 @@ impl Camera {
+         }) {
+             Ok(camera) => {
+                 info!("Retrying the dark PipeWire stream on V4L2 camera node {node}");
++                let mount = self.mount;
+                 *self = camera;
++                self.mount = mount;
+                 Some(node)
+             }
+             Err(err) => {
+@@ -1011,7 +1065,7 @@ mod tests {
+             .build()
+             .unwrap();
+         let buffer = gstreamer::Buffer::from_mut_slice(vec![0u8; 1]);
+-        let err = mirrored_bgr_frame(&buffer, &info).unwrap_err();
++        let err = mirrored_bgr_frame(&buffer, &info, SensorMount::default()).unwrap_err();
+         assert!(err.to_string().contains("smaller"), "{err}");
+     }
+ 
+@@ -1034,7 +1088,7 @@ mod tests {
+             )
+             .unwrap();
+             assert!(
+-                mirrored_bgr_frame(&buffer, &info).is_err(),
++                mirrored_bgr_frame(&buffer, &info, SensorMount::default()).is_err(),
+                 "{offset}/{stride}"
+             );
+         }
+@@ -1059,7 +1113,7 @@ mod tests {
+             &[8],
+         )
+         .unwrap();
+-        let frame = mirrored_bgr_frame(&buffer, &info).unwrap();
++        let frame = mirrored_bgr_frame(&buffer, &info, SensorMount::default()).unwrap();
+         drop(buffer);
+         assert_eq!(
+             frame_to_bytes(&frame).unwrap(),
+@@ -1067,6 +1121,32 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_sensor_mount_is_undone_before_the_selfie_mirror() {
++        gstreamer::init().unwrap();
++        let info = gstreamer_video::VideoInfo::builder(gstreamer_video::VideoFormat::Bgr, 2, 2)
++            .build()
++            .unwrap();
++        // Rows of 2 BGR pixels padded to the 8-byte stride GStreamer gives a 2x2 BGR frame.
++        let pixels = vec![1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0];
++        let buffer = gstreamer::Buffer::from_mut_slice(pixels);
++        let frame = |upside_down, mirrored| {
++            let mount = SensorMount {
++                upside_down,
++                mirrored,
++            };
++            frame_to_bytes(&mirrored_bgr_frame(&buffer, &info, mount).unwrap()).unwrap()
++        };
++        // Pixels A=1,2,3 B=4,5,6 / C=7,8,9 D=10,11,12. Upright, the selfie mirror gives B A / D C.
++        assert_eq!(frame(false, false), [4, 5, 6, 1, 2, 3, 10, 11, 12, 7, 8, 9]);
++        // Turned (D C / B A) then mirrored for the selfie view: C D / A B.
++        assert_eq!(frame(true, false), [7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6]);
++        // Turned, sensor-mirrored (C D / A B), selfie mirror: D C / B A.
++        assert_eq!(frame(true, true), [10, 11, 12, 7, 8, 9, 4, 5, 6, 1, 2, 3]);
++        // Sensor mirror alone cancels the selfie mirror: A B / C D.
++        assert_eq!(frame(false, true), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
++    }
++
+     #[test]
+     fn pipewire_elements_take_the_bound_descriptor() {
+         assert_eq!(bind_pipewire_fd("pipewiresrc", 7), "pipewiresrc fd=7");
+diff --git a/crates/gaze-vision/src/camera/source.rs b/crates/gaze-vision/src/camera/source.rs
+index 5722e4c..b618cb8 100644
+--- a/crates/gaze-vision/src/camera/source.rs
++++ b/crates/gaze-vision/src/camera/source.rs
+@@ -9,6 +9,7 @@ use gaze_core::config::{
+ };
+ use gaze_core::ir::bridge::read_bridge_marker;
+ use gaze_core::ir::devices::{camera_function_of, find_device, usb_ids_of, video_driver};
++use gaze_core::ir::v4l2::{NodeKind, is_stable_spec};
+ 
+ use super::*;
+ 
+@@ -143,6 +144,10 @@ pub fn resolve_node_for(source: &str, want_color: bool) -> Option<String> {
+         return resolve_usb_video_node(vid, pid, want_color);
+     }
+ 
++    if is_stable_spec(source) {
++        return resolve_stable_video_node(source);
++    }
++
+     if let Some(pos) = source.find("/dev/video") {
+         let prefix_len = "/dev/video".len();
+         let tail = &source[pos + prefix_len..];
+@@ -214,6 +219,10 @@ pub(super) fn classify_source(source: &str, want_color: bool) -> anyhow::Result<
+     if source.starts_with("usb:") {
+         anyhow::bail!("invalid USB camera spec {source:?}; expected usb:VVVV:PPPP (hex VID:PID)");
+     }
++    if is_stable_spec(source) {
++        let node = gaze_core::ir::v4l2::resolve_node(source, NodeKind::Video)?;
++        return Ok(SourceElement::Element(format!("v4l2src device={node}")));
++    }
+     if source.starts_with("/dev/video") {
+         let is_node = source
+             .strip_prefix("/dev/video")
+@@ -234,6 +243,14 @@ pub(super) fn classify_source(source: &str, want_color: bool) -> anyhow::Result<
+     Ok(SourceElement::Element(source.to_string()))
+ }
+ 
++/// The `/dev/videoN` node a `name:<entity>` or `/dev/v4l/` link source names right now.
++/// Numbers move between boots, so this is looked up each time a capture opens.
++pub(super) fn resolve_stable_video_node(source: &str) -> Option<String> {
++    gaze_core::ir::v4l2::resolve_node(source, NodeKind::Video)
++        .inspect_err(|err| warn!("camera source {source:?}: {err:#}"))
++        .ok()
++}
++
+ /// Parse a `usb:VVVV:PPPP` spec (hex VID:PID) into its numeric ids.
+ pub fn parse_usb_spec(source: &str) -> Option<(u16, u16)> {
+     let (vid, pid) = source.trim().strip_prefix("usb:")?.split_once(':')?;
+@@ -564,6 +581,9 @@ pub fn resolve_privileged_node(
+     if let Some((vid, pid)) = parse_usb_spec(source) {
+         return resolve_usb_video_node(vid, pid, want_color);
+     }
++    if is_stable_spec(source) {
++        return resolve_stable_video_node(source);
++    }
+     if source.starts_with("/dev/video") {
+         let is_node = source
+             .strip_prefix("/dev/video")
+@@ -854,6 +874,10 @@ pub fn camera_disconnected(source: &str, want_color: bool, allow_nonphysical: bo
+         return resolve_privileged_node(source, want_color, allow_nonphysical)
+             .is_some_and(|node| !std::path::Path::new(&node).exists());
+     }
++    if is_stable_spec(source) {
++        return resolve_privileged_node(source, want_color, allow_nonphysical)
++            .is_none_or(|node| !std::path::Path::new(&node).exists());
++    }
+     let names_device =
+         source == DEFAULT_RGB_CAMERA || source == "pipewiresrc" || parse_usb_spec(source).is_some();
+     names_device && resolve_privileged_node(source, want_color, allow_nonphysical).is_none()
+@@ -1119,6 +1143,10 @@ mod tests {
+             ir_frame_height: None,
+             ir_source_marker: None,
+             ir_source_driver: None,
++            ir_emitter_device: None,
++            ir_emitter_control: None,
++            ir_rotation: None,
++            ir_mirror: None,
+             emitter_enabled: false,
+             dark_luma_threshold: 30,
+             parallel_capture: "never".to_string(),
+@@ -1173,6 +1201,10 @@ mod tests {
+             ir_frame_height: None,
+             ir_source_marker: None,
+             ir_source_driver: None,
++            ir_emitter_device: None,
++            ir_emitter_control: None,
++            ir_rotation: None,
++            ir_mirror: None,
+             emitter_enabled: false,
+             dark_luma_threshold: 30,
+             parallel_capture: "never".to_string(),
+@@ -1279,6 +1311,10 @@ mod tests {
+             ir_frame_height: None,
+             ir_source_marker: None,
+             ir_source_driver: None,
++            ir_emitter_device: None,
++            ir_emitter_control: None,
++            ir_rotation: None,
++            ir_mirror: None,
+             emitter_enabled: true,
+             dark_luma_threshold: 30,
+             parallel_capture: "never".to_string(),
+@@ -1301,6 +1337,10 @@ mod tests {
+             ir_frame_height: None,
+             ir_source_marker: None,
+             ir_source_driver: None,
++            ir_emitter_device: None,
++            ir_emitter_control: None,
++            ir_rotation: None,
++            ir_mirror: None,
+             emitter_enabled: true,
+             dark_luma_threshold: 30,
+             parallel_capture: "never".to_string(),
+@@ -1348,6 +1388,21 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_stable_ir_spec_that_names_nothing_resolves_to_no_node() {
++        assert_eq!(resolve_node("name:gaze no such entity"), None);
++        assert_eq!(resolve_node("/dev/v4l/by-path/gaze-no-such-link"), None);
++        assert_eq!(
++            resolve_privileged_node("name:gaze no such entity", false, false),
++            None
++        );
++        assert!(camera_disconnected(
++            "name:gaze no such entity",
++            false,
++            false
++        ));
++    }
++
+     #[test]
+     fn classify_source_rejects_malformed_values() {
+         assert!(classify_source("", true).is_err());
+@@ -1355,6 +1410,8 @@ mod tests {
+         assert!(classify_source("/dev/video2 ! fakesink", true).is_err());
+         assert!(classify_source("usb:046d", true).is_err());
+         assert!(classify_source("usb:zzzz:085e", true).is_err());
++        assert!(classify_source("name:gaze no such entity", false).is_err());
++        assert!(classify_source("/dev/v4l/by-path/gaze-no-such-link", false).is_err());
+     }
+ 
+     #[test]
+@@ -1452,6 +1509,10 @@ mod tests {
+             ir_frame_height: None,
+             ir_source_marker: None,
+             ir_source_driver: None,
++            ir_emitter_device: None,
++            ir_emitter_control: None,
++            ir_rotation: None,
++            ir_mirror: None,
+             emitter_enabled: true,
+             dark_luma_threshold: 30,
+             parallel_capture: "auto".to_string(),
+diff --git a/crates/gazed/src/daemon/config.rs b/crates/gazed/src/daemon/config.rs
+index 6d4a944..2b63bf9 100644
+--- a/crates/gazed/src/daemon/config.rs
++++ b/crates/gazed/src/daemon/config.rs
+@@ -322,6 +322,9 @@ impl AuthDaemon {
+                     requested.storage.host_key_fallback = current.storage.host_key_fallback;
+                     requested.cameras.inherit_nonphysical_rgb(&current.cameras);
+                     requested.cameras.inherit_ir_bridge_source(&current.cameras);
++                    requested
++                        .cameras
++                        .inherit_ir_emitter_and_rotation(&current.cameras);
+                     requested
+                         .security
+                         .validate()
+diff --git a/crates/gazed/src/daemon/interface.rs b/crates/gazed/src/daemon/interface.rs
+index d24cb0c..8366330 100644
+--- a/crates/gazed/src/daemon/interface.rs
++++ b/crates/gazed/src/daemon/interface.rs
+@@ -651,14 +651,18 @@ impl AuthDaemon {
+                             // negotiated; changing format afterwards silently restores RGB.
+                             let mut emitter = EmitterGuard::engage(
+                                 &CameraKind::Ir { source: ir_device_clone.clone(), node: ir_node_clone.clone() },
+-                                emitter_enabled
++                                emitter_enabled,
++                                config_clone.cameras.ir_emitter_subdev(),
+                             );
+                             let mut cam = match Camera::open_ir_privileged(
+                                 &ir_device_clone,
+                                 config_clone.cameras.ir_frame_size(),
+                                 config_clone.cameras.ir_bridge_source(),
+                             ) {
+-                                Ok(c) => c,
++                                Ok(c) => c.with_sensor_mount(
++                                    config_clone.cameras.ir_rotation(),
++                                    config_clone.cameras.ir_mirror(),
++                                ),
+                                 Err(e) => {
+                                     dead_streams += 1;
+                                     if dead_streams >= 3 {
+@@ -674,7 +678,7 @@ impl AuthDaemon {
+                                 if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                                     return;
+                                 }
+-                                emitter.stream_started();
++                                emitter.stream_started(&mut cam);
+                                 let current_step = completed_steps_clone.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                                 if current_step >= max_steps as usize {
+                                     return;
+@@ -731,7 +735,8 @@ impl AuthDaemon {
+ 
+                     let mut emitter = EmitterGuard::engage(
+                         &CameraKind::Ir { source: ir_device_clone.clone(), node: ir_node_clone.clone() },
+-                        emitter_enabled
++                        emitter_enabled,
++                        config_clone.cameras.ir_emitter_subdev(),
+                     );
+ 
+                     let mut cam = match Camera::open_ir_privileged(
+@@ -739,7 +744,10 @@ impl AuthDaemon {
+                         config_clone.cameras.ir_frame_size(),
+                         config_clone.cameras.ir_bridge_source(),
+                     ) {
+-                        Ok(c) => c,
++                        Ok(c) => c.with_sensor_mount(
++                            config_clone.cameras.ir_rotation(),
++                            config_clone.cameras.ir_mirror(),
++                        ),
+                         Err(e) => {
+                             let _ = tx.blocking_send(EnrollMsg::Error(format!("IR Camera open error: {e}")));
+                             return;
+@@ -755,7 +763,7 @@ impl AuthDaemon {
+                         if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                             break;
+                         }
+-                        emitter.stream_started();
++                        emitter.stream_started(&mut cam);
+                         let current_step = completed_steps_clone.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                         if current_step >= max_steps as usize {
+                             break;
+diff --git a/crates/gazed/src/daemon/mod.rs b/crates/gazed/src/daemon/mod.rs
+index 063a46d..278339a 100644
+--- a/crates/gazed/src/daemon/mod.rs
++++ b/crates/gazed/src/daemon/mod.rs
+@@ -31,6 +31,7 @@ use gaze_core::desktop::{
+     gdm_greeter_dconf_source,
+ };
+ use gaze_core::ir::led::IrLed;
++use gaze_core::ir::v4l2::LitWindow;
+ use gaze_vision::camera::{Camera, CameraKind, resolve_configured_sources};
+ use gaze_vision::detect::FaceDetector;
+ use gaze_vision::face::{
+@@ -311,6 +312,8 @@ struct EmitterGuard {
+     led: Option<IrLed>,
+     activation_message: Option<String>,
+     refresh_pending: bool,
++    /// Set for an emitter its driver cuts partway through a stream: the stream restarts before.
++    lit_window: Option<LitWindow>,
+ }
+ 
+ static EMITTER_USERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, usize>>> =
+@@ -324,14 +327,57 @@ fn emitter_users() -> std::sync::MutexGuard<'static, HashMap<String, usize>> {
+ }
+ 
+ impl EmitterGuard {
+-    fn engage(kind: &CameraKind, enabled: bool) -> Self {
++    /// `subdev` is `cameras.ir_emitter_subdev()`: the V4L2 sub-device and control that switch
++    /// the emitter. Without one, the emitter is looked up from the IR capture node.
++    fn engage(kind: &CameraKind, enabled: bool, subdev: Option<(&str, Option<&str>)>) -> Self {
+         let mut activation_message = None;
+         let mut refresh_pending = false;
+-        let led = match kind {
+-            CameraKind::Ir { node, .. } if enabled => match IrLed::for_path(node) {
+-                Some(led) => {
+-                    *emitter_users().entry(led.node().to_string()).or_insert(0) += 1;
+-                    refresh_pending = led.needs_stream_refresh();
++        let mut lit_window = None;
++        let found = match (kind, subdev) {
++            (CameraKind::Ir { .. }, Some((device, control))) if enabled => {
++                match IrLed::for_subdev(device, control) {
++                    Ok(led) => Some(led),
++                    Err(e) => {
++                        warn!(
++                            "IR emitter sub-device {device:?} unusable ({e:#}); continuing \
++                             without illumination"
++                        );
++                        return Self::inert();
++                    }
++                }
++            }
++            (CameraKind::Ir { node, .. }, None) if enabled => {
++                let led = IrLed::for_path(node);
++                if led.is_none() {
++                    warn!("No IR emitter profile for {node}; continuing without illumination");
++                }
++                led
++            }
++            _ => None,
++        };
++        let led = match found {
++            Some(led) => {
++                let users = {
++                    let mut users = emitter_users();
++                    let count = users.entry(led.node().to_string()).or_insert(0);
++                    *count += 1;
++                    *count
++                };
++                refresh_pending = led.needs_stream_refresh();
++                lit_window = led.max_lit_stream().map(LitWindow::new);
++                if led.arms_after_stream() {
++                    // A 1 left over from a crashed capture would make the arm a no-op write.
++                    if users == 1
++                        && let Err(e) = led.set(false)
++                    {
++                        warn!("IR emitter reset before capture failed: {e:#}");
++                    }
++                    info!(
++                        "IR emitter {} on {} arms once the stream starts",
++                        led.device_name(),
++                        led.node()
++                    );
++                } else {
+                     match led.set(true) {
+                         Err(e) if refresh_pending => {
+                             info!(
+@@ -349,19 +395,25 @@ impl EmitterGuard {
+                             activation_message = Some(message);
+                         }
+                     }
+-                    Some(led)
+                 }
+-                None => {
+-                    warn!("No IR emitter profile for {node}; continuing without illumination");
+-                    None
+-                }
+-            },
+-            _ => None,
++                Some(led)
++            }
++            None => None,
+         };
+         Self {
+             led,
+             activation_message,
+             refresh_pending,
++            lit_window,
++        }
++    }
++
++    fn inert() -> Self {
++        Self {
++            led: None,
++            activation_message: None,
++            refresh_pending: false,
++            lit_window: None,
+         }
+     }
+ 
+@@ -369,18 +421,42 @@ impl EmitterGuard {
+         self.activation_message.as_deref()
+     }
+ 
+-    fn stream_started(&mut self) {
++    /// Called on every frame of `cam`: the first frame of a stream arms an emitter that needs a
++    /// running stream. An emitter that goes dark after `MAX_LIT_STREAM` only lights again on a
++    /// new stream, so past that the stream is restarted and the next frame arms it again.
++    fn stream_started(&mut self, cam: &mut Camera) {
++        let Some(led) = &self.led else {
++            return;
++        };
++        let now = Instant::now();
++        if let Some(window) = &mut self.lit_window
++            && window.expired(now)
++        {
++            window.closed();
++            // 0 first, so the arm on the new stream is a change the driver sees.
++            if let Err(e) = led.set(false) {
++                warn!("IR emitter reset before the stream restart failed: {e:#}");
++            }
++            match cam.restart_stream() {
++                Ok(()) => info!("IR stream restarted to light the emitter again"),
++                Err(e) => warn!("IR stream restart failed: {e:#}"),
++            }
++            self.refresh_pending = true;
++            return;
++        }
+         if !std::mem::take(&mut self.refresh_pending) {
+             return;
+         }
+-        if let Some(led) = &self.led {
+-            match led.set(true) {
+-                Ok(()) => info!(
+-                    "IR emitter re-applied via {} after the stream started",
+-                    led.device_name()
+-                ),
+-                Err(e) => warn!("IR emitter activate failed after the stream started: {e}"),
+-            }
++        match led.set(true) {
++            Ok(()) => info!(
++                "IR emitter re-applied via {} after the stream started",
++                led.device_name()
++            ),
++            Err(e) => warn!("IR emitter activate failed after the stream started: {e}"),
++        }
++        // A failed arm still opens the window, so a dark stream is retried on a fresh one.
++        if let Some(window) = &mut self.lit_window {
++            window.lit(now);
+         }
+     }
+ }
+@@ -1104,7 +1180,8 @@ mod tests {
+                 &CameraKind::Rgb {
+                     source: "primary".to_string()
+                 },
+-                true
++                true,
++                Some(("/dev/v4l-subdev-absent", None))
+             )
+             .led
+             .is_none()
+@@ -1115,13 +1192,32 @@ mod tests {
+                     source: "primary".to_string(),
+                     node: "/dev/null".to_string()
+                 },
+-                false
++                false,
++                Some(("/dev/v4l-subdev-absent", None))
+             )
+             .led
+             .is_none()
+         );
+     }
+ 
++    #[test]
++    fn an_unusable_emitter_subdev_leaves_the_capture_without_illumination() {
++        use super::EmitterGuard;
++        use gaze_vision::camera::CameraKind;
++
++        let guard = EmitterGuard::engage(
++            &CameraKind::Ir {
++                source: "name:gaze no such entity".to_string(),
++                node: String::new(),
++            },
++            true,
++            Some(("name:gaze no such entity", Some("illuminator_1"))),
++        );
++        assert!(guard.led.is_none());
++        assert!(guard.lit_window.is_none());
++        assert!(guard.activation_message().is_none());
++    }
++
+     #[test]
+     fn only_one_benchmark_slot_is_available_at_a_time() {
+         use super::BenchmarkSlot;
+diff --git a/crates/gazed/src/daemon/verify.rs b/crates/gazed/src/daemon/verify.rs
+index aed3650..90117f6 100644
+--- a/crates/gazed/src/daemon/verify.rs
++++ b/crates/gazed/src/daemon/verify.rs
+@@ -969,7 +969,8 @@ impl AuthDaemon {
+ 
+                         let mut emitter = EmitterGuard::engage(
+                             &CameraKind::Ir { source: ir_device_clone.clone(), node: ir_node_clone.clone() },
+-                            emitter_enabled
++                            emitter_enabled,
++                            config_clone.cameras.ir_emitter_subdev(),
+                         );
+                         if let Some(message) = emitter.activation_message() {
+                             let _ = tx.blocking_send(VerifyMsg::Diagnostic(message.to_owned()));
+@@ -980,7 +981,10 @@ impl AuthDaemon {
+                             config_clone.cameras.ir_frame_size(),
+                             config_clone.cameras.ir_bridge_source(),
+                         ) {
+-                            Ok(c) => c,
++                            Ok(c) => c.with_sensor_mount(
++                                config_clone.cameras.ir_rotation(),
++                                config_clone.cameras.ir_mirror(),
++                            ),
+                             Err(e) => {
+                                 let _ = tx.blocking_send(VerifyMsg::Unavailable(Spectrum::Ir, format!("IR Camera open error: {e}")));
+                                 return;
+@@ -1003,7 +1007,7 @@ impl AuthDaemon {
+                             if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                                 break;
+                             }
+-                            emitter.stream_started();
++                            emitter.stream_started(&mut cam);
+ 
+                             let (frame_kind, luma) = dark_gate.classify_with_luma(&frame);
+                             tracing::debug!(
+diff --git a/crates/gazed/src/main.rs b/crates/gazed/src/main.rs
+index 7bbbd6b..a1958b2 100644
+--- a/crates/gazed/src/main.rs
++++ b/crates/gazed/src/main.rs
+@@ -24,6 +24,17 @@ use tracing_subscriber::EnvFilter;
+ use zbus::connection::Builder;
+ 
+ fn warn_on_ir_misconfig(cameras: &gaze_core::config::CameraConfig) {
++    if let Err(e) = cameras.validate_ir_emitter_and_rotation() {
++        warn!("{e}; the IR emitter sub-device and rotation are ignored");
++    } else if cameras.emitter_enabled
++        && let Some((device, control)) = cameras.ir_emitter_subdev()
++    {
++        // Resolved again at each capture, since node numbers can move after this check.
++        match gaze_core::ir::led::IrLed::for_subdev(device, control) {
++            Ok(led) => info!("IR emitter: {} at {}", led.device_name(), led.node()),
++            Err(e) => warn!("cameras.ir_emitter_device {device:?} is not usable yet: {e:#}"),
++        }
++    }
+     if let Some((node, resolved)) = ir_misconfig_diagnostic(
+         cameras.ir.trim(),
+         cameras.emitter_enabled,
+diff --git a/crates/gazed/tests/hyprnux_packaging.rs b/crates/gazed/tests/hyprnux_packaging.rs
+index 6b98ae4..4301021 100644
+--- a/crates/gazed/tests/hyprnux_packaging.rs
++++ b/crates/gazed/tests/hyprnux_packaging.rs
+@@ -81,7 +81,10 @@ fn the_hardened_unit_opens_only_video_and_tpm_devices() {
+ 
+ #[test]
+ fn the_hardened_unit_hides_homes_but_keeps_pipewire_sockets() {
+-    assert_eq!(unit_values(HARDENED_UNIT, "InaccessiblePaths"), ["/home /root"]);
++    assert_eq!(
++        unit_values(HARDENED_UNIT, "InaccessiblePaths"),
++        ["/home /root"]
++    );
+     assert_eq!(unit_values(HARDENED_UNIT, "ProtectHome"), ["read-only"]);
+     // A private network namespace would cut the udev uevents GStreamer's
+     // V4L2 device monitor follows over netlink.
+@@ -134,6 +137,57 @@ fn the_hyprnux_config_is_ir_only_with_the_ir_anti_spoof_model() {
+     config.duress.validate().unwrap();
+ }
+ 
++/// The commented `key = value` examples of the config, first value of each key.
++fn commented_camera_examples(contents: &str) -> String {
++    let mut seen = std::collections::HashSet::new();
++    let mut table = String::from("[cameras]\n");
++    for line in contents.lines() {
++        let Some(example) = line.strip_prefix("#   ") else {
++            continue;
++        };
++        let Some((key, _)) = example.split_once(" = ") else {
++            continue;
++        };
++        if key.chars().all(|c| c.is_ascii_lowercase() || c == '_') && seen.insert(key.to_string()) {
++            table.push_str(example);
++            table.push('\n');
++        }
++    }
++    table
++}
++
++#[test]
++fn the_hyprnux_config_examples_name_the_ir_nodes_by_name_and_parse() {
++    let contents = std::fs::read_to_string(HYPRNUX_CONFIG).unwrap();
++    let examples = commented_camera_examples(&contents);
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("examples.toml");
++    std::fs::write(&path, &examples).unwrap();
++    let config = gaze_core::config::Config::load_from(path.to_str().unwrap()).unwrap();
++    config.cameras.validate().unwrap();
++    assert!(
++        gaze_core::config::unknown_config_keys(&examples).is_empty(),
++        "{examples}"
++    );
++    assert_eq!(config.cameras.ir, "name:Intel IPU6 ISYS Capture 8");
++    assert_eq!(
++        config.cameras.ir_emitter_subdev(),
++        Some(("name:hm1092", Some("illuminator_1")))
++    );
++    assert_eq!(config.cameras.ir_rotation(), 180);
++    assert!(!config.cameras.ir_mirror());
++    // Node numbers move, so no example may pin one.
++    for line in examples.lines() {
++        assert!(!line.contains("/dev/video"), "{line}");
++        assert!(!line.contains("/dev/v4l-subdev"), "{line}");
++    }
++    // The shipped values stay off.
++    let shipped = gaze_core::config::Config::load_from(HYPRNUX_CONFIG).unwrap();
++    assert!(!shipped.cameras.emitter_enabled);
++    assert!(shipped.cameras.ir_emitter_subdev().is_none());
++    assert_eq!(shipped.cameras.ir_rotation(), 0);
++}
++
+ #[test]
+ fn the_hyprnux_config_keeps_templates_encrypted_without_a_tpm() {
+     let config = gaze_core::config::Config::load_from(HYPRNUX_CONFIG).unwrap();
+diff --git a/packaging/hyprnux/README.md b/packaging/hyprnux/README.md
+index c878349..0a91069 100644
+--- a/packaging/hyprnux/README.md
++++ b/packaging/hyprnux/README.md
+@@ -10,7 +10,11 @@ Hyprnux repository installs them, with the model weights.
+ - `config.toml`: `/etc/gaze/config.toml`, IR only (`rgb = ""`), `ir_model = true`,
+   `host_key_fallback = true` (no TPM: root-only key file, the daemon reports
+   `StorageProtection = "host-key"` for Settings to warn).
+-  `cameras.ir` is set per machine.
++  `cameras.ir` is set per machine, preferably as `name:<V4L2 entity>` or a
++  `/dev/v4l/by-path/` link, since `/dev/videoN` numbers move. The emitter
++  (`ir_emitter_device`, `ir_emitter_control`) and the frame orientation
++  (`ir_rotation`, `ir_mirror`) are commented examples for the hm1092 laptop;
++  `emitter_enabled` stays `false`.
+ 
+ ## IR input: what Gaze expects and what the IR sensor gives
+ 
+@@ -21,7 +25,8 @@ Hyprnux repository installs them, with the model weights.
+ | Size | source caps free, or forced by `ir_frame_width/height`; the appsink then asks `height=480`, PAR 1/1, so `videoscale` rescales | one mode, 648x368, so about 845x480 after `videoscale` |
+ | Pipeline setup | opens the node only | media links and subdev formats must be set first (media controller) |
+ | Exposure | none (Gaze never sets it) | no auto exposure; `EXPOSURE`, `ANALOGUE_GAIN`, `DIGITAL_GAIN` by hand |
+-| Emitter | UVC extension unit only | driven by the sensor stack |
++| Emitter | UVC extension unit, I2C profile, or a control on a V4L2 sub-device (`ir_emitter_device`, `ir_emitter_control`), written once the stream runs, 0 at the end; a stream restarts before `MAX_LIT_STREAM` (9 s) | `illuminator_1` on the sensor sub-device, lit only while a stream runs, cut about 10 s into it until the next stream start |
++| Orientation | `ir_rotation` (0, 180) then `ir_mirror`, before the selfie mirror | init table sets mirror + flip: 180 degrees |
+ 
+ Model inputs on that frame (648x368 from the sensor, about 845x480 BGR in
+ Gaze, from `camera_pipeline` and the appsink caps in
+@@ -33,5 +38,6 @@ of `ir_threshold` or more. A face of 120 to 300 pixels fits all three.
+ 
+ Open questions before IR-only auth can work: does GStreamer map `Y10` from this
+ node; who sets the media links and exposure (a relay feeding a v4l2loopback
+-node, declared with `ir_source_marker`, or a direct node); is the emitter on
+-during capture; does the FLIR model score this sensor's IR band as live.
++node, declared with `ir_source_marker`, or a direct node); does the emitter
++light under gazed (the sub-device control is not yet tried on the sensor); does
++the FLIR model score this sensor's IR band as live.
+diff --git a/packaging/hyprnux/config.toml b/packaging/hyprnux/config.toml
+index 251fb41..35d548a 100644
+--- a/packaging/hyprnux/config.toml
++++ b/packaging/hyprnux/config.toml
+@@ -17,16 +17,36 @@ level = "medium"
+ [cameras]
+ # Hyprnux: IR only. The RGB camera never authenticates.
+ rgb = ""
+-# Hyprnux: the IR node is set per machine. Two shapes:
++# Hyprnux: the IR node is set per machine, by name: node numbers move between boots and
++# the camera relay's v4l2loopback takes the low ones. Shapes:
++#   capture node by its V4L2 entity name (/sys/class/video4linux/*/name):
++#     ir = "name:<entity>"
++#   capture node by its udev link:   ir = "/dev/v4l/by-path/<link>"
+ #   direct ISYS capture node:   ir = "/dev/videoN"
+ #   privileged relay (v4l2loopback) of that node, with its root-owned marker:
+ #     ir = "/dev/videoM"
+ #     ir_source_marker = "/run/<bridge>/source"
+ #     ir_source_driver = "<bound driver of the ISYS node>"
+ # Empty, gazed has no IR camera and face authentication stays off.
++# Intel IPU6 laptop with the hm1092 IR sensor:
++#   ir = "name:Intel IPU6 ISYS Capture 8"
++#   (or ir = "/dev/v4l/by-path/pci-0000:00:05.0-video-index8")
+ ir = ""
+-# Hyprnux: the IR LED is driven by the sensor stack, not by Gaze's UVC control.
++# Hyprnux: off by default. A MIPI sensor's emitter is a control on its V4L2 sub-device:
++# name the sub-device (name:<entity>; a sensor's "<bus>-<address>" suffix can be left
++# out, its I2C bus number is dynamic) and the control (kernel or v4l2-ctl name, default
++# "illuminator_1"). gazed writes 1 once the stream runs, restarts a stream that would
++# outlive the driver's ~10 s emitter cut-off, and writes 0 when capture ends.
++# Unset, Gaze looks for a UVC or I2C emitter on the IR node. For the hm1092 laptop:
++#   emitter_enabled = true
++#   ir_emitter_device = "name:hm1092"
++#   ir_emitter_control = "illuminator_1"
+ emitter_enabled = false
++# Hyprnux: how the IR sensor's frames come out, undone before detection: ir_rotation
++# (0 or 180) then ir_mirror (left-right). The hm1092 init table sets mirror + flip, a
++# 180-degree turn, so that laptop needs (until a sensor fix):
++#   ir_rotation = 180
++#   ir_mirror = false
+ # The IR sensor has a single 648x368 mode; uncomment if negotiation picks another.
+ # ir_frame_width = 648
+ # ir_frame_height = 368
+-- 
+2.56.1
+

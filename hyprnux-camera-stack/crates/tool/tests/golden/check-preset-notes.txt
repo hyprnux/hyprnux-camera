@@ -1,0 +1,5 @@
+2  label          ok
+3  label-fr       ignored: 3 is not text in quotes, 1 to 64 characters
+4  preset         ignored: a preset cannot name another preset
+5  contrast       ok
+6  sensor         ignored: "OV 8" is not a sensor name in quotes, such as "ov08x40"

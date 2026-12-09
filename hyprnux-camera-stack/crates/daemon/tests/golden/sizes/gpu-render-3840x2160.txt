@@ -1,0 +1,8 @@
+# hyprnux-camera-stack golden reference: the GPU render of fixed synthetic raws at 3840x2160 (this machine)
+# A size offered after L0 (shipped settings), recorded once by
+# the lot that adds it (HYPRNUX_CAMERA_GOLDEN_WRITE=sizes writes a
+# missing file only). NEVER rewrite it: a difference is a change
+# of that size's picture.
+# gpu: Intel(R) Graphics (ARL) (driver version 0x6803001)
+chart Nv12 3840x2160 look (1.0, 2.2, 1.0) lift 1 wb [1.6738, 1.0, 1.0, 1.7645] dg 1 again 1 | raw 572bcf403c555603 tone 9dd8f77d5e598030 stats 9fe25f417451b659 out c6cfb854c2bb2b75
+edges Nv12 3840x2160 look (1.0, 2.2, 1.0) lift 1 wb [1.6738, 1.0, 1.0, 1.7645] dg 1 again 1 | raw 6cd5f63918d7863c tone 9dd8f77d5e598030 stats 199d37f21ab40161 out 952a41c41d893692

@@ -1,0 +1,344 @@
+#!/usr/bin/bash
+# Hyprnux (hyprnux-camera-relay package): feeds the "Hyprnux Camera" virtual
+# device from PipeWire, only while an application reads it.
+# Installed as /usr/lib/hyprnux-camera-relay/camera-relay
+# Started by the user unit hyprnux-camera-relay.service.
+#
+# v4l2-relayd (Canonical, GPL-2.0, built by this package) keeps the
+# device's output open with a black still frame, so the device stays
+# announced as a camera (v4l2loopback exclusive caps) and applications list
+# it. It reads the PipeWire camera only while an application streams from
+# the device: v4l2loopback sends a client-usage event, count 1 when a reader
+# starts streaming, 0 when it stops or closes the device. At 1 the input
+# pipeline goes to PLAYING; at 0 back to NULL: the PipeWire stream ends,
+# the camera node pauses, the camera service stops the sensor, the LED
+# goes off. v4l2-relayd adds the appsink of the input itself, with the caps
+# of the output appsrc.
+#
+# Input: the built-in colour camera, found in PipeWire's live state
+# (pw-dump): a Video/Source node that offers at least one colour picture
+# format, and is one of two kinds (20261120.1):
+# - the Hyprnux camera stack's node (hyprnux-camera-stack, node.name
+#   "hyprnux-camera.<id>", priority.session 2000, any device.api), on the
+#   machines that switched to the Rust stack;
+# - a libcamera node (device.api "libcamera", node.name
+#   "libcamera_input..."), on the IPU6 machines that keep libcamera.
+# An infrared sensor offers no colour format (no format at all, or GRAY
+# only): it is never chosen. Our own device is a V4L2 node (node.name
+# "v4l2_input..."), neither kind, and stays out of PipeWire
+# (51-hyprnux-camera-relay.conf): the relay never reads itself. Several
+# colour cameras: the highest priority.session first (the stack's node at
+# 2000), then the lowest object.serial.
+# At session start WirePlumber may not have listed the cameras yet. So the
+# relay waits for the colour camera on PipeWire's events (pw-dump
+# --monitor): the whole state first, then each change. pw-dump sleeps
+# between events (no timer, no polling); it is stopped as soon as a colour
+# camera is listed, and v4l2-relayd starts. The answer comes as the events
+# come, the stream still open (watch_events says why, link by link).
+# PipeWire's life cycle is the unit's, as for wireplumber.service: the unit
+# is bound to pipewire.service and wanted by it, so systemd stops the relay
+# when PipeWire stops, restarts or dies, and starts it again with PipeWire.
+# The relay keeps no reconnection of its own: when the stream ends anyway
+# with no colour camera (PipeWire died before systemd stopped the relay, or
+# pw-dump ended alone), exit 74 and the unit starts it again.
+# No colour camera on the machine: the relay waits, asleep, for the session.
+# The camera is named by its node.name (pipewiresrc target-object), not by
+# the default video source: a default the user chose (a USB webcam) does
+# not change it. That webcam is a /dev/video device of its own, which
+# applications list next to Hyprnux Camera. Through PipeWire, the camera
+# stays shared with browsers and other PipeWire applications.
+# Output: YUY2 (YUYV), which Chromium's and WebRTC's V4L2 code both read,
+# 1280x720 (the camera's size floor: the stack's first format, or the
+# floor of libcamera's software ISP settings), 30/1, square
+# pixels (a picture of another shape gets side bands, it is not stretched).
+#
+# Cadence: 30 frames a second at most, and never a backlog.
+# - videorate skip-to-first=true: v4l2-relayd gives the input the output's
+#   base time (v4l2-relayd.c:218-222), so pipewiresrc do-timestamp stamps the
+#   first frame with the time since the relay started (hours). videorate's
+#   default (skip-to-first false, gstvideorate.c) fills from the segment
+#   start, 0: (seconds since start) x 30 copies of that first frame, made
+#   at once. They hold the same memory, whose 16-bit share counter wraps
+#   (gstminiobject.c SHARE_ONE = 1 << 16, no bound): each run of 65536 frees
+#   logs "assertion 'state >= SHARE_ONE' failed". Measured on 2026-11-16:
+#   about 455 writes a second for minutes, the reader shown the first frame
+#   only, the relay up to 862 MB, 131072 then 65536 such lines.
+# - videorate max-duplication-time=1 s: after a camera stall, no burst of
+#   copies to fill the hole.
+# - appsrc max-buffers=2 leaky-type=downstream: v4l2-relayd pushes each
+#   input frame into the appsrc without looking (v4l2-relayd.c:173-181), and
+#   v4l2sink sync=false writes them as fast as they come (v4l2loopback never
+#   makes its writer wait). At most 2 frames wait; when full, the oldest is
+#   dropped, the newest kept.
+#
+# Log: v4l2-relayd logs through GStreamer only (GST_ERROR, GST_DEBUG,
+# category V4L2_RELAYD); its -d sets GLib log levels it never uses. So
+# GST_DEBUG is set here: errors only, or a detailed log in debug mode. It
+# goes to stderr, hence the journal. The GStreamer registry stays the
+# user's own: nothing here sets GST_REGISTRY.
+# One category is off in the product: v4l2allocator. v4l2loopback 0.15.x
+# returns from DQBUF on its output a buffer the writer never queued (its
+# outbufs_list is filled at REQBUFS, v4l2loopback.c prepare_buffer_queue()
+# and vidioc_dqbuf()); after each frame v4l2sink drains its queue without
+# waiting (gstv4l2bufferpool.c gst_v4l2_buffer_pool_release_buffers()), gets
+# that buffer and logs "buffer N was not queued, this indicate a driver bug"
+# (gstv4l2allocator.c gst_v4l2_allocator_dqbuf()), about 15 lines a second
+# while an application watches. The frame itself was written at QBUF, before
+# that drain: nothing is lost, the line is noise. A real failure of the
+# output still ends the pipeline and is logged by V4L2_RELAYD (bus error).
+# Upstream fix: v4l2loopback pull request 656. The debug mode keeps the
+# category, and logs one v4l2sink line per frame shown ("render buffer"):
+# its GStreamer times give the output frame rate.
+#
+# Settings, unset in the product, checked here:
+#   HYPRNUX_CAMERA_RELAY_TARGET  node.name or object.serial of one of the
+#                                colour cameras found, instead of the first
+#   HYPRNUX_CAMERA_RELAY_DEBUG   1: detailed GStreamer log (and v4l2-relayd -d)
+#   HYPRNUX_CAMERA_RELAY_LINK    the device, instead of /dev/hyprnux-camera
+#   HYPRNUX_CAMERA_RELAY_BIN     the v4l2-relayd binary, instead of ours
+#   HYPRNUX_CAMERA_SYSFS         a fake /sys (tests/test-sans-camera.sh)
+#   --print                      print the command, run nothing (it waits
+#                                for the camera as the relay does)
+#   --camera                     print the node.name of the camera chosen
+#                                in PipeWire's state now (no wait)
+# Exit codes:
+#   75  nothing to feed: no device; or (--camera) no colour camera in
+#       PipeWire now. Not a failure, no restart.
+#   74  PipeWire's event stream ended before a colour camera was
+#       listed. The unit starts the relay again (Restart=always); when
+#       PipeWire itself is down, systemd has stopped the relay already
+#       (BindsTo=) and starts it with PipeWire (pipewire.service.wants/).
+#   69  the device is no usable output (not our v4l2loopback device, not a
+#       character device, not writable). v4l2-relayd does not check it: an
+#       output that cannot start leaves it running, silent, doing nothing
+#       (v4l2-relayd.c:419-424, 460-464). The unit restarts the relay; at
+#       its start limit the unit fails and the user is told (OnFailure).
+#   78  a bad setting or a missing tool. No restart.
+set -euo pipefail
+
+readonly LABEL="Hyprnux Camera"
+readonly WIDTH=1280 HEIGHT=720 FPS=30
+# videorate fills no gap longer than this (ns): 1 s (see Cadence above).
+readonly MAX_DUP_NS=1000000000
+readonly RELAYD=${HYPRNUX_CAMERA_RELAY_BIN:-/usr/lib/hyprnux-camera-relay/v4l2-relayd}
+readonly LINK=${HYPRNUX_CAMERA_RELAY_LINK:-/dev/hyprnux-camera}
+readonly SYSFS=${HYPRNUX_CAMERA_SYSFS:-/sys}
+# GStreamer levels: 0 none, 1 error, 2 warning, 4 info, 5 debug, 6 log.
+# Read from left to right, a later entry wins.
+readonly GST_LOG_PRODUCT='*:1,v4l2allocator:0'
+readonly GST_LOG_DEBUG='*:2,V4L2_RELAYD:6,pipewiresrc:4,v4l2sink:5'
+
+# The colour cameras in pw-dump's JSON, best first: "node.name object.serial"
+# per line. A format is a string, or a choice (an object of strings). GRAY*
+# formats are those of a mono (infrared) sensor. The two kinds of camera
+# node (see Input above): the stack's by its node.name alone, libcamera's by
+# its device.api and node.name. Names that GStreamer could not take in a
+# pipeline description are left out.
+readonly JQ_COLOUR='
+[ .[]
+  | select(.type == "PipeWire:Interface:Node")
+  | (.info.props // {}) as $p
+  | select($p["media.class"] == "Video/Source")
+  | (($p["node.name"] // "") | tostring) as $n
+  | select(($n | test("^hyprnux-camera\\.[A-Za-z0-9_.:-]+$"))
+           or ($p["device.api"] == "libcamera"
+               and ($n | test("^libcamera_input[A-Za-z0-9_.:-]*$"))))
+  | select([ (.info.params.EnumFormat // [])[]
+             | select(.mediaType == "video" and .mediaSubtype == "raw")
+             | (.format | if type == "object" or type == "array" then .[] else . end)
+             | strings
+             | select(test("^(GRAY|UNKNOWN|ENCODED)") | not) ] | length > 0)
+  | { name: $p["node.name"],
+      serial: (($p["object.serial"] // 0) | tonumber),
+      prio: (($p["priority.session"] // 0) | tonumber) } ]
+| sort_by([-.prio, .serial])
+| .[]
+| "\(.name) \(.serial)"'
+
+# The colour cameras of the first PipeWire state that lists one, as
+# JQ_COLOUR prints them; nothing when the input ends first. The input is
+# pw-dump's JSON arrays (one, or with --monitor one per change). The objects
+# are kept by id and merged, so a change that carries part of an object
+# counts too; {"id": N, "info": null} removes object N.
+readonly JQ_FIRST='
+first(foreach inputs as $batch ({};
+        reduce ($batch | arrays | .[] | objects) as $o (.;
+          ($o.id | tostring) as $k
+          | if ($o | has("info")) and $o.info == null then del(.[$k])
+            else .[$k] = ((.[$k] // {}) * $o) end);
+        [ [ .[] ] | '"$JQ_COLOUR"' ] | select(length > 0)))
+| .[]'
+
+log() { printf 'hyprnux-camera-relay: %s\n' "$*" >&2; }
+fail_config() {
+    log "$*"
+    exit 78
+}
+fail_output() {
+    log "$*"
+    exit 69
+}
+nothing_to_feed() {
+    log "$*"
+    exit 75
+}
+stream_ended() {
+    log "$*"
+    exit 74
+}
+
+if (( $# > 1 )); then
+    fail_config "one argument at most"
+fi
+mode=run
+case ${1:-} in
+    --print) mode=print ;;
+    --camera) mode=camera ;;
+    '') ;;
+    *) fail_config "unknown argument: $1" ;;
+esac
+
+target=${HYPRNUX_CAMERA_RELAY_TARGET:-}
+debug=${HYPRNUX_CAMERA_RELAY_DEBUG:-0}
+if [[ -n $target && ! $target =~ ^[A-Za-z0-9_.:-]+$ ]]; then
+    fail_config "bad target: $target"
+fi
+if [[ $debug != 0 && $debug != 1 ]]; then
+    fail_config "bad debug value: $debug"
+fi
+for tool in pw-dump jq; do
+    command -v "$tool" >/dev/null || fail_config "$tool is missing"
+done
+
+# Sets list to the colour cameras of the first state of PipeWire's event
+# stream that lists one, or to nothing when the stream ends first. No link
+# of this chain waits for the end of the stream:
+# - pw-dump prints each state as one JSON array ending in "]\n", its output
+#   line-buffered (PipeWire 1.6.11 src/tools/pw-dump.c, setlinebuf());
+# - jq reads its input with fgets(), which returns at each newline, and
+#   hands each array to the filter once parsed (jq 1.8.2 src/util.c,
+#   jq_util_input_read_more(), jq_util_input_next_input());
+# - first() stops the filter at the first state that lists a colour
+#   camera; jq prints it and ends (-n: no other input is read), its exit
+#   flushes its output and closes the pipe, and $(...) returns then, the
+#   stream still open (tests/test-sans-camera.sh: "stream stays open").
+watch_events() {
+    local events pid
+    exec {events}< <(exec pw-dump --monitor --no-colors 2>/dev/null)
+    pid=$!
+    list=$(jq -n -r "$JQ_FIRST" <&"$events" 2>/dev/null) || list=
+    exec {events}<&-
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+}
+
+# Sets camera to the node.name of the colour camera to read. once: from
+# PipeWire's state now. wait: from PipeWire's events, until one is listed.
+pick_camera() {
+    local -a found=()
+    local line list=
+    if [[ $1 == once ]]; then
+        list=$(pw-dump 2>/dev/null | jq -n -r "$JQ_FIRST" 2>/dev/null) || list=
+    else
+        log "waiting for a colour camera in PipeWire"
+        watch_events
+    fi
+    while read -r line; do
+        [[ -n $line ]] && found+=("$line")
+    done <<<"$list"
+    if (( ${#found[@]} == 0 )); then
+        if [[ $1 == once ]]; then
+            nothing_to_feed "no colour camera in PipeWire: nothing to feed"
+        fi
+        stream_ended "no colour camera in PipeWire, and its event stream ended: started again by the unit"
+    fi
+    if [[ -z $target ]]; then
+        camera=${found[0]%% *}
+        return 0
+    fi
+    for line in "${found[@]}"; do
+        if [[ $target == "${line%% *}" || $target == "${line##* }" ]]; then
+            camera=${line%% *}
+            return 0
+        fi
+    done
+    fail_config "target $target is not a colour camera"
+}
+
+camera=
+if [[ $mode == camera ]]; then
+    pick_camera once
+    printf '%s\n' "$camera"
+    exit 0
+fi
+
+if [[ ! -e $LINK ]]; then
+    nothing_to_feed "no $LINK: nothing to feed"
+fi
+dev=$(readlink -f -- "$LINK")
+node=${dev##*/}
+if [[ ! $dev =~ ^/[A-Za-z0-9_./-]+$ ]]; then
+    fail_output "$LINK points to $dev: a path a GStreamer pipeline cannot take"
+fi
+if [[ ! $node =~ ^video[0-9]+$ ]]; then
+    fail_output "$LINK points to $dev, not a video device"
+fi
+sys=$SYSFS/class/video4linux/$node
+if [[ ! -r $sys/name || $(<"$sys/name") != "$LABEL" ]]; then
+    fail_output "$dev is not the \"$LABEL\" device"
+fi
+
+# The output must be our v4l2loopback device, ready to be written.
+check_output() {
+    local want got
+    # A v4l2loopback device is virtual (no "device" link in sysfs) and has
+    # the module's own attributes (max_openers, buffers); a camera's
+    # capture node has neither.
+    if [[ -e $sys/device || ! -e $sys/max_openers || ! -e $sys/buffers ]]; then
+        fail_output "$dev is not a v4l2loopback device"
+    fi
+    if [[ ! -c $dev ]]; then
+        fail_output "$dev is not a character device"
+    fi
+    want=$(<"$sys/dev")
+    got=$(stat -L -c '%Hr:%Lr' -- "$dev")
+    if [[ $want != "$got" ]]; then
+        fail_output "$dev is device $got, $node is $want"
+    fi
+    if [[ ! -w $dev ]]; then
+        fail_output "$dev cannot be written by this user"
+    fi
+}
+
+pick_camera wait
+input="pipewiresrc client-name=hyprnux-camera-relay do-timestamp=true target-object=$camera"
+input+=" ! videoscale ! videoconvert ! videorate skip-to-first=true max-duplication-time=$MAX_DUP_NS"
+output="appsrc name=appsrc max-buffers=2 max-bytes=0 leaky-type=downstream caps=video/x-raw,format=YUY2,width=$WIDTH,height=$HEIGHT,framerate=$FPS/1,pixel-aspect-ratio=1/1"
+output+=" ! videoconvert ! v4l2sink name=v4l2sink device=$dev sync=false"
+args=(-i "$input" -o "$output")
+gst_debug=$GST_LOG_PRODUCT
+if (( debug )); then
+    gst_debug=$GST_LOG_DEBUG
+    args+=(-d)
+fi
+
+# One relay per device: v4l2loopback gives the output to one writer only,
+# and a second relay would fail and restart in a loop. A second session's
+# relay (fast user switch) waits here, asleep, until the first session ends
+# and its relay stops. The lock is taken on the device itself, which only
+# users with a right on the camera can open. --no-fork: v4l2-relayd takes
+# flock's place (env and flock exec it) and keeps the lock; the unit's main
+# process is v4l2-relayd itself, and a stop reaches it directly.
+cmd=(env "GST_DEBUG=$gst_debug" GST_DEBUG_NO_COLOR=1
+    flock --no-fork "$dev" "$RELAYD" "${args[@]}")
+if [[ $mode == print ]]; then
+    printf '%q ' "${cmd[@]}"
+    printf '\n'
+    exit 0
+fi
+check_output
+if [[ ! -x $RELAYD ]]; then
+    fail_config "$RELAYD is missing"
+fi
+log "PipeWire camera $camera to $dev, YUY2 ${WIDTH}x${HEIGHT} ${FPS}/1, while an application reads it"
+exec "${cmd[@]}"

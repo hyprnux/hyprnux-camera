@@ -1,0 +1,1 @@
+~/.config/hyprnux/camera/config.toml: not valid TOML at line 2, column 13: string values must be quoted, expected literal string; the file is ignored, its last good version stays

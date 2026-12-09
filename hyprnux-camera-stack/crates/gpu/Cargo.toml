@@ -1,0 +1,35 @@
+[package]
+name = "hyprnux-camera-stack-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: this crate is a library others may reuse.
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "Vulkan compute device, dma-buf import and WGSL kernels of the Hyprnux camera stack"
+
+[dependencies]
+# The kernel calls: dma-buf fds, sync_file waits, memfd mappings.
+hyprnux-camera-stack-uapi = { path = "../uapi" }
+# Raw Vulkan 1.3. `loaded`: the loader is opened at run time, so the crate
+# builds without the Vulkan SDK. No wgpu: it imports no dma-buf as a buffer and
+# takes no external sync_file (see the design document, "GPU").
+ash = "0.38"
+# The probe report and the run facts are serialised by the tool.
+serde = { version = "1", features = ["derive"] }
+# The library's error type, as in uapi.
+thiserror = "2"
+
+[features]
+# The S9 bench's device-loss injection (`ComputeDevice::inject_device_loss`).
+# Off by default: without it the frame path has no injection point at all.
+# The tool, which is the bench, turns it on.
+fault-injection = []
+
+[build-dependencies]
+# The stack's WGSL compilation rules (naga at build time only: the shipped
+# binaries carry the SPIR-V words, not the compiler).
+hyprnux-camera-stack-kernel-build = { path = "../kernel-build" }
+
+[lints]
+workspace = true

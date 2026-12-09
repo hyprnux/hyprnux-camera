@@ -1,0 +1,20 @@
+# Face authentication (Gaze) on a laptop IR camera: Intel IPU6 capture with a
+# Himax hm1092 sensor. Read by gazed over /etc/gaze/config.toml; a key set here
+# wins over the same key there. Package hyprnux-gaze-profile-ipu6-hm1092,
+# README.md has the reasons.
+[cameras]
+# The IR frames: the IPU6 capture node, by entity name (its /dev/videoN number
+# changes with the probe order).
+ir = "name:Intel IPU6 ISYS Capture 8"
+# The IR emitter is the sensor's "Illuminator 1" V4L2 control on its
+# sub-device, named by entity prefix (the I2C bus number changes).
+emitter_enabled = true
+ir_emitter_device = "name:hm1092"
+ir_emitter_control = "illuminator_1"
+# The fixed hm1092 driver delivers the frames upright: no turn.
+ir_rotation = 0
+ir_mirror = false
+# Set on the emitter's sub-device before each stream start, put back after:
+# 720 exposure lines (32 ms of the 33 ms frame) instead of the driver's 180
+# light 52 frames of 75 instead of 36, twice as bright, at the same 30 frames/s.
+ir_sensor_controls = ["exposure=720"]

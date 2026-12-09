@@ -1,0 +1,5 @@
+#!/usr/bin/sh
+# The Camera page's provider (format hyprnux-camera-toml) for Settings: a
+# version 1 page's provider entry names one program with no arguments, so
+# this runs the tool's `settings provider` (crates/tool/src/provider.rs).
+exec /usr/bin/hyprnux-camera-stack-tool settings provider

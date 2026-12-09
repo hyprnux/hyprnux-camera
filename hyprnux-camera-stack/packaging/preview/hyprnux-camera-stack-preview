@@ -1,0 +1,2307 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: BSD-2-Clause
+"""hyprnux-camera-stack-preview: a live view of the colour camera, in a
+large window, at every size the camera offers, drawn in native pixels; and
+a bounded live view of the infrared sensor in the same window.
+
+The port to the Rust camera stack of hyprnux-camera-preview
+(hyprnux-camera-tuning): the same window, the colour picture read
+from the node the Hyprnux relay publishes; when the stack has none, from the
+node libcamera serves (the stack's settings then do not act on it).
+
+Two steps, one program:
+
+  hyprnux-camera-stack-preview      (launcher: what the Camera page's button
+                                    runs) reads the camera's sizes in
+                                    PipeWire, takes the screen of the
+                                    Settings window (else the focused one),
+                                    works out the window's size, asks
+                                    Hyprland to start
+                                    `hyprnux-camera-stack-preview --window`
+                                    there (floating, centred, same
+                                    workspace, no initial focus), waits for
+                                    the window's word (at most
+                                    READY_SECONDS after its own start, under
+                                    Settings' 10 s) and exits.
+  hyprnux-camera-stack-preview --window
+                                    the window itself, started by Hyprland
+                                    (so Settings' action timeout never stops
+                                    it). An ordinary window: it stays open
+                                    until it is closed.
+
+The window has a size list: every size the camera's PipeWire node offers,
+read at start (no list in this file), largest first. Picking a size starts
+the stream again at that size and resizes the window. The real size and
+the measured frame rate show beside it. Each size is drawn in native
+pixels: one image pixel is one screen pixel, at any screen scale (whole or
+fractional), never enlarged (a larger window centres it); in that mode no
+element scales the picture between the camera and the window. When the
+screen is too small for a size, one Lanczos pass in GStreamer reduces it to
+the largest size that fits, and the window says so with the ratio; « Native
+pixels » shows it unreduced, with scroll bars. PipeWire negotiates one
+format at a time on the camera: when another application streams it at
+another size, the window says who and at which size.
+
+The window reads the camera through PipeWire only (pipewiresrc), never
+/dev/video*: the Video/Source node the relay publishes, named
+hyprnux-camera.<camera id> (NODE_NAME), highest priority.session first.
+When the stack has no such node, a second lane takes the Video/Source
+node libcamera serves (libcamera_cameras: node.name libcamera_input.*,
+or device.api libcamera on the node or on its device), in a raw colour
+format, best first as well (chosen_camera: the stack's node always wins,
+whatever --target says; a --target outside the stack counts only when
+libcamera_cameras lists it). The picture shows, but the stack's settings
+do not act on that node: the window does not start the stream again when
+config.toml changes. The service applies a change of the camera's
+settings to the stream it runs on the stack's node, so the picture
+follows without a restart. When the relay does not
+say so on its node (property LIVE_PROP, "true"), the window falls back to
+the old way: it starts the stream again whenever
+~/.config/hyprnux/camera/config.toml changes (inotify on its folder:
+Settings saves by rename), so the camera opens again with the new file. It
+stops, and the camera is released, when its window is closed, on
+SIGTERM/SIGINT, or when --anchor-pid's process ends. One instance at a time
+(a lock in $XDG_RUNTIME_DIR).
+
+For tests: --source test (a software test pattern, no camera), --frames N
+(stop after N frames), --no-window (no display; frames are dropped),
+--size WxH, --scale S, --space WxH, --pw-dump FILE (sizes and holders read
+from a file), --watch FILE, --lock FILE, --no-anchor, --print, --ready
+FIFO (the window says its exit code there; the launcher makes it).
+
+Infrared: the « Colour / Infrared » list of the
+bar switches to a live view of the hm1092 infrared sensor, opened directly
+(V4L2 mmap, never PipeWire: WirePlumber hides it), nodes found by name in
+the media graph, 648x368 in native pixels, never written to disk. While it
+streams, the illuminator keepalive button is pressed every IR_BEAT_MS from
+a timer of the window's loop, and nothing else keeps the emitter on;
+the presses stop with the view (window closed, back to Colour, stream
+stopped). The view stops by itself after IR_VIEW_SECONDS, or
+--view-seconds N (10 to 90); the window stays open with « Restart ».
+Without the keepalive button (a driver older than hyprnux-camera-ir-dkms
+20261116.1) the view does not open: « after your restart » or « driver
+incomplete ». --infrared starts the window on Infrared: the colour camera opens only on
+a click on « Colour », never at start nor after a failed opening.
+
+Face unlock (gazed) comes first: the view does not open while the sensor
+streams (runtime_status active) or when the kernel answers EBUSY, and,
+once open, an inotify IN_OPEN watch on the capture node and the sensor
+subdevice (armed after the view's own opens) stops it at once on any other
+open: buffers freed, illuminator_1 put back, « Infrared taken by face
+unlock ». illuminator_1 is put back on every way out.
+
+--infrared --no-window [--frames N]: the infrared view without a window,
+for a trial on the machine. It prints one line, the frames received, the
+rate, illuminator_1 before and read back after; no frame is shown nor
+written.
+
+Exit codes (the Camera page's results): 0 the window opened (launcher) or
+ended well; 1 it did not start (stream error, camera held at another size,
+no display, no word from the window); 2 usage; 3 no Wayland or Hyprland
+session (or hyprctl could not be asked); 5 no colour camera (neither the
+stack's node nor a libcamera one); 6 a preview is already open; 7 Hyprland
+refused to start the window (hyprctl exits 0 even then: only the exact
+reply "ok" is taken for success).
+"""
+
+import argparse
+import ctypes
+import errno
+import fcntl
+import json
+import math
+import mmap
+import os
+import re
+import resource
+import select
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+from collections import deque
+
+# Infrared view: stops by itself after this many seconds by default. 30 s
+# while the LED's heat over minutes is not measured.
+IR_VIEW_SECONDS = 30
+# --view-seconds N: another length for one launch, within these bounds
+# (a 120 s view kept the emitter on with presses, measured 2026-11-17).
+IR_VIEW_MIN, IR_VIEW_MAX = 10, 90
+
+T_START = time.monotonic()
+
+APP_ID = "org.hyprnux.CameraPreview"
+SETTINGS_CLASS = "hyprnux-settings"
+SETTINGS_EXE = "/usr/bin/hyprnux-settings"
+PROG = "hyprnux-camera-stack-preview"
+CLIENT_NAME = PROG
+# The relay's node: node.name hyprnux-camera.<camera id> (crates/relay,
+# node.rs), the rule the gst-launch preview of 20261120 used with pw-dump.
+NODE_NAME = re.compile(r"^hyprnux-camera\.[A-Za-z0-9_.:-]+$")
+# A node property the relay sets to "true" while the service applies a
+# settings change to the running stream (live reload). Without it, a change
+# of the watched file starts the stream again (the old way).
+LIVE_PROP = "hyprnux.camera.live-options"
+# The second lane: a node libcamera serves, taken only when the stack has
+# none. Its node.name is the name pipewire gives it, so a plain safe name
+# (no leading dash, for the command line); --target accepts it.
+LIBCAMERA_NAME = re.compile(r"^[A-Za-z0-9_.:][A-Za-z0-9_.:-]*$")
+# Exit codes of the launcher. The Camera page (settings.d/page.json) lists
+# 0, 1, 3, 5 and 6; 2 (usage) and 7 (Hyprland refused) get their entries
+# with step E8 (tests/preview/test_layout.py, PENDING_E8).
+RC_OK, RC_FAILED, RC_USAGE, RC_NO_SESSION, RC_NO_CAMERA, RC_OPEN = 0, 1, 2, 3, 5, 6
+RC_HYPR_REFUSED = 7
+# The launcher waits for the window's word until this many seconds after
+# its own start: Settings stops the button's program at 10 s.
+READY_SECONDS = 8.5
+# Margin to the free area's edges and the bar's height (logical pixels):
+# the launcher sizes the window with BAR_H; the window measures its bar.
+# No margin: a 3840x2160 picture then fits in native pixels on a 3840x2400
+# screen at any scale (2160 + the bar + a top bar).
+GAP = 0
+BAR_H = 48
+MIN_W = 480
+# The window opens at 1080p: the size calls ask for most, and it fits in
+# native pixels on a 1920x1200 logical screen and on any larger one. The
+# size list still starts with the camera's full image, the largest.
+PREFERRED = (1920, 1080)
+# GStreamer format -> GdkMemoryFormat: the texture takes the camera's bytes
+# as they are (no conversion element). Order: no alpha first.
+DIRECT = {"BGRx": "B8G8R8X8", "RGBx": "R8G8B8X8", "BGRA": "B8G8R8A8",
+          "RGBA": "R8G8B8A8", "BGR": "B8G8R8", "RGB": "R8G8B8"}
+DIRECT_ORDER = ("BGRx", "RGBx", "BGRA", "RGBA", "BGR", "RGB")
+SCALERS = ("videoscale", "videoconvertscale")
+# One image pixel per screen pixel: the texture is drawn at size/scale,
+# its corner on a whole physical pixel, with the nearest filter (identity).
+DRAW_FILTER = "NEAREST"
+
+TEXTS = {
+    "fr": {
+        "title": "Hyprnux · Aperçu de la caméra",
+        "size": "Taille",
+        "native": "Pixels natifs",
+        "reduced": "Réduite à {pct} % : écran trop petit",
+        "scroll": "Pixels natifs : faire défiler",
+        "status": "{w} × {h} · {fps} i/s",
+        "opening": "{w} × {h} · ouverture…",
+        "busy": "Prise par {app} en {w} × {h}",
+        "busy_any": "Caméra prise par une autre application",
+        "unavailable": "Caméra indisponible",
+        "colour": "Couleur",
+        "ir": "Infrarouge",
+        "again": "Relancer",
+        "ir_opening": "Infrarouge · ouverture…",
+        "ir_status": "Infrarouge · {t} s / {max} s · {fps} i/s",
+        "ir_reboot": "Infrarouge : après ton redémarrage",
+        "ir_nobeat": "Infrarouge : pilote incomplet",
+        "ir_busy": "Infrarouge pris par une autre application",
+        "ir_absent": "Capteur infrarouge introuvable",
+        "ir_failed": "Infrarouge indisponible",
+        "ir_time": "Arrêt au bout de {max} s",
+        "ir_light": "Lumière infrarouge coupée",
+        "ir_stalled": "Flux infrarouge arrêté",
+        "ir_taken": "Infrarouge pris par le déverrouillage facial",
+    },
+    "en": {
+        "title": "Hyprnux · Camera preview",
+        "size": "Size",
+        "native": "Native pixels",
+        "reduced": "Scaled to {pct} %: screen too small",
+        "scroll": "Native pixels: scroll",
+        "status": "{w} × {h} · {fps} fps",
+        "opening": "{w} × {h} · opening…",
+        "busy": "In use by {app} at {w} × {h}",
+        "busy_any": "Camera in use by another application",
+        "unavailable": "Camera unavailable",
+        "colour": "Colour",
+        "ir": "Infrared",
+        "again": "Restart",
+        "ir_opening": "Infrared · opening…",
+        "ir_status": "Infrared · {t} s / {max} s · {fps} fps",
+        "ir_reboot": "Infrared: after your restart",
+        "ir_nobeat": "Infrared: driver incomplete",
+        "ir_busy": "Infrared in use by another application",
+        "ir_absent": "Infrared sensor not found",
+        "ir_failed": "Infrared unavailable",
+        "ir_time": "Stopped after {max} s",
+        "ir_light": "Infrared light switched off",
+        "ir_stalled": "Infrared stream stopped",
+        "ir_taken": "Infrared taken by face unlock",
+    },
+}
+
+
+def say(*words):
+    print(*words, flush=True)
+
+
+def one_line(*texts, limit=160):
+    """Texts (a reply, an exception) as one printable line of at most limit
+    characters: control characters turned to spaces, runs of spaces folded."""
+    s = " ".join(str(t) for t in texts if t is not None)
+    s = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", s)
+    s = " ".join(s.split())
+    return s[:limit - 3] + "..." if len(s) > limit else (s or "(empty)")
+
+
+def shell_configs():
+    cfg = os.environ.get("XDG_CONFIG_HOME", "")
+    if not cfg.startswith("/"):
+        cfg = os.path.join(os.path.expanduser("~"), ".config")
+    return [os.path.join(cfg, "hyprnux-shell", "config.json"), "/etc/hyprnux-shell/config.json"]
+
+
+def lang(env=None, configs=None):
+    """fr or en, like Settings: the language chosen in Settings
+    (i18n.language, then i18n.accountLanguage, in the user's then the
+    system's shell config), else the environment's LANGUAGE, LC_ALL,
+    LC_MESSAGES, LANG."""
+    env = os.environ if env is None else env
+    for key in ("language", "accountLanguage"):
+        for path in shell_configs() if configs is None else configs:
+            try:
+                with open(path) as f:
+                    v = (json.load(f).get("i18n") or {}).get(key)
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(v, str) and v and v != "auto":
+                return "fr" if v.startswith("fr") else "en"
+    for k in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        v = env.get(k, "").split(":")[0]
+        if not v or (k == "LANGUAGE" and v in ("C", "POSIX")):
+            continue
+        return "fr" if v.startswith("fr") else "en"
+    return "en"
+
+
+def tr(lg, key, **kw):
+    return TEXTS[lg][key].format(**kw)
+
+
+def fps_text(v, lg):
+    s = f"{v:.1f}"
+    return s.replace(".", ",") if lg == "fr" else s
+
+
+def pct_text(img, lay, lg):
+    """The percentage a reduced picture shows at, as text, from the integer
+    sizes (exact arithmetic, never a float times 100): an exact percentage
+    is an integer ("50"), any other is rounded DOWN to one decimal ("99.6",
+    "99,6" in French), so a reduced picture never reads "100"."""
+    tenths = lay["shown"][0] * 1000 // img[0]
+    if lay["shown"][0] * 100 % img[0] == 0:
+        return str(tenths // 10)
+    s = f"{tenths // 10}.{tenths % 10}"
+    return s.replace(".", ",") if lg == "fr" else s
+
+
+def runtime_dir():
+    d = os.environ.get("XDG_RUNTIME_DIR", "")
+    return d if d.startswith("/") else f"/run/user/{os.getuid()}"
+
+
+def default_watch():
+    cfg = os.environ.get("XDG_CONFIG_HOME", "")
+    if not cfg.startswith("/"):
+        cfg = os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(cfg, "hyprnux", "camera", "config.toml")
+
+
+def parse_size(s):
+    try:
+        w, h = (int(x) for x in s.lower().split("x"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"size WxH expected, not {s!r}")
+    if not (2 <= w <= 16384 and 2 <= h <= 16384):
+        raise argparse.ArgumentTypeError(f"size out of range: {s!r}")
+    return w, h
+
+
+# --- single instance -------------------------------------------------------
+
+def take_lock(path):
+    """The open lock file if this process now holds it, else None."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+# --- PipeWire: the colour camera, its sizes, who holds it ------------------
+
+def pw_objects(path=""):
+    """pw-dump's objects, or those of a saved dump (tests)."""
+    try:
+        if path:
+            with open(path) as f:
+                return json.load(f)
+        out = subprocess.run(["pw-dump", "--no-colors"], capture_output=True,
+                             text=True, timeout=10).stdout
+        return json.loads(out or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
+def _values(v):
+    """A value, or the choices of a PipeWire enum (a dict or a list)."""
+    if isinstance(v, dict) and "width" not in v:
+        return list(v.values())
+    if isinstance(v, list):
+        return v
+    return [v]
+
+
+def _int(v):
+    """A PipeWire property as a number (pw-dump writes some as strings)."""
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def is_colour(fmt):
+    return isinstance(fmt, str) and not fmt.startswith(("GRAY", "UNKNOWN", "ENCODED"))
+
+
+def _raw_formats(info):
+    for f in (info.get("params") or {}).get("EnumFormat") or []:
+        if f.get("mediaType") == "video" and f.get("mediaSubtype") == "raw":
+            yield f
+
+
+def node_name_ok(name):
+    """A node.name the relay publishes: hyprnux-camera.<camera id>."""
+    return isinstance(name, str) and NODE_NAME.match(name) is not None and "\n" not in name
+
+
+def colour_cameras(objs):
+    """node.name of the relay's colour cameras, best first: Video/Source,
+    node.name hyprnux-camera.<id>, a raw format that is not GRAY, then
+    priority.session high first, then object.serial low first."""
+    found = []
+    for o in objs:
+        if o.get("type") != "PipeWire:Interface:Node":
+            continue
+        info = o.get("info") or {}
+        p = info.get("props") or {}
+        name = p.get("node.name") or ""
+        if p.get("media.class") != "Video/Source" or not node_name_ok(name):
+            continue
+        if any(is_colour(v) for f in _raw_formats(info) for v in _values(f.get("format"))):
+            found.append((-_int(p.get("priority.session")), _int(p.get("object.serial")), name))
+    return [n for _, _, n in sorted(found)]
+
+
+def libcamera_name_ok(name):
+    """A node.name of the second lane, safe for hl.exec_cmd and for the
+    command line: letters, digits and _ . : -, no leading dash, no newline."""
+    return (isinstance(name, str) and LIBCAMERA_NAME.match(name) is not None
+            and "\n" not in name and not unsafe_for_exec(name))
+
+
+def libcamera_cameras(objs):
+    """node.name of the colour cameras libcamera serves, best first, for the
+    second lane (taken only when colour_cameras finds none): Video/Source,
+    not a node of the stack, a safe name, a raw format that is not GRAY, and
+    one of three signs that libcamera serves it: node.name starting with
+    libcamera_input., device.api "libcamera" on the node, or on the Device
+    object the node's device.id names. Same order as colour_cameras."""
+    api = {o.get("id"): ((o.get("info") or {}).get("props") or {}).get("device.api")
+           for o in objs if o.get("type") == "PipeWire:Interface:Device"}
+    found = []
+    for o in objs:
+        if o.get("type") != "PipeWire:Interface:Node":
+            continue
+        info = o.get("info") or {}
+        p = info.get("props") or {}
+        name = p.get("node.name") or ""
+        if p.get("media.class") != "Video/Source" or node_name_ok(name) or not libcamera_name_ok(name):
+            continue
+        dev = _int(p.get("device.id"))
+        if not (name.startswith("libcamera_input.") or p.get("device.api") == "libcamera"
+                or (dev and api.get(dev) == "libcamera")):
+            continue
+        if any(is_colour(v) for f in _raw_formats(info) for v in _values(f.get("format"))):
+            found.append((-_int(p.get("priority.session")), _int(p.get("object.serial")), name))
+    return [n for _, _, n in sorted(found)]
+
+
+def chosen_camera(objs, target=""):
+    """The node.name to read, or None (no colour camera: code 5). The stack
+    always wins; the second lane only counts for a node known as libcamera's
+    when the stack has no node.
+      no target: the stack's best node, else libcamera's best;
+      a target named like the stack's: itself, as before;
+      any other target: the stack's best node when there is one, else the
+      target if libcamera_cameras lists it, else None."""
+    stack = colour_cameras(objs)
+    if not target:
+        lib = [] if stack else libcamera_cameras(objs)
+        return (stack or lib or [None])[0]
+    if node_name_ok(target):
+        return target
+    if stack:
+        return stack[0]
+    return target if target in libcamera_cameras(objs) else None
+
+
+def camera_node(objs, name):
+    for o in objs:
+        if (o.get("type") == "PipeWire:Interface:Node"
+                and ((o.get("info") or {}).get("props") or {}).get("node.name") == name):
+            return o
+    return None
+
+
+def camera_modes(objs, name):
+    """(sizes, formats) the node offers in a colour raw format: every size
+    once, largest first (area, then width); the colour formats."""
+    node = camera_node(objs, name)
+    sizes, fmts = set(), set()
+    if node is None:
+        return [], fmts
+    for f in _raw_formats(node.get("info") or {}):
+        fl = [v for v in _values(f.get("format")) if is_colour(v)]
+        if not fl:
+            continue
+        fmts.update(fl)
+        for s in _values(f.get("size")):
+            if isinstance(s, dict) and isinstance(s.get("width"), int) and isinstance(s.get("height"), int):
+                sizes.add((s["width"], s["height"]))
+    return sorted(sizes, key=lambda s: (s[0] * s[1], s[0]), reverse=True), fmts
+
+
+def holders(objs, name, me=0):
+    """Who streams from the camera now, and at which size: [(app, w, h)].
+    Our own process (pid me) is left out."""
+    node = camera_node(objs, name)
+    if node is None:
+        return []
+    byid = {o.get("id"): o for o in objs}
+    out = []
+    for o in objs:
+        if o.get("type") != "PipeWire:Interface:Link":
+            continue
+        i = o.get("info") or {}
+        if i.get("output-node-id") != node.get("id") or i.get("state") in ("error", "unlinked", "init"):
+            continue
+        size = (i.get("format") or {}).get("size") or {}
+        if not isinstance(size.get("width"), int):
+            continue
+        reader = ((byid.get(i.get("input-node-id")) or {}).get("info") or {}).get("props") or {}
+        client = ((byid.get(reader.get("client.id")) or {}).get("info") or {}).get("props") or {}
+        if me and _int(client.get("application.process.id")) == me:
+            continue
+        app = (reader.get("application.name") or reader.get("node.description")
+               or client.get("application.name") or reader.get("node.name") or "?")
+        out.append((str(app)[:40], size["width"], size["height"]))
+    return out
+
+
+def live_options(objs, name):
+    """True when the relay says on its node that the service applies a
+    settings change to the running stream (LIVE_PROP "true"): the preview
+    then never starts the stream again for a settings change."""
+    node = camera_node(objs, name)
+    if node is None:
+        return False
+    v = ((node.get("info") or {}).get("props") or {}).get(LIVE_PROP)
+    return v is True or (isinstance(v, str) and v.strip().lower() in ("true", "1"))
+
+
+# --- sizes on the screen ---------------------------------------------------
+
+def screen_layout(img, scale, space, bar_h, native=False):
+    """How a picture of img (w, h) shows in a window area of space (logical
+    w, h, the bar's bar_h included) at this scale:
+      mode   native (fits, one image pixel per screen pixel), reduced (one
+             pass down to the largest size that fits), scroll (native
+             pixels asked, larger than the screen);
+      shown  the picture's size on the screen, physical pixels;
+      ratio  shown / img;
+      pic    the picture's logical size; win the window's logical size."""
+    w, h = img
+    aw = int(space[0] * scale + 1e-9)
+    ah = int(max(1, space[1] - bar_h) * scale + 1e-9)
+    fits = w <= aw and h <= ah
+    if fits or native:
+        dw, dh, mode = w, h, ("native" if fits else "scroll")
+    else:
+        r = min(aw / w, ah / h)
+        dw = max(2, int(w * r) // 2 * 2)
+        dh = max(2, min(ah, round(dw * h / w)) // 2 * 2)
+        mode = "reduced"
+    pic = (math.ceil(dw / scale - 1e-9), math.ceil(dh / scale - 1e-9))
+    win = (max(MIN_W, min(pic[0], int(space[0]))), min(pic[1] + bar_h, int(space[1])))
+    return {"mode": mode, "shown": (dw, dh), "ratio": dw / w, "pic": pic, "win": win}
+
+
+def start_size(sizes, scale, space, bar_h, held=None):
+    """The size the window opens at: the size another application holds the
+    camera at (the only one that can stream now), else 1080p (PREFERRED),
+    else the largest that fits in native pixels, else the largest."""
+    if held in sizes:
+        return held
+    if PREFERRED in sizes:
+        return PREFERRED
+    fits = [s for s in sizes if screen_layout(s, scale, space, bar_h)["mode"] == "native"]
+    return fits[0] if fits else sizes[0]
+
+
+def draw_rect(tex, scale, alloc, origin):
+    """Logical rectangle where a texture of tex (w, h) is drawn one texel per
+    screen pixel: tex / scale, centred in alloc (the widget's logical size),
+    its corner on a whole physical pixel. origin: the widget's corner in
+    the surface's logical coordinates."""
+    tw, th = tex[0] / scale, tex[1] / scale
+    x = max(0.0, (alloc[0] - tw) / 2)
+    y = max(0.0, (alloc[1] - th) / 2)
+    x = round((origin[0] + x) * scale) / scale - origin[0]
+    y = round((origin[1] + y) * scale) / scale - origin[1]
+    return x, y, tw, th
+
+
+def screen_space(mon):
+    """(scale, (w, h)): a monitor's scale and the logical area a window can
+    take on it (reserved bars and GAP left out)."""
+    scale = float(mon.get("scale") or 1)
+    mw, mh = mon["width"] / scale, mon["height"] / scale
+    if mon.get("transform", 0) % 2:
+        mw, mh = mh, mw
+    l, t, r, b = (list(mon.get("reserved") or []) + [0, 0, 0, 0])[:4]
+    return scale, (int(mw - l - r - 2 * GAP), int(mh - t - b - 2 * GAP))
+
+
+def centre(mon, space, win):
+    """Top-left corner of a window of win (logical) centred in the free
+    area of its monitor, relative to the monitor (the exec rule `move` is
+    monitor-relative)."""
+    l, t = (list(mon.get("reserved") or []) + [0, 0])[:2]
+    return int(l + GAP + (space[0] - win[0]) // 2), int(t + GAP + (space[1] - win[1]) // 2)
+
+
+def pipeline_desc(source, target, size, shown, formats):
+    """The stream, camera to appsink. Native (shown == size): the camera's
+    own size and format, no element that scales or converts. Reduced: one
+    Lanczos pass to shown. A camera without a format the texture reads as is
+    gets a videoconvert (format only, never scaling)."""
+    w, h = size
+    direct = [f for f in DIRECT_ORDER if f in formats]
+    if source == "test":
+        src = "videotestsrc name=src is-live=true pattern=smpte"
+    else:
+        src = f"pipewiresrc name=src target-object={target} client-name={CLIENT_NAME} do-timestamp=true"
+    if direct:
+        fmt = direct[0] if len(direct) == 1 else "{" + ",".join(direct) + "}"
+        caps, conv = f"video/x-raw,format={fmt},width={w},height={h}", ""
+    else:
+        caps, conv = f"video/x-raw,width={w},height={h}", "videoconvert ! video/x-raw,format=BGRx ! "
+    if source == "test":
+        caps += ",framerate=30/1"
+    scale = ""
+    if tuple(shown) != tuple(size):
+        if shown[0] > w or shown[1] > h:
+            raise ValueError("never enlarged")
+        scale = (f"videoscale method=lanczos add-borders=false n-threads=0 ! "
+                 f"video/x-raw,width={shown[0]},height={shown[1]},pixel-aspect-ratio=1/1 ! ")
+    return (f'{src} ! capsfilter name=camcaps caps="{caps}" ! {conv}'
+            f"queue max-size-buffers=2 leaky=downstream ! {scale}"
+            "appsink name=sink max-buffers=1 drop=true sync=false emit-signals=true")
+
+
+# --- launcher --------------------------------------------------------------
+
+def hypr(*args):
+    return subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=10)
+
+
+def hypr_json(what):
+    r = hypr(what, "-j")
+    if r.returncode != 0:
+        raise OSError(f"hyprctl {what} -j: rc {r.returncode}")
+    return json.loads(r.stdout)
+
+
+def settings_pid_hint():
+    """Our parent's pid when it is Settings (the page's button ran us)."""
+    ppid = os.getppid()
+    try:
+        if os.readlink(f"/proc/{ppid}/exe") == SETTINGS_EXE:
+            return ppid
+    except OSError:
+        pass
+    return 0
+
+
+def find_anchor(clients, pid):
+    mine = [c for c in clients if pid and c.get("pid") == pid]
+    if not mine:
+        mine = [c for c in clients if c.get("class") == SETTINGS_CLASS]
+    if not mine:
+        return None
+    return min(mine, key=lambda c: c.get("focusHistoryID", 1 << 30))
+
+
+def session_ok(env=None):
+    """A Wayland session of Hyprland the launcher can ask (hyprctl)."""
+    env = os.environ if env is None else env
+    return bool(env.get("WAYLAND_DISPLAY") and env.get("HYPRLAND_INSTANCE_SIGNATURE")
+                and shutil.which("hyprctl", path=env.get("PATH")))
+
+
+def ready_path():
+    return os.path.join(runtime_dir(), f"{PROG}.{os.getpid()}.ready")
+
+
+def unsafe_for_exec(text):
+    """True when text cannot go inside hl.exec_cmd('[rules] argv'): a quote
+    ends the Lua string, a backslash escapes, ; ] [ split the rules, and a
+    space or newline splits a word."""
+    return any(c in text for c in "'\\;[]\n\"") or " " in text
+
+
+def open_ready(path):
+    """A new FIFO at path (0600), opened to read without blocking: the
+    window says its exit code there (tell_ready)."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    os.mkfifo(path, 0o600)
+    return os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+
+
+def wait_ready(fd, deadline, clock=time.monotonic):
+    """The exit code the window wrote on the FIFO (its first line), RC_FAILED
+    when it closed the FIFO without a word or wrote something else, None
+    when nothing came before deadline (clock time). Until a writer opens
+    the FIFO, poll() reports nothing: no hang-up before the window."""
+    p = select.poll()
+    p.register(fd, select.POLLIN)
+    data = b""
+    while True:
+        left = deadline - clock()
+        if left <= 0:
+            return None
+        if not p.poll(max(1, int(left * 1000))):
+            continue
+        try:
+            chunk = os.read(fd, 64)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            return RC_FAILED
+        data += chunk
+        if b"\n" in data or len(data) > 16:
+            word = data.split(b"\n", 1)[0].strip()
+            ok = word.isdigit() and int(word) in (RC_OK, RC_FAILED, RC_NO_CAMERA, RC_OPEN)
+            return int(word) if ok else RC_FAILED
+
+
+def tell_ready(opts, code):
+    """The window's word to the launcher, once: its exit code, or 0 once
+    it shows. No launcher reading (it gave up): nothing said."""
+    path = getattr(opts, "ready", "")
+    if not path:
+        return
+    opts.ready = ""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return   # never write into anything but the launcher's FIFO
+        os.write(fd, f"{code}\n".encode())
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def launch(opts):
+    if not session_ok():
+        say("error: no Wayland or Hyprland session")
+        return RC_NO_SESSION
+    held = take_lock(opts.lock)
+    if held is None:
+        say("already open")
+        return RC_OPEN
+    os.close(held)
+    objs = pw_objects(opts.pw_dump)
+    sizes, imposed = [opts.size or PREFERRED], None
+    if opts.source == "camera":
+        cam = chosen_camera(objs, opts.target)
+        sizes = camera_modes(objs, cam)[0] if cam else []
+        if not sizes:
+            say("error: no colour camera in PipeWire")
+            return RC_NO_CAMERA
+        if opts.target and cam != opts.target:
+            say(f"note: the stack's node {cam} is used instead of the requested camera")
+        h = holders(objs, cam)
+        imposed = (h[0][1], h[0][2]) if h else None
+    try:
+        clients, monitors = hypr_json("clients"), hypr_json("monitors")
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        say(f"error: {e}")
+        return RC_NO_SESSION
+    anchor = find_anchor(clients, opts.anchor_pid or settings_pid_hint())
+    mon = None
+    if anchor is not None:
+        mon = next((m for m in monitors if m.get("id") == anchor.get("monitor")), None)
+    if mon is None:
+        mon = next((m for m in monitors if m.get("focused")), monitors[0] if monitors else None)
+    if mon is None:
+        say("error: no monitor")
+        return RC_NO_SESSION
+    scale, space = screen_space(mon)
+    size = opts.size or start_size(sizes, scale, space, BAR_H, imposed)
+    lay = screen_layout(size, scale, space, BAR_H)
+    x, y = centre(mon, space, lay["win"])
+    ws = (anchor or {}).get("workspace") or mon.get("activeWorkspace") or {}
+    wsname = str(ws["id"]) if ws.get("id", 0) > 0 else ws.get("name", "")
+    me = os.path.realpath(sys.argv[0])
+    argv = [me, "--window", "--no-anchor", "--source", opts.source, "--lock", opts.lock,
+            "--watch", opts.watch, "--size", f"{size[0]}x{size[1]}", "--scale", f"{scale:g}",
+            "--space", f"{space[0]}x{space[1]}"]
+    if opts.source == "camera" and cam and not node_name_ok(cam):
+        # The second lane (a libcamera node, the stack having none): the
+        # window is told which one. The stack's node is never named: the
+        # window finds it itself.
+        argv += ["--target", cam]
+    if opts.frames:
+        argv += ["--frames", str(opts.frames)]
+    if opts.infrared:
+        argv += ["--infrared"]
+    if opts.view_seconds != IR_VIEW_SECONDS:
+        argv += ["--view-seconds", str(opts.view_seconds)]
+    ready = "" if opts.print else ready_path()
+    if ready:
+        argv += ["--ready", ready]
+    for a in argv:
+        if unsafe_for_exec(a):
+            say(f"error: unsafe argument for hl.exec_cmd: {a!r}")
+            return RC_USAGE
+    # The workspace name comes from hyprctl (a named or special workspace
+    # can hold any character): the same check, and on failure the window
+    # opens without a workspace rule (on the focused workspace).
+    if wsname and unsafe_for_exec(wsname):
+        print(f"note: workspace name {wsname!r} unsafe for hl.exec_cmd: no workspace rule",
+              file=sys.stderr, flush=True)
+        wsname = ""
+    rule_ws = f"workspace {wsname} silent; " if wsname else ""
+    rules = f"{rule_ws}float; size {lay['win'][0]} {lay['win'][1]}; move {x} {y}; no_initial_focus"
+    lua = f"return hl.exec_cmd('[{rules}] {' '.join(argv)}')"
+    if opts.print:
+        say(f"monitor {mon.get('name')} scale={scale:g} space={space[0]}x{space[1]} "
+            f"size={size[0]}x{size[1]} mode={lay['mode']} window={lay['win'][0]}x{lay['win'][1]}")
+        say(f"hyprctl eval \"{lua}\"")
+        return RC_OK
+    try:
+        fd = open_ready(ready)
+    except OSError as e:
+        say(f"error: {ready}: {e.strerror}")
+        return RC_FAILED
+    try:
+        try:
+            r = hypr("eval", lua)
+        except (OSError, subprocess.SubprocessError) as e:
+            say(f"error: hyprctl eval: {one_line(e)}")
+            return RC_HYPR_REFUSED
+        # hyprctl exits 0 even when Hyprland refuses: only the exact reply
+        # "ok" is a success.
+        if r.returncode != 0 or r.stdout.strip() != "ok":
+            say(f"error: Hyprland refused to start the window: hyprctl eval rc {r.returncode}, "
+                f"reply: {one_line(r.stdout, r.stderr)}")
+            return RC_HYPR_REFUSED
+        code = wait_ready(fd, T_START + READY_SECONDS)
+    except (OSError, subprocess.SubprocessError) as e:
+        say(f"error: {e}")
+        return RC_NO_SESSION
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(ready)
+        except OSError:
+            pass
+    if code is None:
+        say("error: no word from the window")
+        return RC_FAILED
+    say({RC_OK: "started", RC_OPEN: "already open", RC_NO_CAMERA: "error: no colour camera in PipeWire"}
+        .get(code, "error: the window did not start"))
+    return code
+
+
+# --- inotify on the settings file ------------------------------------------
+
+IN_MODIFY, IN_CLOSE_WRITE, IN_OPEN, IN_MOVED_FROM, IN_MOVED_TO = 0x2, 0x8, 0x20, 0x40, 0x80
+IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_MOVE_SELF = 0x100, 0x200, 0x400, 0x800
+IN_IGNORED, IN_ONLYDIR = 0x8000, 0x01000000
+FILE_EVENTS = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE
+DIR_GONE = IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED
+
+
+class ConfWatch:
+    """Calls on_change() when FILE is written, renamed in or removed. Watches
+    its folder; while the folder is missing, the nearest existing parent,
+    for the next folder of the path to appear. No polling. The preview's
+    fallback when the service does not apply settings live (LIVE_PROP)."""
+
+    def __init__(self, path, on_change):
+        self.path = os.path.abspath(path)
+        self.on_change = on_change
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        self.wd, self.watched = -1, None
+        self.arm()
+
+    def arm(self):
+        if self.wd >= 0:
+            self.libc.inotify_rm_watch(self.fd, self.wd)
+            self.wd = -1
+        target = os.path.dirname(self.path)
+        d = target
+        while not os.path.isdir(d) and d != "/":
+            d = os.path.dirname(d)
+        mask = (FILE_EVENTS | DIR_GONE) if d == target else (IN_CREATE | IN_MOVED_TO | DIR_GONE)
+        self.wd = self.libc.inotify_add_watch(self.fd, d.encode(), mask | IN_ONLYDIR)
+        self.watched = d if self.wd >= 0 else None
+
+    def readable(self, *_):
+        try:
+            data = os.read(self.fd, 65536)
+        except BlockingIOError:
+            return True
+        changed, rearm, i = False, False, 0
+        target = os.path.dirname(self.path)
+        while i + 16 <= len(data):
+            wd, mask, _cookie, ln = struct.unpack_from("iIII", data, i)
+            name = data[i + 16:i + 16 + ln].split(b"\0", 1)[0].decode(errors="replace")
+            i += 16 + ln
+            if wd != self.wd:
+                continue  # a watch already dropped (its IN_IGNORED among them)
+            if mask & DIR_GONE:
+                rearm = True
+            elif self.watched == target:
+                if name == os.path.basename(self.path) and mask & FILE_EVENTS:
+                    changed = True
+            else:
+                # A folder appeared in a parent: look again for the deepest one.
+                rearm = True
+        if rearm:
+            self.arm()
+            if self.watched == target and os.path.exists(self.path):
+                changed = True
+        if changed:
+            self.on_change()
+        return True
+
+
+class OpenWatch:
+    """inotify IN_OPEN on the infrared view's device nodes, armed after the
+    view's own opens: any open that follows is another program's (face
+    unlock, gazed, first of all). taken() reads every pending event without
+    blocking: "open" when one is an open, "gone" when a node went away,
+    else None. No polling: its fd sits in the window's loop."""
+
+    def __init__(self, paths):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        self.wds = {}
+        for p in paths:
+            wd = self.libc.inotify_add_watch(self.fd, os.fsencode(p), IN_OPEN | IN_DELETE_SELF)
+            if wd < 0:
+                e = ctypes.get_errno()
+                self.close()
+                raise OSError(e, f"inotify_add_watch {p}")
+            self.wds[wd] = p
+        self.who = ""
+
+    def taken(self):
+        found = None
+        while self.fd >= 0:
+            try:
+                data = os.read(self.fd, 4096)
+            except BlockingIOError:
+                break
+            i = 0
+            while i + 16 <= len(data):
+                wd, mask, _cookie, ln = struct.unpack_from("iIII", data, i)
+                i += 16 + ln
+                if wd not in self.wds:
+                    continue
+                if mask & IN_OPEN:
+                    found, self.who = "open", self.wds[wd]
+                elif mask & (IN_DELETE_SELF | IN_IGNORED) and found is None:
+                    found, self.who = "gone", self.wds[wd]
+        return found
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+
+# --- infrared view -----------------------------------------------
+#
+# The hm1092 is opened directly (WirePlumber hides it from PipeWire):
+# media graph and nodes found by name, never a /dev/videoN written here.
+# Frames stay in memory: nothing is written to disk.
+
+IR_SENSOR_PREFIX = "hm1092 "
+IR_MODULE = "hm1092"
+# srcversion of the hm1092 with the keepalive button (hyprnux-camera-ir-dkms
+# 20261116.1); used only when modinfo cannot say which one is on disk.
+IR_NEW_SRCVERSION = "E028DE6332CF09D6729E72F"
+IR_W, IR_H = 648, 368
+IR_MBUS = f"Y10_1X10/{IR_W}x{IR_H}"
+IR_FOURCC = struct.unpack("<I", b"Y10 ")[0]
+IR_BEAT_MS = 3000      # one keepalive press every 3 s (the driver allows press + 10 s)
+IR_TICK_MS = 500       # counter, IR_VIEW_SECONDS guard, stalled stream
+IR_STALL_S = 2.0       # no frame for this long: the stream stopped
+IR_NBUF = 4
+IR_LIT_DELTA = 3       # 8-bit mean above the darkest recent frame: a lit frame
+CID_ILLUMINATOR = 0x00980925   # V4L2_CID_ILLUMINATORS_1
+CID_KEEPALIVE = 0x00982800     # V4L2_CID_USER_BASE + 0x1f00 (hm1092.c, hyprnux-camera-ir-dkms)
+_BUF_CAP, _MEM_MMAP = 1, 1
+
+
+def _iowr(nr, size):
+    return (3 << 30) | (size << 16) | (ord("V") << 8) | nr
+
+
+def _iow(nr, size):
+    return (1 << 30) | (size << 16) | (ord("V") << 8) | nr
+
+
+VIDIOC_S_FMT, VIDIOC_REQBUFS = _iowr(5, 208), _iowr(8, 20)
+VIDIOC_QUERYBUF, VIDIOC_QBUF, VIDIOC_DQBUF = _iowr(9, 88), _iowr(15, 88), _iowr(17, 88)
+VIDIOC_STREAMON, VIDIOC_STREAMOFF = _iow(18, 4), _iow(19, 4)
+VIDIOC_G_CTRL, VIDIOC_S_CTRL, VIDIOC_QUERYCTRL = _iowr(27, 8), _iowr(28, 8), _iowr(36, 68)
+
+
+class IrError(Exception):
+    """kind: absent, reboot, nobeat, busy or failed (one message each)."""
+
+    def __init__(self, kind, detail=""):
+        super().__init__(f"{kind}: {detail}" if detail else kind)
+        self.kind = kind
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def ir_sensor_present(sysroot="/sys"):
+    base = os.path.join(sysroot, "class", "video4linux")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return False
+    return any(_read(os.path.join(base, n, "name")).startswith(IR_SENSOR_PREFIX) for n in names)
+
+
+def ir_media_devices(sysroot="/sys"):
+    """/dev/mediaN of the IPU6 media graphs (sysfs model ipu6)."""
+    base = os.path.join(sysroot, "bus", "media", "devices")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    return ["/dev/" + n for n in names if _read(os.path.join(base, n, "model")) == "ipu6"]
+
+
+_ENTITY = re.compile(r"^- entity \d+: (.+?) \(\d+ pads?")
+_PAD = re.compile(r"^pad(\d+):")
+_LINK = re.compile(r'^(<-|->) "([^"]+)":(\d+)\s*\[([^\]]*)\]')
+_NODE_OK = re.compile(r"^/dev/(video|v4l-subdev)\d+$")
+
+
+def ir_topology(text, prefix=IR_SENSOR_PREFIX):
+    """From `media-ctl -p`: the sensor « hm1092 * », the CSI2 receiver fed
+    by its pad 0, the capture node fed by that receiver's pad 1, their
+    device nodes and whether that last link is enabled; None if missing."""
+    ents, cur, pad = {}, None, None
+    for line in text.splitlines():
+        m = _ENTITY.match(line)
+        if m:
+            cur, pad = ents.setdefault(m.group(1), {"node": "", "pads": {}}), None
+            continue
+        if cur is None:
+            continue
+        s = line.strip()
+        if s.startswith("device node name "):
+            cur["node"] = s.split()[-1]
+            continue
+        m = _PAD.match(s)
+        if m:
+            pad = int(m.group(1))
+            cur["pads"][pad] = []
+            continue
+        m = _LINK.match(s)
+        if m and pad is not None:
+            cur["pads"][pad].append((m.group(1), m.group(2), int(m.group(3)), m.group(4)))
+    sensor = next((n for n in ents if n.startswith(prefix)), None)
+    if sensor is None:
+        return None
+    csi2 = next((n for n, e in ents.items()
+                 if any(d == "<-" and o == sensor and p == 0 for d, o, p, _f in e["pads"].get(0, []))), None)
+    if csi2 is None:
+        return None
+    out = [(o, f) for d, o, p, f in ents[csi2]["pads"].get(1, []) if d == "->" and p == 0]
+    if not out or out[0][0] not in ents:
+        return None
+    cap, flags = out[0]
+    node, snode = ents[cap]["node"], ents[sensor]["node"]
+    if not _NODE_OK.match(node) or not _NODE_OK.match(snode) or "subdev" not in snode or "video" not in node:
+        return None
+    return {"sensor": sensor, "sensor_node": snode, "csi2": csi2, "capture": cap,
+            "capture_node": node, "linked": "ENABLED" in flags.split(",")}
+
+
+def _media_print(media):
+    try:
+        r = subprocess.run(["media-ctl", "-d", media, "-p"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise IrError("failed", f"media-ctl: {e}")
+    return r.stdout
+
+
+def ir_find(sysroot="/sys", media_text=_media_print):
+    """The hm1092's media graph and nodes, by name; IrError absent if none."""
+    if not ir_sensor_present(sysroot):
+        raise IrError("absent", "no hm1092 subdevice")
+    for media in ir_media_devices(sysroot):
+        topo = ir_topology(media_text(media))
+        if topo:
+            topo["media"] = media
+            return topo
+    raise IrError("absent", "hm1092 in no media graph")
+
+
+def ir_srcversions(sysroot="/sys"):
+    """(loaded, on disk) srcversion of hm1092; '' when unknown."""
+    loaded = _read(os.path.join(sysroot, "module", IR_MODULE, "srcversion"))
+    try:
+        r = subprocess.run(["modinfo", "-F", "srcversion", IR_MODULE], capture_output=True,
+                           text=True, timeout=5)
+        on_disk = r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        on_disk = ""
+    return loaded, on_disk
+
+
+def ir_missing_kind(loaded, on_disk):
+    """No keepalive button: « reboot » when the loaded driver is not the one
+    on disk (the new one waits for the restart), else « nobeat »."""
+    if on_disk:
+        return "reboot" if loaded != on_disk else "nobeat"
+    return "reboot" if loaded != IR_NEW_SRCVERSION else "nobeat"
+
+
+_LANE_MASKS = {}
+
+
+def ir_gray8(data, bpl, h):
+    """Y10 (10 bits in 16-bit little-endian words) to 8 bits (v >> 2), one
+    byte per pixel, rows bpl // 2 bytes apart. No per-pixel Python loop:
+    one shift and one mask on the frame as a single integer."""
+    n = bpl * h
+    mask = _LANE_MASKS.get(n)
+    if mask is None:
+        mask = _LANE_MASKS[n] = int.from_bytes(b"\xff\x00" * (n // 2), "little")
+    x = int.from_bytes(bytes(data[:n]), "little")
+    return ((x >> 2) & mask).to_bytes(n, "little")[::2]
+
+
+def ir_stretch_table(lo, hi):
+    span = max(8.0, hi - lo)
+    return bytes(min(255, max(0, round((v - lo) * 255 / span))) for v in range(256))
+
+
+class IrFrames:
+    """Rate of the frames received; which to show (the emitter lights about
+    one frame in two: while lit frames come, unlit ones are skipped, no
+    flicker); contrast stretched per frame (1 % to 99.5 %, smoothed)."""
+
+    def __init__(self):
+        self.times = deque(maxlen=31)
+        self.means = deque(maxlen=30)
+        self.lit_at = None
+        self.lo, self.hi = 0.0, 255.0
+        self.received = self.shown = self.lit = 0
+
+    def fps(self):
+        t = self.times
+        return (len(t) - 1) / (t[-1] - t[0]) if len(t) > 1 and t[-1] > t[0] else 0.0
+
+    def take(self, gray, now):
+        """The stretched frame to show, or None (an unlit frame skipped)."""
+        self.received += 1
+        self.times.append(now)
+        sample = gray[::7]
+        mean = sum(sample) / max(1, len(sample))
+        self.means.append(mean)
+        if mean > min(self.means) + IR_LIT_DELTA:
+            self.lit += 1
+            self.lit_at = now
+        elif self.lit_at is not None and now - self.lit_at < 1.0:
+            return None
+        s = sorted(sample)
+        lo, hi = s[len(s) // 100], s[(len(s) - 1) * 995 // 1000]
+        a = 0.3 if self.shown else 1.0
+        self.lo += a * (lo - self.lo)
+        self.hi += a * (hi - self.hi)
+        self.shown += 1
+        return gray.translate(ir_stretch_table(self.lo, self.hi))
+
+
+class IrDevice:
+    """The hm1092 opened directly: link and formats (media-ctl, as a plain
+    user of the video group), subdevice controls, mmap capture. Every
+    failure is an IrError; close() is safe twice, stops the stream (the
+    driver switches the emitter off at once) and puts illuminator_1 back.
+    Once both nodes are open, an OpenWatch on them (watch) tells when
+    another program opens one (IrView gives way)."""
+
+    def __init__(self, topo, sysroot="/sys"):
+        self.t, self.sysroot = topo, sysroot
+        self.sd = self.fd = -1
+        self.maps, self.streaming, self.illum0 = [], False, None
+        self.illum_saved = None
+        self.watch = None
+        self.bpl = 2 * IR_W
+
+    def s_ctrl(self, cid, v):
+        """0, or the errno (ETIME: the keepalive came too late)."""
+        try:
+            fcntl.ioctl(self.sd, VIDIOC_S_CTRL, struct.pack("<Ii", cid, v))
+            return 0
+        except OSError as e:
+            return e.errno or errno.EIO
+
+    def g_ctrl(self, cid):
+        b = bytearray(struct.pack("<Ii", cid, 0))
+        fcntl.ioctl(self.sd, VIDIOC_G_CTRL, b)
+        return struct.unpack("<Ii", b)[1]
+
+    def has_keepalive(self):
+        b = bytearray(68)
+        struct.pack_into("<I", b, 0, CID_KEEPALIVE)
+        try:
+            fcntl.ioctl(self.sd, VIDIOC_QUERYCTRL, b)
+            return True
+        except OSError:
+            return False
+
+    def sensor_active(self):
+        return _read(os.path.join(self.sysroot, "class", "video4linux",
+                                  os.path.basename(self.t["sensor_node"]),
+                                  "device", "power", "runtime_status")) == "active"
+
+    def _media(self, *args):
+        try:
+            r = subprocess.run(["media-ctl", "-d", self.t["media"], *args],
+                               capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise IrError("failed", f"media-ctl: {e}")
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    @staticmethod
+    def _kind(text_or_errno):
+        if isinstance(text_or_errno, int):
+            return "busy" if text_or_errno == errno.EBUSY else "failed"
+        return "busy" if "busy" in text_or_errno.lower() else "failed"
+
+    def setup_media(self):
+        t = self.t
+        if not t["linked"]:
+            rc, out = self._media("-l", f'"{t["csi2"]}":1 -> "{t["capture"]}":0[1]')
+            if rc:
+                raise IrError(self._kind(out), f"link: {out}")
+        target = re.compile(r"fmt:" + re.escape(IR_MBUS) + r"[\s\]]")
+        for i, pad in enumerate((f'"{t["sensor"]}":0', f'"{t["csi2"]}":0', f'"{t["csi2"]}":1')):
+            _rc, cur = self._media("--get-v4l2", pad)
+            if target.search(cur + " "):
+                continue
+            if i == 2:
+                self._media("-V", f"{pad} [crop:(0,0)/{IR_W}x{IR_H}]")
+            rc, out = self._media("-V", f"{pad} [fmt:{IR_MBUS}]")
+            if rc:
+                raise IrError(self._kind(out), f"format {pad}: {out}")
+
+    def _io(self, req, buf, what):
+        try:
+            fcntl.ioctl(self.fd, req, buf)
+        except OSError as e:
+            raise IrError(self._kind(e.errno), f"{what}: {e.strerror}")
+
+    @staticmethod
+    def _buf(i):
+        b = bytearray(88)
+        struct.pack_into("<2I", b, 0, i, _BUF_CAP)
+        struct.pack_into("<I", b, 60, _MEM_MMAP)
+        return b
+
+    def open(self):
+        t = self.t
+        try:
+            self.sd = os.open(t["sensor_node"], os.O_RDWR | os.O_CLOEXEC)
+        except OSError as e:
+            raise IrError(self._kind(e.errno), f"{t['sensor_node']}: {e.strerror}")
+        try:
+            if not self.has_keepalive():
+                loaded, on_disk = ir_srcversions(self.sysroot)
+                raise IrError(ir_missing_kind(loaded, on_disk),
+                              f"no keepalive button (loaded {loaded or '?'}, on disk {on_disk or '?'})")
+            if self.sensor_active():
+                raise IrError("busy", "the sensor already streams")
+            self.setup_media()
+            try:
+                self.fd = os.open(t["capture_node"], os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError as e:
+                raise IrError(self._kind(e.errno), f"{t['capture_node']}: {e.strerror}")
+            # Our own opens are done (media-ctl's too): from here, an open
+            # of either node is another program's.
+            try:
+                self.watch = OpenWatch((t["capture_node"], t["sensor_node"]))
+            except OSError as e:
+                say(f"infrared: no watch for other opens ({e}): face unlock waits for the view")
+            b = bytearray(208)
+            struct.pack_into("<I", b, 0, _BUF_CAP)
+            struct.pack_into("<4I", b, 8, IR_W, IR_H, IR_FOURCC, 1)
+            self._io(VIDIOC_S_FMT, b, "format")
+            w, h, fourcc, _field, bpl = struct.unpack_from("<5I", b, 8)
+            if (w, h, fourcc) != (IR_W, IR_H, IR_FOURCC) or bpl < 2 * IR_W or bpl % 2:
+                raise IrError("failed", f"format {w}x{h} bpl {bpl}")
+            self.bpl = bpl
+            try:
+                self.illum0 = self.g_ctrl(CID_ILLUMINATOR)
+            except OSError:
+                self.illum0 = 0
+            self.illum_saved = self.illum0
+            rc = self.s_ctrl(CID_ILLUMINATOR, 1)
+            if rc:
+                raise IrError(self._kind(rc), f"illuminator: {os.strerror(rc)}")
+            rq = bytearray(20)
+            struct.pack_into("<3I", rq, 0, IR_NBUF, _BUF_CAP, _MEM_MMAP)
+            self._io(VIDIOC_REQBUFS, rq, "buffers")
+            for i in range(struct.unpack_from("<I", rq, 0)[0]):
+                qb = self._buf(i)
+                self._io(VIDIOC_QUERYBUF, qb, "buffer")
+                off, ln = struct.unpack_from("<I", qb, 64)[0], struct.unpack_from("<I", qb, 72)[0]
+                self.maps.append(mmap.mmap(self.fd, ln, mmap.MAP_SHARED,
+                                           mmap.PROT_READ | mmap.PROT_WRITE, offset=off))
+                self._io(VIDIOC_QBUF, qb, "queue")
+            self._io(VIDIOC_STREAMON, struct.pack("<I", _BUF_CAP), "stream")
+            self.streaming = True
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def read(self):
+        """(bytes, sequence) of the next frame, or None when none is ready."""
+        b = self._buf(0)
+        try:
+            fcntl.ioctl(self.fd, VIDIOC_DQBUF, b)
+        except BlockingIOError:
+            return None
+        idx, seq = struct.unpack_from("<I", b, 0)[0], struct.unpack_from("<I", b, 56)[0]
+        data = self.maps[idx][:self.bpl * IR_H]   # a copy, in memory only
+        fcntl.ioctl(self.fd, VIDIOC_QBUF, b)
+        return data, seq
+
+    def keepalive(self):
+        return self.s_ctrl(CID_KEEPALIVE, 1)
+
+    def close(self):
+        if self.watch is not None:
+            self.watch.close()
+            self.watch = None
+        if self.fd >= 0 and self.streaming:
+            try:
+                fcntl.ioctl(self.fd, VIDIOC_STREAMOFF, struct.pack("<I", _BUF_CAP))
+            except OSError:
+                pass
+        self.streaming = False
+        if self.sd >= 0 and self.illum0 is not None:
+            self.s_ctrl(CID_ILLUMINATOR, self.illum0)
+            self.illum0 = None
+        for m in self.maps:
+            try:
+                m.close()
+            except (OSError, BufferError):
+                pass
+        self.maps = []
+        if self.fd >= 0:
+            rq = bytearray(20)
+            struct.pack_into("<3I", rq, 0, 0, _BUF_CAP, _MEM_MMAP)
+            try:
+                fcntl.ioctl(self.fd, VIDIOC_REQBUFS, rq)
+            except OSError:
+                pass
+            os.close(self.fd)
+            self.fd = -1
+        if self.sd >= 0:
+            os.close(self.sd)
+            self.sd = -1
+
+
+def ir_open(sysroot="/sys"):
+    return IrDevice(ir_find(sysroot), sysroot).open()
+
+
+class GLibLoop:
+    """The window's GLib loop, as IrView uses it (tests pass a fake one)."""
+
+    def __init__(self, GLib, raw_fd_add):
+        self.GLib, self.raw_fd_add = GLib, raw_fd_add
+
+    def timeout_add(self, ms, cb):
+        return self.GLib.timeout_add(ms, cb)
+
+    def fd_add(self, fd, cb):
+        C = self.GLib.IOCondition
+        bad = C.ERR | C.HUP | C.NVAL
+        return self.raw_fd_add(self.GLib.PRIORITY_DEFAULT, fd, C.IN | bad,
+                               lambda _fd, cond, *_: cb(bool(cond & bad)))
+
+    def source_remove(self, i):
+        self.GLib.source_remove(i)
+
+
+class IrView:
+    """One infrared viewing. start() opens the device (an IrError goes to
+    the caller), then three sources of the window's loop: a keepalive press
+    every IR_BEAT_MS (the only thing that keeps the emitter on), a tick
+    every IR_TICK_MS (counter, IR_VIEW_SECONDS guard, stalled stream), the
+    capture node's fd; and, when the device has its OpenWatch, a fourth:
+    that watch's fd, whose first event of another program's open stops the
+    view at once (reason "taken"). stop() removes them all at once and
+    closes the device; no press can follow it."""
+
+    def __init__(self, loop, open_device, clock=time.monotonic,
+                 on_frame=None, on_status=None, on_end=None, limit=IR_VIEW_SECONDS,
+                 max_frames=0):
+        self.loop, self.open_device, self.clock = loop, open_device, clock
+        self.view_limit = limit
+        self.max_frames = max_frames   # --no-window --frames N: stop after N frames
+        self.on_frame = on_frame or (lambda *_: None)
+        self.on_status = on_status or (lambda *_: None)
+        self.on_end = on_end or (lambda *_: None)
+        self.dev, self.ids, self.running, self.reason = None, {}, False, ""
+        self.t0 = self.last_frame = 0.0
+        self.frames = IrFrames()
+        self.beats = []
+        self.limit = limit
+        self.yield_ms = None
+
+    def start(self):
+        self.dev = self.open_device()
+        self.t0 = self.last_frame = self.clock()
+        self.running = True
+        self.limit = self.view_limit
+        self.ids = {"beat": self.loop.timeout_add(IR_BEAT_MS, self.beat),
+                    "tick": self.loop.timeout_add(IR_TICK_MS, self.tick),
+                    "fd": self.loop.fd_add(self.dev.fd, self.readable)}
+        watch = getattr(self.dev, "watch", None)
+        if watch is not None:
+            self.ids["yield"] = self.loop.fd_add(watch.fd, self.yielded)
+        return self
+
+    def elapsed(self):
+        return self.clock() - self.t0
+
+    def beat(self):
+        if not self.running:
+            return False
+        rc = self.dev.keepalive()
+        self.beats.append((round(self.elapsed(), 2), rc))
+        if rc:
+            self.stop("light", "beat")
+            return False
+        return True
+
+    def tick(self):
+        if not self.running:
+            return False
+        e = self.elapsed()
+        if e >= self.limit:
+            self.stop("time", "tick")
+            return False
+        # The first frame may take longer (sensor power-up, register table).
+        if self.clock() - self.last_frame >= IR_STALL_S * (1 if self.frames.received else 2):
+            self.stop("stalled", "tick")
+            return False
+        self.on_status(e, self.frames.fps())
+        return True
+
+    def readable(self, bad=False):
+        if not self.running:
+            return False
+        try:
+            if bad:
+                raise OSError(errno.EIO, "capture node error")
+            got = self.dev.read()
+            if got is not None:
+                now = self.clock()
+                self.last_frame = now
+                img = self.frames.take(ir_gray8(got[0], self.dev.bpl, IR_H), now)
+                if img is not None:
+                    self.on_frame(img, IR_W, IR_H, self.dev.bpl // 2)
+        except Exception:
+            self.stop("stalled", "fd")
+            return False
+        if self.max_frames and self.frames.received >= self.max_frames:
+            self.stop("frames", "fd")
+            return False
+        return True
+
+    def yielded(self, bad=False):
+        """Another program opened a node (face unlock): stop at once."""
+        if not self.running:
+            return False
+        watch = getattr(self.dev, "watch", None)
+        kind = "gone" if bad or watch is None else watch.taken()
+        if kind is None:
+            return True
+        t = self.clock()
+        who = watch.who if watch is not None else "?"
+        self.stop("taken" if kind == "open" else "stalled", "yield")
+        self.yield_ms = (self.clock() - t) * 1000
+        say(f"infrared: {kind} {who}, view stopped in {self.yield_ms:.1f} ms")
+        return False
+
+    def stop(self, why, current=None):
+        """Ends the viewing; current: the source now returning False."""
+        if not self.running:
+            return
+        self.running, self.reason = False, why
+        for k, i in self.ids.items():
+            if k != current and i:
+                self.loop.source_remove(i)
+        self.ids = {}
+        self.dev.close()
+        self.on_end(why)
+
+
+class PollLoop:
+    """The loop of the infrared view without a window (--no-window): the
+    same calls as GLibLoop, on poll(2), standard library only. Timers run
+    every interval from their first deadline, like GLib's."""
+
+    BAD = select.POLLERR | select.POLLHUP | select.POLLNVAL
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.src, self.next_id = clock, {}, 1
+
+    def _add(self, entry):
+        i = self.next_id
+        self.next_id += 1
+        self.src[i] = entry
+        return i
+
+    def timeout_add(self, ms, cb):
+        return self._add(["t", ms / 1000, self.clock() + ms / 1000, cb])
+
+    def fd_add(self, fd, cb):
+        return self._add(["fd", fd, None, cb])
+
+    def source_remove(self, i):
+        self.src.pop(i, None)
+
+    def run(self):
+        """Until no source is left."""
+        while self.src:
+            timers = [v[2] for v in self.src.values() if v[0] == "t"]
+            wait = max(0.0, min(timers) - self.clock()) if timers else None
+            p = select.poll()
+            fds = {}
+            for i, v in self.src.items():
+                if v[0] == "fd":
+                    p.register(v[1], select.POLLIN | self.BAD)
+                    fds.setdefault(v[1], []).append(i)
+            ready = p.poll(None if wait is None else max(0, math.ceil(wait * 1000)))
+            for fd, ev in ready:
+                for i in fds.get(fd, []):
+                    v = self.src.get(i)
+                    if v is not None and not v[3](bool(ev & self.BAD)):
+                        self.src.pop(i, None)
+            now = self.clock()
+            for i in [i for i, v in self.src.items() if v[0] == "t" and v[2] <= now]:
+                v = self.src.get(i)
+                if v is None:
+                    continue
+                if v[3]():
+                    if i in self.src:
+                        v[2] += v[1]
+                else:
+                    self.src.pop(i, None)
+
+
+def ir_read_illuminator(topo):
+    """illuminator_1 read back on the sensor subdevice, or None."""
+    try:
+        sd = os.open(topo["sensor_node"], os.O_RDWR | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        b = bytearray(struct.pack("<Ii", CID_ILLUMINATOR, 0))
+        fcntl.ioctl(sd, VIDIOC_G_CTRL, b)
+        return struct.unpack("<Ii", b)[1]
+    except OSError:
+        return None
+    finally:
+        os.close(sd)
+
+
+class Quit(BaseException):
+    """A signal during the headless trial: not an Exception, so no frame
+    handler takes it for a stalled stream."""
+
+
+def run_ir_headless(opts, open_device=None, loop=None, read_back=ir_read_illuminator,
+                    clock=time.monotonic):
+    """--infrared --no-window: one infrared view without a window, for a
+    trial on the machine. Stops after --frames N frames received (or at the
+    view's limit, or on SIGTERM/SIGINT/SIGHUP); frames are converted and
+    counted, never shown nor written. One line: frames, rate, illuminator_1
+    before the view and read back after it."""
+    lock = take_lock(opts.lock)
+    if lock is None:
+        say("already open")
+        return RC_OPEN
+    loop = loop or PollLoop(clock)
+    holder = {}
+
+    def opener():
+        if open_device is not None:
+            dev = open_device()
+        else:
+            dev = IrDevice(ir_find(), "/sys").open()
+        holder["dev"] = dev
+        return dev
+
+    def on_signal(sig, _frame):
+        raise Quit(f"signal {sig}")
+
+    view = IrView(loop, opener, clock=clock, limit=opts.view_seconds, max_frames=opts.frames)
+    old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    rc = RC_FAILED
+    try:
+        try:
+            view.start()
+        except IrError as e:
+            say(f"infrared: {e}")
+            say(f"infrared frames=0 fps=0.0 seconds=0.0 reason={e.kind}")
+            return RC_FAILED
+        except Quit as e:   # IrDevice.open closed what it had opened
+            say(f"infrared frames=0 fps=0.0 seconds=0.0 reason={str(e).replace(' ', '_')}")
+            return RC_FAILED
+        t = view.dev.t if hasattr(view.dev, "t") else {}
+        say(f"infrared: streaming {t.get('capture_node', '?')}, sensor {t.get('sensor_node', '?')}, "
+            f"guard {view.limit} s, keepalive every {IR_BEAT_MS} ms")
+        try:
+            loop.run()
+        except Quit as e:
+            view.stop(str(e).replace(" ", "_"))
+        # A frame count reached, or the whole view when no count was asked.
+        rc = RC_OK if view.reason == "frames" or (view.reason == "time" and not opts.frames) else RC_FAILED
+    finally:
+        if view.running:
+            view.stop("error")
+        for s, h in old.items():
+            signal.signal(s, h)
+        os.close(lock)
+    dev = holder.get("dev")
+    after = read_back(dev.t) if dev is not None and hasattr(dev, "t") else None
+    f = view.frames
+    yield_part = f" yield_ms={view.yield_ms:.1f}" if view.yield_ms is not None else ""
+    say(f"infrared frames={f.received} lit={f.lit} shown={f.shown} fps={f.fps():.2f} "
+        f"seconds={view.elapsed():.1f} illuminator_before={getattr(dev, 'illum_saved', None)} "
+        f"illuminator_after={after} reason={view.reason}{yield_part}")
+    return rc
+
+
+# --- the preview -----------------------------------------------------------
+
+def chain_of(Gst, pipeline):
+    """Factory names of the pipeline's elements, source first."""
+    names, it = [], pipeline.iterate_sorted()
+    while True:
+        res, el = it.next()
+        if res != Gst.IteratorResult.OK:
+            break
+        names.append(el.get_factory().get_name())
+    return names[::-1]
+
+
+class Preview:
+    def __init__(self, opts, Gst, GLib, GstVideo):
+        self.o, self.Gst, self.GLib, self.GstVideo = opts, Gst, GLib, GstVideo
+        self.ui = None
+        self.lg = lang()
+        self.size = opts.size
+        self.forced = False
+        self.lay = None
+        self.frames, self.restarts, self.reason = 0, 0, ""
+        self.lives = 0
+        self.first = self.last = None
+        self.cpu_first = self.cpu_last = 0.0
+        self.times = deque(maxlen=31)
+        self.real = None
+        self.status_at = 0.0
+        self.pending = False
+        self.loop = GLib.MainLoop()
+        self.pipeline = None
+        self.chain = []
+        self.error = False
+        self.mode = "colour"
+        self.ir = None
+        self.ir_loop = None
+
+    def cpu(self):
+        r = resource.getrusage(resource.RUSAGE_SELF)
+        return r.ru_utime + r.ru_stime
+
+    def layout(self):
+        bar = self.ui.bar_height() if self.ui else BAR_H
+        scale = self.ui.scale() if self.ui else self.o.scale
+        self.lay = screen_layout(self.size, scale, self.o.space, bar, self.forced)
+        return self.lay
+
+    def build(self):
+        lay = self.lay
+        desc = pipeline_desc(self.o.source, self.o.target, self.size, lay["shown"], self.o.formats)
+        p = self.Gst.parse_launch(desc)
+        p.get_by_name("sink").connect("new-sample", self.on_sample)
+        bus = p.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self.on_message)
+        self.chain = chain_of(self.Gst, p)
+        say("chain " + ",".join(self.chain))
+        say(f"size {self.size[0]}x{self.size[1]} mode {lay['mode']} "
+            f"shown {lay['shown'][0]}x{lay['shown'][1]}")
+        return p
+
+    def held_elsewhere(self):
+        """(app, w, h) of an application streaming the camera at another
+        size, else None. Read only for the camera, or a saved dump (tests)."""
+        if self.o.source != "camera" and not self.o.pw_dump:
+            return None
+        for app, w, h in holders(pw_objects(self.o.pw_dump), self.o.target, os.getpid()):
+            if (w, h) != tuple(self.size):
+                return app, w, h
+        return None
+
+    def start(self, resize=True):
+        self.layout()
+        self.real, self.times = None, deque(maxlen=31)
+        if self.ui is not None:
+            self.ui.layout(self.lay, resize)
+            self.ui.status(tr(self.lg, "opening", w=self.size[0], h=self.size[1]))
+        busy = self.held_elsewhere()
+        if busy is not None:
+            app, w, h = busy
+            say(f"busy {app} {w}x{h}")
+            self.say_busy(busy)
+            return
+        try:
+            self.pipeline = self.build()
+        except (self.GLib.Error, ValueError) as e:
+            self.fail(f"pipeline: {e}")
+            return
+        if self.pipeline.set_state(self.Gst.State.PLAYING) == self.Gst.StateChangeReturn.FAILURE:
+            self.fail("cannot start the stream")
+
+    def say_busy(self, busy):
+        self.error = True
+        if self.ui is not None:
+            app, w, h = busy
+            self.ui.note(tr(self.lg, "busy", app=app, w=w, h=h) if app else tr(self.lg, "busy_any"))
+            self.ui.status("")
+        else:
+            self.quit("camera busy")
+
+    def stop_stream(self):
+        if self.pipeline is not None:
+            self.pipeline.get_bus().remove_signal_watch()
+            self.pipeline.set_state(self.Gst.State.NULL)
+            self.pipeline = None
+
+    def settings_changed(self):
+        """The watched settings file changed. When the relay says the
+        service applies settings live (LIVE_PROP on its node), the picture
+        follows in the same stream: nothing to do. Otherwise the fallback:
+        the stream starts again, and the camera opens with the new file."""
+        if self.reason or self.mode == "ir":
+            return
+        if self.o.source == "camera" or self.o.pw_dump:
+            if self.o.target and live_options(pw_objects(self.o.pw_dump), self.o.target):
+                self.lives += 1
+                say(f"settings applied live ({self.lives})")
+                return
+        self.restart()
+
+    def restart(self, why="settings file changed", resize=False):
+        if self.reason or self.mode == "ir":
+            return
+        self.stop_stream()
+        self.restarts += 1
+        self.error = False
+        say(f"restart {self.restarts} ({why})")
+        self.start(resize)
+
+    def rescale(self):
+        """The screen's scale changed (or is known at last): same picture
+        size on the screen, the widget and window follow; another one, the
+        stream starts again at the new size."""
+        if self.mode == "ir":
+            self.ui.ir_layout(keep=True)
+            return
+        old = self.lay
+        new = self.layout()
+        if old is not None and (new["shown"], new["mode"]) == (old["shown"], old["mode"]):
+            self.ui.layout(new, new["win"] != old["win"])
+        else:
+            self.restart("screen scale", resize=True)
+
+    def set_size(self, size):
+        if tuple(size) != tuple(self.size):
+            self.size = tuple(size)
+            self.restart(f"size {size[0]}x{size[1]}", resize=True)
+
+    def set_native(self, on):
+        if on != self.forced:
+            self.forced = on
+            self.restart("native pixels" if on else "reduced", resize=True)
+
+    # --- infrared ---
+
+    def set_source(self, ir):
+        """The « Colour / Infrared » list. Colour stops while infrared runs."""
+        if ir == (self.mode == "ir"):
+            return
+        if ir:
+            self.stop_stream()
+            self.mode = "ir"
+            self.start_ir()
+        else:
+            self.stop_ir("colour")
+            self.back_to_colour()
+
+    def back_to_colour(self, note=""):
+        self.mode = "colour"
+        if self.ui is not None:
+            self.ui.ir_mode(False)
+        self.error = False
+        self.start(resize=False)
+        if note and self.ui is not None:
+            self.ui.note(note)
+
+    def ir_failed(self, note):
+        """--infrared: the colour camera opens only on a click, so a failed
+        opening stays on Infrared with « Restart »; else back to colour."""
+        if not getattr(self.o, "infrared", False):
+            self.back_to_colour(note)
+            return
+        self.ui.note(note)
+        self.ui.status("")
+        self.ui.show_again(True)
+
+    def start_ir(self):
+        if self.ui is None or (self.ir is not None and self.ir.running):
+            return
+        self.ui.ir_mode(True)
+        self.ui.ir_layout()
+        self.ui.status(tr(self.lg, "ir_opening"))
+        say("infrared: opening")
+        view = IrView(self.ir_loop, ir_open, on_frame=self.ui.gray_frame,
+                      on_status=self.ir_status, on_end=self.ir_ended,
+                      limit=getattr(self.o, "view_seconds", IR_VIEW_SECONDS))
+        try:
+            view.start()
+        except IrError as e:
+            say(f"infrared: {e}")
+            self.ir_failed(tr(self.lg, f"ir_{e.kind}"))
+            return
+        except Exception as e:  # never a crash: back to colour
+            say(f"infrared: unexpected {e!r}")
+            self.ir_failed(tr(self.lg, "ir_failed"))
+            return
+        self.ir = view
+        t = view.dev.t
+        say(f"infrared: streaming {t['capture_node']} ({t['capture']}), sensor {t['sensor_node']}, "
+            f"bpl {view.dev.bpl}, guard {view.limit} s, keepalive every {IR_BEAT_MS} ms")
+
+    def ir_status(self, elapsed, fps):
+        if self.ui is not None:
+            self.ui.status(tr(self.lg, "ir_status", t=int(elapsed),
+                              max=self.ir.limit if self.ir is not None else IR_VIEW_SECONDS,
+                              fps=fps_text(fps, self.lg)))
+
+    def ir_ended(self, why):
+        v = self.ir
+        if v is not None:
+            f = v.frames
+            say(f"infrared: stopped ({why}) after {v.elapsed():.1f} s, frames {f.received} "
+                f"lit {f.lit} shown {f.shown}, keepalives " + (" ".join(
+                    f"{t}:{errno.errorcode.get(rc, rc) if rc else 0}" for t, rc in v.beats) or "none"))
+        if why in ("time", "light", "stalled", "taken") and self.ui is not None:
+            self.ui.note(tr(self.lg, f"ir_{why}", max=v.limit if v is not None else IR_VIEW_SECONDS))
+            self.ui.show_again(True)
+
+    def stop_ir(self, why):
+        if self.ir is not None:
+            self.ir.stop(why)  # ir_ended reads self.ir
+            self.ir = None
+
+    def on_message(self, _bus, msg):
+        T = self.Gst.MessageType
+        if msg.type == T.ERROR:
+            err, dbg = msg.parse_error()
+            busy = self.held_elsewhere()
+            if busy is not None:
+                say(f"error: {err.message} ({dbg})")
+                say(f"busy {busy[0]} {busy[1]}x{busy[2]}")
+                self.stop_stream()
+                self.say_busy(busy)
+            else:
+                self.fail(f"{err.message} ({dbg})")
+        elif msg.type == T.EOS:
+            self.quit("end of stream")
+        elif msg.type == T.STATE_CHANGED and msg.src == self.pipeline:
+            _old, new, _pend = msg.parse_state_changed()
+            if new == self.Gst.State.PLAYING:
+                say("playing")
+
+    def on_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        now = time.monotonic()
+        self.frames += 1
+        self.times.append(now)
+        if self.first is None:
+            self.first, self.cpu_first = now, self.cpu()
+        self.last, self.cpu_last = now, self.cpu()
+        if self.real is None and self.pipeline is not None:
+            caps = self.pipeline.get_by_name("camcaps").get_static_pad("src").get_current_caps()
+            if caps is not None:
+                s = caps.get_structure(0)
+                self.real = (s.get_value("width"), s.get_value("height"))
+                self.GLib.idle_add(say, f"negotiated {self.real[0]}x{self.real[1]} {s.get_value('format')}")
+        if self.ui is not None and not self.pending:
+            caps = sample.get_caps()
+            s = caps.get_structure(0)
+            w, h, fmt = s.get_value("width"), s.get_value("height"), s.get_value("format")
+            buf = sample.get_buffer()
+            vinfo = self.GstVideo.VideoInfo.new_from_caps(caps)
+            meta = self.GstVideo.buffer_get_video_meta(buf)
+            stride = meta.stride[0] if meta else vinfo.stride[0]
+            offset = meta.offset[0] if meta else 0
+            ok, info = buf.map(self.Gst.MapFlags.READ)
+            if ok and fmt in DIRECT:
+                data = bytes(info.data)[offset:]
+                buf.unmap(info)
+                self.pending = True
+                self.GLib.idle_add(self.show, data, w, h, fmt, stride, now)
+            elif ok:
+                buf.unmap(info)
+        if self.o.frames and self.frames == self.o.frames:
+            self.GLib.idle_add(self.quit, f"{self.o.frames} frames")
+        return self.Gst.FlowReturn.OK
+
+    def fps(self):
+        t = self.times
+        return (len(t) - 1) / (t[-1] - t[0]) if len(t) > 1 and t[-1] > t[0] else 0.0
+
+    def show(self, data, w, h, fmt, stride, now):
+        self.pending = False
+        if self.ui is None or self.mode == "ir":
+            return False
+        self.ui.frame(data, w, h, DIRECT[fmt], stride)
+        if now - self.status_at >= 0.5 and self.real:
+            self.status_at = now
+            self.ui.status(tr(self.lg, "status", w=self.real[0], h=self.real[1],
+                              fps=fps_text(self.fps(), self.lg)))
+        return False
+
+    def fail(self, why):
+        say(f"error: {why}")
+        self.error = True
+        if self.ui is not None:
+            self.ui.note(tr(self.lg, "unavailable"))
+            self.stop_stream()
+        else:
+            self.quit("error")
+
+    def quit(self, why):
+        if not self.reason:
+            self.reason = why
+        self.loop.quit()
+        return False
+
+    def stats(self):
+        span = (self.last - self.first) if self.first is not None and self.last else 0.0
+        fps = (self.frames - 1) / span if span > 0 else 0.0
+        stream_cpu = 100 * (self.cpu_last - self.cpu_first) / span if span > 0 else 0.0
+        total = time.monotonic() - T_START
+        real = f"{self.real[0]}x{self.real[1]}" if self.real else "none"
+        shown = f"{self.lay['shown'][0]}x{self.lay['shown'][1]}" if self.lay else "none"
+        say(f"stats frames={self.frames} stream_seconds={span:.2f} fps={fps:.2f} "
+            f"cpu_stream_pct={stream_cpu:.1f} cpu_total_pct={100 * self.cpu() / total:.1f} "
+            f"restarts={self.restarts} live={self.lives} size={real} shown={shown} "
+            f"mode={self.lay['mode'] if self.lay else 'none'} chain={','.join(self.chain) or 'none'} "
+            f"reason={self.reason.replace(' ', '_')}")
+
+
+def make_view(Gtk, Gsk, Graphene):
+    class NativeView(Gtk.Widget):
+        """Draws one texture, one texel per screen pixel, centred."""
+
+        def __init__(self):
+            super().__init__()
+            self.tex = None
+            self.set_overflow(Gtk.Overflow.HIDDEN)
+
+        def set_shown(self, shown, scale):
+            self.set_size_request(math.ceil(shown[0] / scale - 1e-9), math.ceil(shown[1] / scale - 1e-9))
+
+        def do_snapshot(self, snap):
+            if self.tex is None:
+                return
+            native = self.get_native()
+            surface = native.get_surface() if native else None
+            if surface is None:
+                return
+            scale = surface.get_scale()
+            ok, pt = self.compute_point(native, Graphene.Point().init(0, 0))
+            tx, ty = native.get_surface_transform()
+            origin = (pt.x + tx, pt.y + ty) if ok else (tx, ty)
+            x, y, w, h = draw_rect((self.tex.get_width(), self.tex.get_height()), scale,
+                                   (self.get_width(), self.get_height()), origin)
+            snap.append_scaled_texture(self.tex, getattr(Gsk.ScalingFilter, DRAW_FILTER),
+                                       Graphene.Rect().init(x, y, w, h))
+    return NativeView
+
+
+class Window:
+    def __init__(self, mods, pv, sizes):
+        Gtk, Gdk, GLib, Gsk, Graphene = mods
+        self.Gtk, self.Gdk, self.GLib = Gtk, Gdk, GLib
+        self.pv, self.lg, self.sizes = pv, pv.lg, sizes
+        self.initial_scale = pv.o.scale
+        self.win = Gtk.Window(title=tr(self.lg, "title"))
+        self.win.set_resizable(True)
+        self.bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        for m in ("set_margin_top", "set_margin_bottom"):
+            getattr(self.bar, m)(6)
+        for m in ("set_margin_start", "set_margin_end"):
+            getattr(self.bar, m)(10)
+        self.src = Gtk.DropDown.new_from_strings([tr(self.lg, "colour"), tr(self.lg, "ir")])
+        self.src.set_selected(0)
+        self.src.connect("notify::selected", lambda d, *_: pv.set_source(d.get_selected() == 1))
+        self.bar.append(self.src)
+        self.bar.append(Gtk.Label(label=tr(self.lg, "size")))
+        self.drop = Gtk.DropDown.new_from_strings([f"{w} × {h}" for w, h in sizes])
+        if tuple(pv.size) in sizes:
+            self.drop.set_selected(sizes.index(tuple(pv.size)))
+        self.drop.connect("notify::selected", self.on_pick)
+        self.bar.append(self.drop)
+        self.native = Gtk.CheckButton(label=tr(self.lg, "native"))
+        self.native.set_visible(False)
+        self.native.connect("toggled", lambda b: pv.set_native(b.get_active()))
+        self.bar.append(self.native)
+        self.notelabel = Gtk.Label(label="")
+        self.bar.append(self.notelabel)
+        self.again = Gtk.Button(label=tr(self.lg, "again"))
+        self.again.set_visible(False)
+        self.again.connect("clicked", lambda *_: pv.start_ir())
+        self.bar.append(self.again)
+        self.statuslabel = Gtk.Label(label="")
+        self.statuslabel.set_hexpand(True)
+        self.statuslabel.set_xalign(1.0)
+        self.bar.append(self.statuslabel)
+        self.view = make_view(Gtk, Gsk, Graphene)()
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_child(self.view)
+        self.scroll.set_hexpand(True)
+        self.scroll.set_vexpand(True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(self.bar)
+        box.append(self.scroll)
+        self.win.set_child(box)
+        self.win.connect("close-request", lambda *_: (pv.quit("window closed"), True)[1])
+        self.win.connect("realize", self.on_realize)
+
+    def present(self):
+        self.win.present()
+
+    def on_realize(self, *_):
+        surface = self.win.get_surface()
+        if surface is not None:
+            surface.connect("notify::scale", lambda *_: self.pv.rescale())
+
+    def scale(self):
+        surface = self.win.get_surface() if self.win.get_realized() else None
+        return surface.get_scale() if surface is not None else self.initial_scale
+
+    def bar_height(self):
+        _mn, nat, _a, _b = self.bar.measure(self.Gtk.Orientation.VERTICAL, -1)
+        return max(nat, 1) if self.win.get_realized() else BAR_H
+
+    def on_pick(self, drop, *_):
+        i = drop.get_selected()
+        if 0 <= i < len(self.sizes):
+            self.pv.set_size(self.sizes[i])
+
+    def layout(self, lay, resize):
+        self.view.set_shown(lay["shown"], self.scale())
+        self.native.set_visible(lay["mode"] != "native")
+        if lay["mode"] == "reduced":
+            self.note(tr(self.lg, "reduced", pct=pct_text(self.pv.size, lay, self.lg)))
+        elif lay["mode"] == "scroll":
+            self.note(tr(self.lg, "scroll"))
+        else:
+            self.note("")
+        if resize:
+            self.win.set_default_size(*lay["win"])
+
+    def ir_mode(self, on):
+        """Infrared: no size list nor native switch (one size, always
+        native); back to colour: the list shows Colour again."""
+        self.drop.set_sensitive(not on)
+        self.again.set_visible(False)
+        self.view.tex = None
+        self.view.queue_draw()
+        if on:
+            self.native.set_visible(False)
+        elif self.src.get_selected() != 0:
+            self.src.set_selected(0)
+
+    def ir_layout(self, keep=False):
+        """The infrared picture, 648x368 in native pixels, centred, never
+        enlarged; the window keeps its size."""
+        self.view.set_shown((IR_W, IR_H), self.scale())
+        if not keep:
+            self.note("")
+            self.again.set_visible(False)
+
+    def show_again(self, on):
+        self.again.set_visible(on)
+
+    def gray_frame(self, data, w, h, stride):
+        self.view.tex = self.Gdk.MemoryTexture.new(w, h, self.Gdk.MemoryFormat.G8,
+                                                   self.GLib.Bytes.new(data), stride)
+        self.view.queue_draw()
+
+    def frame(self, data, w, h, memfmt, stride):
+        self.view.tex = self.Gdk.MemoryTexture.new(w, h, getattr(self.Gdk.MemoryFormat, memfmt),
+                                                   self.GLib.Bytes.new(data), stride)
+        self.view.queue_draw()
+
+    def note(self, text):
+        self.notelabel.set_text(text)
+
+    def status(self, text):
+        self.statuslabel.set_text(text)
+
+    def close(self):
+        self.win.destroy()
+
+
+def watch_anchor(fd_add, pid, on_gone):
+    try:
+        pfd = os.pidfd_open(pid)
+    except (ProcessLookupError, OSError):
+        on_gone()
+        return None
+    fd_add(pfd, lambda *_: (on_gone(), False)[1])
+    return pfd
+
+
+def run(opts):
+    """The window (--window), or the stream without one (--no-window). The
+    launcher hears the exit code through --ready, or 0 once it shows."""
+    try:
+        rc = run_window(opts)
+    finally:
+        tell_ready(opts, RC_FAILED)
+    return rc
+
+
+def run_window(opts):
+    if opts.infrared and opts.no_window:
+        rc = run_ir_headless(opts)
+        tell_ready(opts, rc)
+        return rc
+    lock = take_lock(opts.lock)
+    if lock is None:
+        say("already open")
+        tell_ready(opts, RC_OPEN)
+        return RC_OPEN
+    try:
+        return run_locked(opts)
+    finally:
+        os.close(lock)
+
+
+def watches_settings(opts):
+    """Whether the window follows config.toml (ConfWatch). Not on a libcamera
+    node (second lane): the stack's settings do not act on it, so a change of
+    the file has nothing to start the stream again for."""
+    return bool(opts.watch) and not (opts.target and not node_name_ok(opts.target))
+
+
+def run_locked(opts):
+    objs = pw_objects(opts.pw_dump) if (opts.source == "camera" or opts.pw_dump) else []
+    if opts.source == "camera":
+        cam = chosen_camera(objs, opts.target)
+        if not cam:
+            say("error: no colour camera in PipeWire")
+            tell_ready(opts, RC_NO_CAMERA)
+            return RC_NO_CAMERA
+        if opts.target and cam != opts.target:
+            say(f"note: the stack's node {cam} is used instead of the requested camera")
+        opts.target = cam
+    sizes, opts.formats = camera_modes(objs, opts.target) if opts.target else ([], set())
+    if opts.source == "test":
+        opts.formats = set(DIRECT)
+        sizes = sizes or [opts.size or PREFERRED]
+    if not sizes:
+        say("error: the camera offers no colour size")
+        tell_ready(opts, RC_NO_CAMERA)
+        return RC_NO_CAMERA
+    if opts.space is None:
+        opts.space = (1 << 14, 1 << 14)
+    if opts.size is None:
+        h = holders(objs, opts.target, os.getpid()) if opts.target else []
+        opts.size = start_size(sizes, opts.scale, opts.space, BAR_H, (h[0][1], h[0][2]) if h else None)
+    if tuple(opts.size) not in sizes:
+        sizes = sorted(set(sizes) | {tuple(opts.size)}, key=lambda s: (s[0] * s[1], s[0]), reverse=True)
+    say(f"camera {opts.target}" if opts.source == "camera" else "test pattern")
+    say("sizes " + " ".join(f"{w}x{h}" for w, h in sizes))
+    # Never take an activation token: the window must not grab the focus.
+    for v in ("XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"):
+        os.environ.pop(v, None)
+    import gi
+    gi.require_version("Gst", "1.0")
+    gi.require_version("GstVideo", "1.0")
+    from gi.repository import GLib, Gst, GstVideo
+    try:
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        sig_add, raw_fd_add = GLibUnix.signal_add, GLibUnix.fd_add_full
+    except (ImportError, ValueError):
+        sig_add, raw_fd_add = GLib.unix_signal_add, GLib.unix_fd_add_full
+
+    def fd_add(fd, cb):
+        return raw_fd_add(GLib.PRIORITY_DEFAULT, fd, GLib.IOCondition.IN, cb)
+    Gst.init(None)
+    pv = Preview(opts, Gst, GLib, GstVideo)
+    pv.ir_loop = GLibLoop(GLib, raw_fd_add)
+    ui = None
+    try:
+        if not opts.no_window:
+            GLib.set_prgname(APP_ID)
+            for v in ("Gtk", "Gdk", "Gsk"):
+                gi.require_version(v, "4.0")
+            gi.require_version("Graphene", "1.0")
+            from gi.repository import Gdk, Graphene, Gsk, Gtk
+            if not Gtk.init_check():
+                say("error: no display")
+                tell_ready(opts, RC_FAILED)
+                return RC_FAILED
+            ui = Window((Gtk, Gdk, GLib, Gsk, Graphene), pv, sizes)
+            pv.ui = ui
+            ui.layout(pv.layout(), True)
+            ui.present()
+            if opts.infrared:
+                ui.src.set_selected(1)  # set_source(True): infrared, no colour stream
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            sig_add(GLib.PRIORITY_HIGH, sig, lambda s=sig: pv.quit(f"signal {s}"))
+        if opts.anchor_pid:
+            watch_anchor(fd_add, opts.anchor_pid, lambda: pv.quit("settings gone"))
+        if watches_settings(opts):
+            cw = ConfWatch(opts.watch, pv.settings_changed)
+            fd_add(cw.fd, cw.readable)
+            say(f"watching {cw.watched}")
+        if not pv.reason:
+            if pv.mode != "ir":
+                pv.start()
+            # The window shows (or the stream runs, without one): the
+            # launcher's answer is 0 from here, whatever the stream does.
+            tell_ready(opts, RC_OK if ui is not None or not pv.error else RC_FAILED)
+            if not pv.reason:
+                pv.loop.run()
+    finally:
+        # Every way out: the infrared view ends (emitter put back), the
+        # camera is released.
+        pv.stop_ir("closed")
+        pv.stop_stream()
+    say("camera released" if opts.source == "camera" else "stream stopped")
+    pv.stats()
+    if ui is not None:
+        ui.close()
+    return RC_FAILED if pv.error and not pv.frames else RC_OK
+
+
+def main():
+    ap = argparse.ArgumentParser(prog=PROG, description=__doc__.split("\n")[0])
+    ap.add_argument("--window", action="store_true", help="be the preview window (Hyprland starts it)")
+    ap.add_argument("--no-window", action="store_true",
+                    help="run the stream without a window (tests; with --infrared: an infrared trial)")
+    ap.add_argument("--source", choices=("camera", "test"), default="camera")
+    ap.add_argument("--target", default="",
+                    help="PipeWire node.name of the camera (hyprnux-camera.<id>, or a libcamera node "
+                         "when the stack has none)")
+    ap.add_argument("--size", type=parse_size, default=None, help="start size WxH (else chosen)")
+    ap.add_argument("--scale", type=float, default=1.0, help="screen scale (the launcher passes it)")
+    ap.add_argument("--space", type=parse_size, default=None, help="free logical area WxH of the screen")
+    ap.add_argument("--pw-dump", default="", help="read PipeWire's state from this pw-dump file (tests)")
+    ap.add_argument("--frames", type=int, default=0, help="stop after N frames (tests, infrared trial)")
+    ap.add_argument("--anchor-pid", type=int, default=0, help="stop when this process ends")
+    ap.add_argument("--no-anchor", action="store_true", help="follow no other process")
+    ap.add_argument("--watch", default=default_watch(),
+                    help="settings file whose change restarts the stream when the service does not apply it live")
+    ap.add_argument("--lock", default=os.path.join(runtime_dir(), f"{PROG}.lock"))
+    ap.add_argument("--ready", default="", help="FIFO where the window says its exit code (the launcher's)")
+    ap.add_argument("--print", action="store_true", help="launcher: print the hyprctl line, run nothing")
+    ap.add_argument("--infrared", action="store_true",
+                    help="start on the infrared view; the colour camera opens only on a click")
+    ap.add_argument("--view-seconds", type=int, default=IR_VIEW_SECONDS, metavar="N",
+                    help=f"infrared view length, {IR_VIEW_MIN} to {IR_VIEW_MAX} s "
+                         f"(default {IR_VIEW_SECONDS}); keepalive presses all along")
+    o = ap.parse_args()
+    if o.frames < 0 or (o.window and o.no_window) or not (0.25 <= o.scale <= 8):
+        ap.error("bad options")
+    if not IR_VIEW_MIN <= o.view_seconds <= IR_VIEW_MAX:
+        ap.error(f"--view-seconds: {IR_VIEW_MIN} to {IR_VIEW_MAX}")
+    if o.target and not (node_name_ok(o.target) or libcamera_name_ok(o.target)):
+        ap.error("--target must be a hyprnux-camera.<id> node.name, or a safe libcamera node.name")
+    if o.ready and not o.ready.startswith("/"):
+        ap.error("--ready must be an absolute path")
+    o.formats = set()
+    if o.window or o.no_window:
+        if not o.anchor_pid and not o.no_anchor and o.window:
+            ap.error("--window needs --anchor-pid or --no-anchor")
+        return run(o)
+    return launch(o)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

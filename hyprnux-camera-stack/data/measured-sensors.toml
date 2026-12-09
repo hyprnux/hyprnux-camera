@@ -1,0 +1,37 @@
+# Hyprnux camera stack: the sensors the stack has been measured on.
+# Edited by hand by the project; no program writes it.
+#
+# The rule: a sensor enters this file only after the stack has been measured
+# on it (real stream, real numbers, the project owner's word). Entering it
+# has a consequence: the libcamera device of that sensor is disabled in
+# WirePlumber (packaging/wireplumber/52-hyprnux-camera-stack.conf, the text
+# of which follows from this file; a test in the sensor crate compares the
+# two). A sensor that is not listed keeps libcamera as its fallback.
+#
+# One table per sensor, named as its file data/sensors/<name>.yaml:
+#   libcamera-product  what libcamera calls the sensor's device. The
+#                      WirePlumber rule compares it with two properties of
+#                      the libcamera device, and one match is enough:
+#                      device.product.name, and device.description. Same
+#                      spelling rules as a sensor name (a-z, 0-9, "_",
+#                      "-"). A wrong value is harmless: no device is
+#                      disabled, and the sensor then has two nodes in
+#                      PipeWire instead of one.
+#   date               the day of the measurement (YYYY-MM-DD).
+#   evidence           a short trace of the proof, in one line.
+
+[ov08x40]
+# device.description: seen as "ov08x40" on the OV08X40's libcamera device,
+# in a pw-dump of 2026-11-19 on a computer with libcamera installed.
+# device.product.name: not seen (that dump did not keep the property);
+# deduced from the infrared sensor's rule in
+# packages/hyprnux-camera-tuning/50-hyprnux-camera.conf ("hm1092" there).
+# Check on a machine with libcamera: both properties of the OV08X40's
+# libcamera device in pw-dump.
+libcamera-product = "ov08x40"
+# Read from the name of the burst that data/sensors/ov08x40.yaml cites as a
+# measurement (raw-20261119-1237, line 42). The project owner has not
+# confirmed the day: replace it once the day is confirmed. The WirePlumber
+# fragment does not print this date.
+date = "2026-11-19"
+evidence = "burst raw-20261119-1237, cited as [measured] in data/sensors/ov08x40.yaml; other values there marked [measured]"

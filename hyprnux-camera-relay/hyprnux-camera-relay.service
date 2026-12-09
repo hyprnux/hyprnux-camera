@@ -1,0 +1,65 @@
+# Hyprnux (hyprnux-camera-relay package): feeds the "Hyprnux Camera" virtual
+# device from PipeWire, only while an application reads it.
+# Installed as /usr/lib/systemd/user/hyprnux-camera-relay.service
+# Enabled by the package: links in
+# /usr/lib/systemd/user/hyprnux-session.target.wants/ (the session) and
+# /usr/lib/systemd/user/pipewire.service.wants/ (PipeWire's life cycle).
+#
+# Session start: camera-relay waits, asleep on PipeWire's events, until
+# WirePlumber lists the colour camera; then v4l2-relayd starts. No colour
+# camera on the machine: it keeps waiting, asleep, without a restart.
+# At rest: one process waits for a v4l2loopback event, no PipeWire stream,
+# camera stopped, LED off. An application streams from the device: the
+# relay opens the PipeWire camera. It stops: the relay closes it.
+# PipeWire's life cycle, as wireplumber.service (BindsTo=pipewire.service,
+# WantedBy=pipewire.service): PipeWire stopped, restarted or dead, systemd
+# stops the relay first (After=); PipeWire started again, it starts the
+# relay again (its .wants/ link). camera-relay has no reconnection of its own.
+# No device (machine without this camera, or hyprnux-camera-loopback.service
+# skipped): the unit does not start (condition), and does not fail.
+
+[Unit]
+Description=Hyprnux camera: feed the virtual camera from PipeWire while an application watches
+Documentation=file:///usr/share/doc/hyprnux-camera-relay/README.md
+# Never for a system user (a login screen's greeter): only a person's
+# session feeds the device.
+ConditionUser=!@system
+ConditionPathExists=/dev/hyprnux-camera
+PartOf=graphical-session.target
+BindsTo=pipewire.service
+After=graphical-session.target pipewire.service wireplumber.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+# Tells the user, through hyprnux-hyprland's notice template, when the relay
+# fails for good.
+OnFailure=hyprnux-service-failed@%n.service
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/hyprnux-camera-relay/camera-relay
+# v4l2-relayd ends when its output fails (device removed, write error):
+# start again; the condition stops the loop once the device is gone.
+# camera-relay exits 69 when the device is no usable output, and 74 when
+# PipeWire's event stream ended before a colour camera was listed: started
+# again too, and after StartLimitBurst the unit fails and the user is told.
+Restart=always
+RestartSec=5
+# A failure followed by a restart triggers no OnFailure=; only giving up does.
+RestartMode=direct
+# 75: nothing to feed (no device). 78: a bad setting or a missing tool.
+SuccessExitStatus=75
+RestartPreventExitStatus=75 78
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+LockPersonality=yes
+RestrictRealtime=yes
+# No MemoryDenyWriteExecute: GStreamer's ORC compiles code at run time.
+
+[Install]
+# Started with a Hyprnux session (hyprnux-hyprland's hyprnux-session.target,
+# which binds graphical-session.target): it stops at logout and frees the
+# device for the next session.
+WantedBy=hyprnux-session.target
+# And with PipeWire, as wireplumber.service: back after a PipeWire restart.
+WantedBy=pipewire.service

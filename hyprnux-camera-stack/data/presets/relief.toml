@@ -1,0 +1,23 @@
+# Hyprnux camera preset. Package file: an update replaces it. To change it,
+# copy it into ~/.config/hyprnux/camera/presets/ under another name.
+# The old page's "Relief" style (custom): the values the libcamera stack's
+# file shipped, for the settings this camera reads. min-size is not here:
+# a preset never sets it.
+label = "Relief"
+label-fr = "Relief"
+temporal = true
+# The old "t3" (2 to 5 images averaged): 4/7 of today's 8.
+temporal-strength = 0.57
+# The old "denoise = off".
+denoise = 0
+sharpness = 1
+# The old "even-ceil": an even 4x4 block per output pixel.
+reduction = "block4"
+contrast = 1.3
+gamma = 2.6
+saturation = 1.2
+matrix = 1
+highlights = 1
+even-light = "mild"
+awb-clip = true
+flicker = "50"

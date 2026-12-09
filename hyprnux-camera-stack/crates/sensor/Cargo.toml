@@ -1,0 +1,22 @@
+[package]
+name = "hyprnux-camera-stack-sensor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: gazed and the 3A library link it.
+license = "MIT OR Apache-2.0"
+authors.workspace = true
+description = "Sensor descriptions from validated YAML, the frame clock, the control ledger and scheduler, and a simulated sensor, for the Hyprnux camera stack"
+
+[dependencies]
+# The sensor and bridge descriptions are YAML files (design §4, §6).
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9.34"
+# The settings files (`config.toml`, the config module): the parser only,
+# no serde, no writer; the version a build dependency already locks.
+toml = { version = "1.2.1", default-features = false, features = ["parse", "std"] }
+# The library's error types.
+thiserror = "2"
+
+[lints]
+workspace = true

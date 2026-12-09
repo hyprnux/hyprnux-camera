@@ -1,0 +1,73 @@
+# Hyprnux (hyprnux-camera-stack package): the camera daemon. It drives the
+# Intel IPU6 camera, runs the image processing on the Intel GPU (Vulkan
+# compute) and serves the frames on a socket to its relay.
+# Installed as /usr/lib/systemd/user/hyprnux-camera-stack.service
+#
+# A user service, under the person's own uid: the daemon gives the relay
+# role only to a client with its own uid, so the daemon and the relay must
+# run as the same user. The device nodes it opens (the media controller, the
+# sensor and bridge sub-devices, the capture node) belong to the video group
+# with an ACL for the logged-in person, and the GPU render node is open to
+# everyone: no extra right is needed.
+#
+# No [Install] section and no link: the relay unit pulls it in (Wants=), so it
+# starts with every session in which the relay starts, with no gesture.
+# On a machine without an Intel IPU6 the condition fails and the unit stays
+# inactive without failing.
+
+[Unit]
+Description=Hyprnux camera: the camera daemon
+Documentation=file:///usr/share/doc/hyprnux-camera-stack/README.md
+# Never for a system user (a login screen's greeter).
+ConditionUser=!@system
+# Only where the IPU6 driver is bound to a PCI device.
+ConditionPathExistsGlob=/sys/bus/pci/drivers/intel-ipu6/0000:*
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/hyprnux-camera-stack --pipeline ipu6 --socket %t/hyprnux-camera-stack/stack.sock --state-dir %S/hyprnux-camera-stack
+# The socket folder. Kept across restarts: the relay watches it with inotify
+# and reconnects when the socket appears again; a removed folder would end
+# that watch.
+RuntimeDirectory=hyprnux-camera-stack
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+# The defect map of the sensor (~/.local/state/hyprnux-camera-stack).
+StateDirectory=hyprnux-camera-stack
+StateDirectoryMode=0700
+# Mesa's compiled shaders (~/.cache/hyprnux-camera-stack), not its shared
+# cache: the home is read-only for this unit apart from its own folders.
+CacheDirectory=hyprnux-camera-stack
+CacheDirectoryMode=0700
+Environment=MESA_SHADER_CACHE_DIR=%C/hyprnux-camera-stack
+# 64: a bad command line, which a restart cannot fix.
+Restart=on-failure
+RestartSec=1
+RestartPreventExitStatus=64
+UMask=0077
+
+# Hardening. In a user manager the file-system settings (ProtectSystem,
+# ProtectHome, PrivateTmp) need a user namespace: PrivateUsers=yes, which
+# they imply anyway, is written out. The person's groups and ACLs still
+# apply to the device nodes inside it.
+PrivateUsers=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# Its three folders stay writable (the *Directory= settings already do it;
+# written out so that it reads alone).
+ReadWritePaths=-%t/hyprnux-camera-stack -%S/hyprnux-camera-stack -%C/hyprnux-camera-stack
+PrivateTmp=yes
+# The relay's socket only: no network, no netlink.
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# Proven on the real camera on 2026-11-20 with transient units (daemon 573/573 frames with a cold Mesa shader cache; relay 541 frames), see the trial notes.
+MemoryDenyWriteExecute=yes
+# Not set:
+# - DeviceAllow / DevicePolicy: a user manager cannot install the device
+#   filter (it needs privileges); and the device list (media, sub-devices,
+#   video, render node) differs per machine.
+# - PrivateDevices: it would hide the camera and the GPU.

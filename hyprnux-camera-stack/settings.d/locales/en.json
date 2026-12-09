@@ -1,0 +1,289 @@
+{
+  "camera": {
+    "name": "Camera",
+    "sections": {
+      "preview": "Preview",
+      "image": "Image",
+      "tone": "Tones",
+      "colour": "Color tuning",
+      "freeColour": "Free colors",
+      "light": "Light",
+      "noise": "Noise",
+      "size": "Size",
+      "exposure": "Exposure",
+      "whiteBalance": "White balance",
+      "processing": "Processing"
+    },
+    "preview": {
+      "label": "Open preview",
+      "description": "The camera turns on.",
+      "busy": "Opening…",
+      "results": {
+        "ok": "Preview open.",
+        "notStarted": "Preview did not start",
+        "usage": "Preview ran into a problem.",
+        "noWayland": "No Wayland session.",
+        "noCamera": "No camera available right now.",
+        "alreadyOpen": "Preview already open.",
+        "hyprRefused": "Hyprland did not answer the preview."
+      }
+    },
+    "status": {
+      "notHandled": "Hyprnux does not handle this camera here.",
+      "noDaemon": "The camera service is not running.",
+      "unavailable": "Settings unavailable for this camera.",
+      "busy": "Another app is already using the camera.",
+      "sensorDefaults": "Starting values specific to this sensor.",
+      "colourFree": "Colors are not calibrated, adjust by eye."
+    },
+    "preset": {
+      "label": "Preset",
+      "description": "A moved slider comes first.",
+      "info": "A slider's arrow gives it back to the preset.",
+      "options": {
+        "none": "None",
+        "relief": "Relief",
+        "natural": "Natural",
+        "vivid": "Vivid",
+        "faithful": "Faithful",
+        "contrasted": "Contrasted",
+        "contrast-1.15": "Contrast 1.15"
+      }
+    },
+    "brightness": {
+      "label": "Brightness",
+      "info": "Lighter or darker. 1 EV doubles the light.",
+      "dark": "Dark",
+      "light": "Light"
+    },
+    "contrast": {
+      "label": "Contrast",
+      "info": "Above 100 %: deeper blacks, lighter whites.",
+      "flat": "Flat",
+      "strong": "Strong"
+    },
+    "saturation": {
+      "label": "Colors",
+      "info": "0 % is black and white.",
+      "grey": "Grey",
+      "vivid": "Vivid"
+    },
+    "sharpness": {
+      "label": "Sharpness",
+      "info": "Sharper edges, a little more noise.",
+      "off": "Off",
+      "soft": "Soft",
+      "sharp": "Sharp"
+    },
+    "gamma": {
+      "label": "Gamma",
+      "info": "Higher: lighter shadows and mid-tones.",
+      "dark": "Dark",
+      "light": "Light"
+    },
+    "vibrance": {
+      "label": "Vibrance",
+      "info": "Livens dull colors, spares vivid ones.",
+      "dull": "Dull",
+      "vivid": "Vivid"
+    },
+    "temperature": {
+      "label": "Temperature",
+      "info": "Cooler (blue) or warmer (orange) than the white balance.",
+      "cool": "Cool",
+      "warm": "Warm"
+    },
+    "tint": {
+      "label": "Green / magenta",
+      "info": "Removes a green or magenta cast.",
+      "green": "Green",
+      "magenta": "Magenta"
+    },
+    "hue": {
+      "label": "Hue",
+      "info": "Turns every color. Greys stay grey."
+    },
+    "matrix": {
+      "label": "Color strength",
+      "info": "Correction of the sensor's colors. 0 %: none. 100 %: as shipped. 200 %: full strength.",
+      "raw": "Raw",
+      "strong": "Strong"
+    },
+    "freeColour": {
+      "note": "Adjust by eye, your values are kept."
+    },
+    "redGain": {
+      "label": "Red gain",
+      "description": "Boosts or reduces red."
+    },
+    "blueGain": {
+      "label": "Blue gain",
+      "description": "Boosts or reduces blue."
+    },
+    "mixRg": {
+      "label": "Green in red",
+      "description": "Mixes green into red."
+    },
+    "mixRb": {
+      "label": "Blue in red",
+      "description": "Mixes blue into red."
+    },
+    "mixGr": {
+      "label": "Red in green",
+      "description": "Mixes red into green."
+    },
+    "mixGb": {
+      "label": "Blue in green",
+      "description": "Mixes blue into green."
+    },
+    "mixBr": {
+      "label": "Red in blue",
+      "description": "Mixes red into blue."
+    },
+    "mixBg": {
+      "label": "Green in blue",
+      "description": "Mixes green into blue."
+    },
+    "evenLight": {
+      "label": "Even out light",
+      "description": "Face by a window.",
+      "info": "Lowers the exposure when the face burns and lights up the shadows. Strong also keeps detail in the whites.",
+      "options": {
+        "off": "Off",
+        "mild": "Mild",
+        "strong": "Strong"
+      }
+    },
+    "flicker": {
+      "label": "Mains frequency",
+      "info": "Stops lamp flicker. Auto is 50 Hz unless the camera finds 60.",
+      "disabledReason": "No effect with manual exposure.",
+      "options": {
+        "auto": "Auto",
+        "50": "50 Hz",
+        "60": "60 Hz",
+        "off": "Off"
+      }
+    },
+    "highlights": {
+      "label": "Protect bright areas",
+      "description": "Keeps a face in front of a lamp.",
+      "info": "How much of the image may burn before the exposure goes down. Off: no guard.",
+      "off": "Off"
+    },
+    "awbClip": {
+      "label": "Balance without burnt areas",
+      "description": "Less green cast.",
+      "info": "The white balance leaves the too-bright areas out."
+    },
+    "temporal": {
+      "label": "Reduce noise over time",
+      "info": "Less noise on still areas. A slow, faint movement can leave a trail."
+    },
+    "temporalStrength": {
+      "label": "Strength over time",
+      "info": "Stronger: smoother still areas, longer trails.",
+      "light": "Light",
+      "strong": "Strong"
+    },
+    "denoise": {
+      "label": "Smooth the image",
+      "info": "Less noise, a little less fine detail.",
+      "off": "Off"
+    },
+    "reduction": {
+      "label": "Pixel averaging",
+      "description": "Automatic and Large block are identical here.",
+      "info": "How each point of a smaller image is made from the sensor's pixels. A larger block gives less noise and a little less sharpness. Works at 1080p and below.",
+      "options": {
+        "auto": "Automatic",
+        "block4": "Large block",
+        "footprint": "Exact area",
+        "demosaic-area": "Full color, area",
+        "demosaic-cubic": "Full color, smooth"
+      }
+    },
+    "digitalGain": {
+      "label": "Sensor gain",
+      "description": "1x: less noise, dark scenes darker.",
+      "info": "Sensor: the gain the driver sets. 1x: the digital gain stays at 1, the analogue gain takes its place. 2x and 4x: twice and four times 1x.",
+      "disabledReason": "This sensor has no digital gain.",
+      "clampNote": "A level too high is brought to the maximum.",
+      "options": {
+        "sensor": "Sensor",
+        "unity": "1x",
+        "x2": "2x",
+        "x4": "4x"
+      }
+    },
+    "minSize": {
+      "label": "Minimum size",
+      "description": "Applies when no app uses the camera.",
+      "info": "The smallest image offered to apps. With 1280 x 720, browsers no longer take 640 x 480.",
+      "options": {
+        "off": "None",
+        "720": "1280 x 720",
+        "1080": "1920 x 1080"
+      }
+    },
+    "who": {
+      "auto": "Auto",
+      "lock": "Locked",
+      "manual": "Manual"
+    },
+    "exposure": {
+      "label": "Exposure",
+      "info": "Locked keeps the exposure of the moment. Manual uses the time and gain below."
+    },
+    "exposureUs": {
+      "label": "Exposure time",
+      "info": "The camera allows less; it keeps the nearest it can."
+    },
+    "gain": {
+      "label": "Gain",
+      "info": "Higher: brighter, more noise. The camera allows less.",
+      "clampNote": "Value outside this sensor's limits."
+    },
+    "slowInDark": {
+      "label": "Slower in the dark",
+      "info": "Up to 1/15 s per image in low light: less noise, more motion blur.",
+      "disabledReason": "No effect with manual exposure."
+    },
+    "whiteBalance": {
+      "label": "White balance",
+      "info": "Locked keeps the white of the moment. Manual uses the light color below."
+    },
+    "kelvin": {
+      "label": "Light color",
+      "description": "Approximate on this camera.",
+      "info": "The color of the room's light. This camera's whites are not measured, so the color is close, not exact.",
+      "warm": "Warm",
+      "daylight": "Daylight"
+    },
+    "treatment": {
+      "label": "Processing",
+      "description": "Above 1080p, always Balanced.",
+      "info": "Light uses the least power. Balanced removes more noise, still at low power.",
+      "options": {
+        "balanced": "Balanced",
+        "light": "Light"
+      }
+    },
+    "detail": {
+      "label": "Detail",
+      "info": "Smooth: less noise. Sharp: sharper edges, more noise.",
+      "options": {
+        "auto": "Auto",
+        "smooth": "Smooth",
+        "natural": "Natural",
+        "sharp": "Sharp"
+      }
+    },
+    "sitePattern": {
+      "label": "Correct the sensor pattern",
+      "description": "No effect at 720p and 1080p on automatic.",
+      "info": "Removes the sensor's fine grid of dots.",
+      "disabledReason": "This sensor has no pattern to correct."
+    }
+  }
+}

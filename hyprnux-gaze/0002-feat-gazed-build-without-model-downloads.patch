@@ -1,0 +1,859 @@
+From ba619be97725e344c66e3a7b4514604c3d496be6 Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Sun, 15 Nov 2026 12:34:59 +0100
+Subject: [PATCH 2/5] feat(gazed): build without model downloads
+
+The new default model-download feature keeps today's behaviour. With
+--no-default-features, gazed links no HTTP client (ureq and zip become
+optional) and loads weights read-only from /usr/share/gaze/models: no
+directory is created or chmod-ed, unknown names are refused, files must
+be root-owned regular files that others cannot write, and their digest
+must match the pinned sha256.
+
+packaging/hyprnux adds a unit for that build with no AF_INET/AF_INET6,
+IPAddressDeny=any and the default start limit, and a package, not built yet, of
+the free liveness and eye-state weights. The recognition slot stays
+empty until a licence decision.
+---
+ crates/gazed/Cargo.toml                 |  10 +-
+ crates/gazed/src/daemon/config.rs       |   4 +-
+ crates/gazed/src/daemon/verify.rs       |   4 +-
+ crates/gazed/src/main.rs                |   3 +-
+ crates/gazed/src/models.rs              | 302 ++++++++++++++++++++++--
+ crates/gazed/tests/hyprnux_packaging.rs | 111 +++++++++
+ packaging/hyprnux/gaze-models/NOTICE    |  25 ++
+ packaging/hyprnux/gaze-models/PKGBUILD  |  59 +++++
+ packaging/hyprnux/gazed.service         |  72 ++++++
+ 9 files changed, 564 insertions(+), 26 deletions(-)
+ create mode 100644 crates/gazed/tests/hyprnux_packaging.rs
+ create mode 100644 packaging/hyprnux/gaze-models/NOTICE
+ create mode 100644 packaging/hyprnux/gaze-models/PKGBUILD
+ create mode 100644 packaging/hyprnux/gazed.service
+
+diff --git a/crates/gazed/Cargo.toml b/crates/gazed/Cargo.toml
+index 88b951d..42470bf 100644
+--- a/crates/gazed/Cargo.toml
++++ b/crates/gazed/Cargo.toml
+@@ -28,16 +28,22 @@ ndarray.workspace = true
+ opencv = { workspace = true, features = ["imgproc"] }
+ ort.workspace = true
+ tokio = { workspace = true, features = ["full", "rt-multi-thread"] }
+-ureq.workspace = true
++ureq = { workspace = true, optional = true }
+ uuid = { workspace = true, features = ["v4"] }
+ zbus.workspace = true
+-zip.workspace = true
++zip = { workspace = true, optional = true }
+ tracing.workspace = true
+ tracing-subscriber = { workspace = true, features = ["env-filter"] }
+ futures.workspace = true
+ tss-esapi.workspace = true
+ zeroize.workspace = true
+ 
++[features]
++default = ["model-download"]
++# Fetch missing weights at runtime. Without it gazed carries no HTTP client and only loads
++# pinned weights a package installed under /usr/share/gaze/models.
++model-download = ["dep:ureq", "dep:zip"]
++
+ [dev-dependencies]
+ tempfile = "=3.27.0"
+ 
+diff --git a/crates/gazed/src/daemon/config.rs b/crates/gazed/src/daemon/config.rs
+index 8fccc61..7592a4f 100644
+--- a/crates/gazed/src/daemon/config.rs
++++ b/crates/gazed/src/daemon/config.rs
+@@ -221,7 +221,7 @@ impl PreparedConfig {
+         let paths = if reload.detector || reload.recognizer || add_ir {
+             Some(
+                 crate::models::ensure_models(
+-                    gaze_core::config::MODELS_DIR,
++                    crate::models::MODELS_DIR,
+                     security.detector(),
+                     security.recognizer(),
+                 )
+@@ -265,7 +265,7 @@ impl PreparedConfig {
+             }
+         }
+         let liveness = if reload.liveness && requested.liveness.enabled {
+-            let path = crate::models::ensure_liveness_model(gaze_core::config::MODELS_DIR)
++            let path = crate::models::ensure_liveness_model(crate::models::MODELS_DIR)
+                 .map_err(|e| fdo::Error::Failed(format!("Failed to ensure liveness model: {e}")))?;
+             Some(
+                 LivenessDetector::new_with_inference(&path, &requested.inference).map_err(|e| {
+diff --git a/crates/gazed/src/daemon/verify.rs b/crates/gazed/src/daemon/verify.rs
+index 567c0cc..aed3650 100644
+--- a/crates/gazed/src/daemon/verify.rs
++++ b/crates/gazed/src/daemon/verify.rs
+@@ -264,14 +264,14 @@ pub(super) fn crop_ir_liveness_face(data: &FaceData) -> anyhow::Result<image::Rg
+ pub fn load_eye_state(
+     inference: &gaze_core::config::InferenceConfig,
+ ) -> anyhow::Result<EyeStateClassifier> {
+-    let path = crate::models::ensure_eye_state_model(gaze_core::config::MODELS_DIR)?;
++    let path = crate::models::ensure_eye_state_model(crate::models::MODELS_DIR)?;
+     EyeStateClassifier::new_with_inference(&path, inference)
+ }
+ 
+ pub fn load_ir_liveness(
+     inference: &gaze_core::config::InferenceConfig,
+ ) -> anyhow::Result<IrLivenessDetector> {
+-    let path = crate::models::ensure_ir_liveness_model(gaze_core::config::MODELS_DIR)?;
++    let path = crate::models::ensure_ir_liveness_model(crate::models::MODELS_DIR)?;
+     IrLivenessDetector::new_with_inference(&path, inference)
+ }
+ 
+diff --git a/crates/gazed/src/main.rs b/crates/gazed/src/main.rs
+index 86b6ade..a60e985 100644
+--- a/crates/gazed/src/main.rs
++++ b/crates/gazed/src/main.rs
+@@ -15,7 +15,8 @@ pub mod users;
+ 
+ use crate::users::UserDatabase;
+ use daemon::AuthDaemon;
+-use gaze_core::config::{CONFIG_PATH, Config, MODELS_DIR, USERS_DIR};
++use gaze_core::config::{CONFIG_PATH, Config, USERS_DIR};
++use models::MODELS_DIR;
+ use std::sync::Arc;
+ use tokio::sync::Mutex;
+ use tracing::{error, info, warn};
+diff --git a/crates/gazed/src/models.rs b/crates/gazed/src/models.rs
+index 424a528..e53552c 100644
+--- a/crates/gazed/src/models.rs
++++ b/crates/gazed/src/models.rs
+@@ -1,17 +1,39 @@
+ // SPDX-FileCopyrightText: 2026 Gundu Labs
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++//! Model acquisition.
++//!
++//! With the default `model-download` feature, gazed fetches missing weights into a private
++//! cache. Without it, gazed has no network code at all: it loads weights a package installed
++//! read-only under [`MODELS_DIR`], and only when their digests match the pinned ones below.
++
+ use gaze_vision::inference::ModelFile;
+ use std::fs;
++#[cfg(feature = "model-download")]
+ use std::io::{Read, Write};
++#[cfg(feature = "model-download")]
+ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+-use std::path::{Path, PathBuf};
++use std::path::Path;
++#[cfg(feature = "model-download")]
++use std::path::PathBuf;
++#[cfg(feature = "model-download")]
+ use std::time::Duration;
++#[cfg(feature = "model-download")]
+ use tracing::{debug, info, warn};
+ 
++/// Where gazed looks for weights: a private download cache, or the packaged read-only tree.
++#[cfg(feature = "model-download")]
++pub const MODELS_DIR: &str = gaze_core::config::MODELS_DIR;
++#[cfg(not(feature = "model-download"))]
++pub const MODELS_DIR: &str = "/usr/share/gaze/models";
++
++#[cfg(feature = "model-download")]
+ const RELEASE_BASE: &str = "https://github.com/deepinsight/insightface/releases/download/v0.7";
++#[cfg(feature = "model-download")]
+ const MODEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
++#[cfg(feature = "model-download")]
+ const BUFFALO_SC_SHA256: &str = "57d31b56b6ffa911c8a73cfc1707c73cab76efe7f13b675a05223bf42de47c72";
++#[cfg(feature = "model-download")]
+ const BUFFALO_L_SHA256: &str = "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f";
+ const DET_500M_SHA256: &str = "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a";
+ const W600K_MBF_SHA256: &str = "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f";
+@@ -21,22 +43,27 @@ const W600K_R50_SHA256: &str = "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e5
+ pub const LIVENESS_MODEL_NAME: &str = "minifasnet_v2.onnx";
+ const LIVENESS_MODEL_SHA256: &str =
+     "d7b3cd9ba8a7ceb13baa8c4720902e27ca3112eff52f926c08804af6b6eecc7b";
++#[cfg(feature = "model-download")]
+ const LIVENESS_MODEL_URL: &str = "https://huggingface.co/garciafido/minifasnet-v2-anti-spoofing-onnx/resolve/main/minifasnet_v2.onnx";
+ 
+ pub const IR_LIVENESS_MODEL_NAME: &str = "flir_ir_liveness.onnx";
+ const IR_LIVENESS_MODEL_SHA256: &str =
+     "df80cea7228b92562692e56aac965d35766c77399159798c552fb3c77b410c72";
++#[cfg(feature = "model-download")]
+ const IR_LIVENESS_MODEL_URL: &str = "https://modelscope.cn/api/v1/models/iic/cv_manual_face-liveness_flir/repo?Revision=2553744d053a9b2046421e1e7b7e9acac18cace6&FilePath=model.onnx";
+ 
+ pub const EYE_STATE_MODEL_NAME: &str = "open_closed_eye.onnx";
+ const EYE_STATE_MODEL_SHA256: &str =
+     "4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593";
++#[cfg(feature = "model-download")]
+ const EYE_STATE_MODEL_URL: &str = "https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx";
+ 
++#[cfg(feature = "model-download")]
+ fn zip_url(pack_name: &str) -> String {
+     format!("{}/{}.zip", RELEASE_BASE, pack_name)
+ }
+ 
++#[cfg(feature = "model-download")]
+ fn expected_pack_sha256(pack_name: &str) -> anyhow::Result<&'static str> {
+     match pack_name {
+         "buffalo_sc" => Ok(BUFFALO_SC_SHA256),
+@@ -45,6 +72,7 @@ fn expected_pack_sha256(pack_name: &str) -> anyhow::Result<&'static str> {
+     }
+ }
+ 
++#[cfg(feature = "model-download")]
+ fn pack_for_model(model_name: &str) -> anyhow::Result<&'static str> {
+     match model_name {
+         "det_500m.onnx" | "w600k_mbf.onnx" => Ok("buffalo_sc"),
+@@ -53,6 +81,7 @@ fn pack_for_model(model_name: &str) -> anyhow::Result<&'static str> {
+     }
+ }
+ 
++#[cfg(feature = "model-download")]
+ fn required_packs<'a>(
+     models: impl IntoIterator<Item = (&'a str, bool)>,
+ ) -> anyhow::Result<Vec<&'static str>> {
+@@ -81,6 +110,7 @@ fn expected_model_sha256(model_name: &str) -> Option<&'static str> {
+     }
+ }
+ 
++#[cfg(feature = "model-download")]
+ fn ensure_private_dir(path: &Path) -> anyhow::Result<()> {
+     fs::create_dir_all(path)?;
+     let meta = fs::symlink_metadata(path)?;
+@@ -107,6 +137,7 @@ fn validate_model_name(name: &str) -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
++#[cfg(feature = "model-download")]
+ fn cached_model(path: &Path, name: &str) -> anyhow::Result<Option<ModelFile>> {
+     match fs::symlink_metadata(path) {
+         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+@@ -123,14 +154,17 @@ fn cached_model(path: &Path, name: &str) -> anyhow::Result<Option<ModelFile>> {
+     Ok(Some(model))
+ }
+ 
++#[cfg(feature = "model-download")]
+ struct DownloadTemp(PathBuf);
+ 
++#[cfg(feature = "model-download")]
+ impl Drop for DownloadTemp {
+     fn drop(&mut self) {
+         let _ = fs::remove_file(&self.0);
+     }
+ }
+ 
++#[cfg(feature = "model-download")]
+ fn download_file(url: &str, dest: &Path, expected_sha256: &str) -> anyhow::Result<ModelFile> {
+     info!(url, timeout = ?MODEL_DOWNLOAD_TIMEOUT, "Downloading model file");
+     let agent: ureq::Agent = ureq::Agent::config_builder()
+@@ -141,6 +175,7 @@ fn download_file(url: &str, dest: &Path, expected_sha256: &str) -> anyhow::Resul
+     save_download(resp.into_body().into_reader(), dest, expected_sha256)
+ }
+ 
++#[cfg(feature = "model-download")]
+ fn save_download(
+     reader: impl Read,
+     dest: &Path,
+@@ -149,6 +184,7 @@ fn save_download(
+     save_model(reader, dest, Some(expected_sha256))
+ }
+ 
++#[cfg(feature = "model-download")]
+ fn save_model(
+     mut reader: impl Read,
+     dest: &Path,
+@@ -180,6 +216,7 @@ fn save_model(
+     Ok(model)
+ }
+ 
++#[cfg(feature = "model-download")]
+ fn extract_onnx_from_zip(
+     zip_path: &Path,
+     dest_dir: &Path,
+@@ -220,6 +257,7 @@ fn extract_onnx_from_zip(
+     Ok(extracted)
+ }
+ 
++#[cfg(feature = "model-download")]
+ pub fn ensure_models(
+     models_dir: &str,
+     detector_name: &str,
+@@ -228,6 +266,19 @@ pub fn ensure_models(
+     ensure_models_with(models_dir, detector_name, recognizer_name, download_file)
+ }
+ 
++#[cfg(not(feature = "model-download"))]
++pub fn ensure_models(
++    models_dir: &str,
++    detector_name: &str,
++    recognizer_name: &str,
++) -> anyhow::Result<(ModelFile, ModelFile)> {
++    Ok((
++        bundled_model(models_dir, detector_name)?,
++        bundled_model(models_dir, recognizer_name)?,
++    ))
++}
++
++#[cfg(feature = "model-download")]
+ fn ensure_models_with(
+     models_dir: &str,
+     detector_name: &str,
+@@ -284,40 +335,253 @@ fn ensure_models_with(
+     ))
+ }
+ 
+-pub fn ensure_liveness_model(models_dir: &str) -> anyhow::Result<ModelFile> {
++#[cfg(feature = "model-download")]
++fn cached_or_downloaded(
++    models_dir: &str,
++    name: &str,
++    url: &str,
++    expected_sha256: &str,
++) -> anyhow::Result<ModelFile> {
+     let dir = Path::new(models_dir);
+     ensure_private_dir(dir)?;
+ 
+-    let path = dir.join(LIVENESS_MODEL_NAME);
+-    if let Some(model) = cached_model(&path, LIVENESS_MODEL_NAME)? {
++    let path = dir.join(name);
++    if let Some(model) = cached_model(&path, name)? {
+         return Ok(model);
+     }
+-    download_file(LIVENESS_MODEL_URL, &path, LIVENESS_MODEL_SHA256)
++    download_file(url, &path, expected_sha256)
++}
++
++pub fn ensure_liveness_model(models_dir: &str) -> anyhow::Result<ModelFile> {
++    #[cfg(feature = "model-download")]
++    return cached_or_downloaded(
++        models_dir,
++        LIVENESS_MODEL_NAME,
++        LIVENESS_MODEL_URL,
++        LIVENESS_MODEL_SHA256,
++    );
++    #[cfg(not(feature = "model-download"))]
++    return bundled_model(models_dir, LIVENESS_MODEL_NAME);
+ }
+ 
+ pub fn ensure_ir_liveness_model(models_dir: &str) -> anyhow::Result<ModelFile> {
+-    let dir = Path::new(models_dir);
+-    ensure_private_dir(dir)?;
++    #[cfg(feature = "model-download")]
++    return cached_or_downloaded(
++        models_dir,
++        IR_LIVENESS_MODEL_NAME,
++        IR_LIVENESS_MODEL_URL,
++        IR_LIVENESS_MODEL_SHA256,
++    );
++    #[cfg(not(feature = "model-download"))]
++    return bundled_model(models_dir, IR_LIVENESS_MODEL_NAME);
++}
+ 
+-    let path = dir.join(IR_LIVENESS_MODEL_NAME);
+-    if let Some(model) = cached_model(&path, IR_LIVENESS_MODEL_NAME)? {
+-        return Ok(model);
++pub fn ensure_eye_state_model(models_dir: &str) -> anyhow::Result<ModelFile> {
++    #[cfg(feature = "model-download")]
++    return cached_or_downloaded(
++        models_dir,
++        EYE_STATE_MODEL_NAME,
++        EYE_STATE_MODEL_URL,
++        EYE_STATE_MODEL_SHA256,
++    );
++    #[cfg(not(feature = "model-download"))]
++    return bundled_model(models_dir, EYE_STATE_MODEL_NAME);
++}
++
++/// Loads a packaged model without creating, changing or fetching anything. The tree must be
++/// root-owned and not writable by group or others, the file a regular root-owned file, and its
++/// digest one of the pinned digests: an unknown name is refused, never trusted.
++#[cfg(not(feature = "model-download"))]
++fn bundled_model(models_dir: &str, name: &str) -> anyhow::Result<ModelFile> {
++    bundled_model_owned_by(models_dir, name, 0)
++}
++
++#[cfg(not(feature = "model-download"))]
++fn bundled_model_owned_by(models_dir: &str, name: &str, owner: u32) -> anyhow::Result<ModelFile> {
++    validate_model_name(name)?;
++    let expected = expected_model_sha256(name).ok_or_else(|| {
++        anyhow::anyhow!(
++            "model '{name}' has no pinned digest; this build only loads packaged models"
++        )
++    })?;
++    verify_packaged(Path::new(models_dir), name, owner, expected)
++}
++
++#[cfg(not(feature = "model-download"))]
++fn verify_packaged(
++    dir: &Path,
++    name: &str,
++    owner: u32,
++    expected: &str,
++) -> anyhow::Result<ModelFile> {
++    use std::os::unix::fs::MetadataExt;
++
++    let path = dir.join(name);
++    let dir_meta = fs::symlink_metadata(dir).map_err(|e| {
++        anyhow::anyhow!(
++            "model directory {} is missing ({e}); install the Gaze model package, this build never downloads",
++            dir.display()
++        )
++    })?;
++    let file_meta = fs::symlink_metadata(&path).map_err(|e| {
++        anyhow::anyhow!(
++            "model {} is missing ({e}); install the Gaze model package, this build never downloads",
++            path.display()
++        )
++    })?;
++    for (what, meta, is_kind) in [
++        ("directory", &dir_meta, dir_meta.is_dir()),
++        ("file", &file_meta, file_meta.is_file()),
++    ] {
++        anyhow::ensure!(
++            is_kind && !meta.file_type().is_symlink(),
++            "model {what} for '{name}' is not a plain {what}"
++        );
++        anyhow::ensure!(
++            meta.uid() == owner && meta.mode() & 0o022 == 0,
++            "model {what} for '{name}' must be owned by uid {owner} and not writable by others"
++        );
+     }
+-    download_file(IR_LIVENESS_MODEL_URL, &path, IR_LIVENESS_MODEL_SHA256)
++    ModelFile::verify(&path, Some(expected))
+ }
+ 
+-pub fn ensure_eye_state_model(models_dir: &str) -> anyhow::Result<ModelFile> {
+-    let dir = Path::new(models_dir);
+-    ensure_private_dir(dir)?;
++#[cfg(all(test, not(feature = "model-download")))]
++mod bundled_tests {
++    use super::*;
++    use std::os::unix::fs::{MetadataExt, PermissionsExt};
++    use std::path::PathBuf;
+ 
+-    let path = dir.join(EYE_STATE_MODEL_NAME);
+-    if let Some(model) = cached_model(&path, EYE_STATE_MODEL_NAME)? {
+-        return Ok(model);
++    // Left in the test temp dir on purpose: these tests never remove files.
++    fn scratch(name: &str) -> PathBuf {
++        let unique = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap()
++            .as_nanos();
++        let path = std::env::temp_dir().join(format!(
++            "gaze-bundled-test-{}-{unique}-{name}",
++            std::process::id()
++        ));
++        fs::create_dir(&path).unwrap();
++        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
++        path
++    }
++
++    fn owner(path: &Path) -> u32 {
++        fs::metadata(path).unwrap().uid()
++    }
++
++    fn put(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
++        let path = dir.join(name);
++        fs::write(&path, bytes).unwrap();
++        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
++        path
++    }
++
++    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
++
++    #[test]
++    fn bundled_builds_read_the_packaged_tree() {
++        assert_eq!(MODELS_DIR, "/usr/share/gaze/models");
++    }
++
++    #[test]
++    fn a_packaged_model_with_the_pinned_digest_loads_read_only() {
++        let dir = scratch("good");
++        let path = put(&dir, "custom.onnx", b"abc");
++        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
++        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
++        let model = verify_packaged(&dir, "custom.onnx", owner(&dir), ABC_SHA256).unwrap();
++        assert_eq!(model.path(), path);
++        assert_eq!(model.sha256(), ABC_SHA256);
++        assert_eq!(
++            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
++            0o555
++        );
++    }
++
++    #[test]
++    fn a_missing_model_is_refused_without_creating_anything() {
++        let dir = scratch("missing");
++        let err = bundled_model_owned_by(dir.to_str().unwrap(), LIVENESS_MODEL_NAME, owner(&dir))
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("never downloads"), "{err}");
++        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
++
++        let absent = dir.join("absent");
++        assert!(bundled_model_owned_by(absent.to_str().unwrap(), LIVENESS_MODEL_NAME, 0).is_err());
++        assert!(
++            !absent.exists(),
++            "bundled mode must never create the model directory"
++        );
++    }
++
++    #[test]
++    fn unpinned_names_are_refused_even_when_present() {
++        let dir = scratch("unpinned");
++        put(&dir, "custom.onnx", b"abc");
++        let err = bundled_model_owned_by(dir.to_str().unwrap(), "custom.onnx", owner(&dir))
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("no pinned digest"), "{err}");
++    }
++
++    #[test]
++    fn a_wrong_digest_is_refused_and_left_untouched() {
++        let dir = scratch("digest");
++        let path = put(&dir, EYE_STATE_MODEL_NAME, b"not the pinned weights");
++        let err = bundled_model_owned_by(dir.to_str().unwrap(), EYE_STATE_MODEL_NAME, owner(&dir))
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("checksum mismatch"), "{err}");
++        assert_eq!(fs::read(path).unwrap(), b"not the pinned weights");
++    }
++
++    #[test]
++    fn writable_or_foreign_trees_are_refused() {
++        let dir = scratch("writable");
++        let path = put(&dir, "custom.onnx", b"abc");
++        let me = owner(&dir);
++        verify_packaged(&dir, "custom.onnx", me, ABC_SHA256).unwrap();
++
++        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
++        let err = verify_packaged(&dir, "custom.onnx", me, ABC_SHA256)
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("not writable by others"), "{err}");
++
++        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
++        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
++        assert!(verify_packaged(&dir, "custom.onnx", me, ABC_SHA256).is_err());
++
++        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
++        let err = verify_packaged(&dir, "custom.onnx", me + 1, ABC_SHA256)
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("owned by uid"), "{err}");
++    }
++
++    #[test]
++    fn symlinked_models_are_refused() {
++        let dir = scratch("symlink");
++        let real = put(&dir, "real.bin", b"x");
++        std::os::unix::fs::symlink(&real, dir.join(LIVENESS_MODEL_NAME)).unwrap();
++        let err = bundled_model_owned_by(dir.to_str().unwrap(), LIVENESS_MODEL_NAME, owner(&dir))
++            .unwrap_err()
++            .to_string();
++        assert!(err.contains("not a plain file"), "{err}");
++    }
++
++    #[test]
++    fn path_like_names_are_refused() {
++        let dir = scratch("names");
++        for name in ["../minifasnet_v2.onnx", "", "model.bin"] {
++            assert!(bundled_model_owned_by(dir.to_str().unwrap(), name, owner(&dir)).is_err());
++        }
+     }
+-    download_file(EYE_STATE_MODEL_URL, &path, EYE_STATE_MODEL_SHA256)
+ }
+ 
+-#[cfg(test)]
++#[cfg(all(test, feature = "model-download"))]
+ mod tests {
+     use super::*;
+     use std::fs;
+diff --git a/crates/gazed/tests/hyprnux_packaging.rs b/crates/gazed/tests/hyprnux_packaging.rs
+new file mode 100644
+index 0000000..fe2cd47
+--- /dev/null
++++ b/crates/gazed/tests/hyprnux_packaging.rs
+@@ -0,0 +1,111 @@
++// SPDX-FileCopyrightText: 2026 Gundu Labs
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//! Guards for the Hyprnux packaging files under packaging/hyprnux.
++
++const HARDENED_UNIT: &str = include_str!("../../../packaging/hyprnux/gazed.service");
++const UPSTREAM_UNIT: &str = include_str!("../../../packaging/config/gazed.service");
++
++/// Every value assigned to `key` in the unit, comments skipped.
++fn unit_values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
++    unit.lines()
++        .map(str::trim)
++        .filter(|line| !line.starts_with('#'))
++        .filter_map(|line| line.split_once('='))
++        .filter(|(k, _)| k.trim() == key)
++        .map(|(_, v)| v.trim())
++        .collect()
++}
++
++#[test]
++fn the_hardened_unit_allows_no_ip_socket_family() {
++    let families = unit_values(HARDENED_UNIT, "RestrictAddressFamilies");
++    assert_eq!(families, ["AF_UNIX AF_NETLINK"]);
++    assert!(!HARDENED_UNIT.lines().any(|line| {
++        !line.trim_start().starts_with('#')
++            && (line.contains("AF_INET") || line.contains("AF_PACKET"))
++    }));
++}
++
++#[test]
++fn the_hardened_unit_denies_all_ip_traffic() {
++    assert_eq!(unit_values(HARDENED_UNIT, "IPAddressDeny"), ["any"]);
++    assert!(unit_values(HARDENED_UNIT, "IPAddressAllow").is_empty());
++}
++
++#[test]
++fn the_hardened_unit_drops_the_download_retry_loop() {
++    assert!(unit_values(HARDENED_UNIT, "StartLimitIntervalSec").is_empty());
++    assert_eq!(unit_values(UPSTREAM_UNIT, "StartLimitIntervalSec"), ["0"]);
++}
++
++#[test]
++fn the_hardened_unit_keeps_every_other_upstream_setting() {
++    // Only the network lines may differ; everything else must match upstream.
++    let hyprnux_only = ["IPAddressDeny", "ReadOnlyPaths", "CacheDirectoryMode"];
++    let changed = ["RestrictAddressFamilies", "StartLimitIntervalSec"];
++    let settings = |unit: &str| -> Vec<String> {
++        unit.lines()
++            .map(str::trim)
++            .filter(|line| !line.is_empty() && !line.starts_with('#'))
++            .filter(|line| {
++                let key = line.split_once('=').map_or(*line, |(k, _)| k.trim());
++                !hyprnux_only.contains(&key) && !changed.contains(&key)
++            })
++            .map(str::to_owned)
++            .collect()
++    };
++    assert_eq!(settings(HARDENED_UNIT), settings(UPSTREAM_UNIT));
++}
++
++const MODELS_PKGBUILD: &str = include_str!("../../../packaging/hyprnux/gaze-models/PKGBUILD");
++const MODELS_SOURCE: &str = include_str!("../src/models.rs");
++
++/// The `const <name>: &str = "<sha256>";` value pinned in models.rs.
++fn pinned(name: &str) -> &'static str {
++    let start = MODELS_SOURCE
++        .find(&format!("const {name}: &str ="))
++        .unwrap_or_else(|| panic!("{name} is not pinned in models.rs"));
++    let rest = &MODELS_SOURCE[start..];
++    let open = rest.find('"').unwrap() + 1;
++    let close = open + rest[open..].find('"').unwrap();
++    &rest[open..close]
++}
++
++#[test]
++fn the_models_package_ships_exactly_the_pinned_free_weights() {
++    for (file, constant) in [
++        ("minifasnet_v2.onnx", "LIVENESS_MODEL_SHA256"),
++        ("flir_ir_liveness.onnx", "IR_LIVENESS_MODEL_SHA256"),
++        ("open_closed_eye.onnx", "EYE_STATE_MODEL_SHA256"),
++    ] {
++        let sha = pinned(constant);
++        assert_eq!(sha.len(), 64, "{constant}");
++        assert!(
++            MODELS_PKGBUILD.contains(&format!("\"{file}::")),
++            "{file} source"
++        );
++        assert!(MODELS_PKGBUILD.contains(&format!("'{sha}'")), "{file} sum");
++    }
++}
++
++#[test]
++fn the_models_package_leaves_the_recognition_slot_empty() {
++    // InsightFace weights are non-commercial: nothing ships until the licence is decided.
++    for constant in [
++        "DET_500M_SHA256",
++        "W600K_MBF_SHA256",
++        "DET_10G_SHA256",
++        "W600K_R50_SHA256",
++    ] {
++        assert!(!MODELS_PKGBUILD.contains(pinned(constant)), "{constant}");
++    }
++    let sources = MODELS_PKGBUILD
++        .lines()
++        .filter(|line| !line.trim_start().starts_with('#'))
++        .collect::<Vec<_>>()
++        .join("\n");
++    for forbidden in ["insightface", "buffalo", "w600k", "det_500m", "det_10g"] {
++        assert!(!sources.contains(forbidden), "{forbidden}");
++    }
++}
+diff --git a/packaging/hyprnux/gaze-models/NOTICE b/packaging/hyprnux/gaze-models/NOTICE
+new file mode 100644
+index 0000000..25b28ff
+--- /dev/null
++++ b/packaging/hyprnux/gaze-models/NOTICE
+@@ -0,0 +1,25 @@
++gaze-models (Hyprnux) - to complete before the first build
++
++Weights shipped unchanged under /usr/share/gaze/models. Hyprnux changes nothing
++in them; only the file names follow Gaze's pinned names.
++
++minifasnet_v2.onnx
++  Origin: huggingface.co/garciafido/minifasnet-v2-anti-spoofing-onnx
++          (ONNX export of MiniFASNet-V2, Silent-Face-Anti-Spoofing)
++  Licence: Apache-2.0 (full text: /usr/share/licenses/spdx/Apache-2.0.txt)
++  sha256: d7b3cd9ba8a7ceb13baa8c4720902e27ca3112eff52f926c08804af6b6eecc7b
++  Copyright line: TO CHECK on the model card before the first build.
++
++flir_ir_liveness.onnx
++  Origin: modelscope.cn iic/cv_manual_face-liveness_flir,
++          revision 2553744d053a9b2046421e1e7b7e9acac18cace6, file model.onnx
++  Licence: MIT (full text and copyright line to copy here from the model page)
++  sha256: df80cea7228b92562692e56aac965d35766c77399159798c552fb3c77b410c72
++
++open_closed_eye.onnx
++  Origin: OpenVINO Open Model Zoo 2022.1, public/open-closed-eye-0001
++  Licence: Apache-2.0 (full text: /usr/share/licenses/spdx/Apache-2.0.txt)
++  sha256: 4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593
++
++Not shipped: InsightFace detection and recognition weights (buffalo_sc,
++buffalo_l), licensed for non-commercial research only.
+diff --git a/packaging/hyprnux/gaze-models/PKGBUILD b/packaging/hyprnux/gaze-models/PKGBUILD
+new file mode 100644
+index 0000000..6e0fb7d
+--- /dev/null
++++ b/packaging/hyprnux/gaze-models/PKGBUILD
+@@ -0,0 +1,59 @@
++# Maintainer: Hyprnux Team
++
++# Not built, not published. Copy to packages/gaze-models/ in Hyprnux.
++#
++# Built from an export of one commit (scripts/build-package.sh, or
++# hyprnux-repo release), never in a git checkout: its working tree can hold
++# uncommitted work that would ship in the package.
++_d=${startdir:-}
++while [[ -n $_d && $_d != / ]]; do
++    if [[ -e $_d/.git ]]; then
++        printf '==> ERROR: %s\n' "build from a commit: scripts/build-package.sh ${startdir##*/}" >&2
++        exit 1
++    fi
++    _d=${_d%/*}
++done
++unset _d
++
++# The weights a gazed built without model-download loads read-only from
++# /usr/share/gaze/models. Only freely licensed models ship here. File names and
++# sha256 sums are the ones pinned in gaze crates/gazed/src/models.rs: gazed refuses
++# any other bytes, so a sum changed here without the code breaks face auth.
++#
++# Recognition slot: EMPTY, waiting for the licence decision. gazed also needs a detector and a
++# recognizer (today InsightFace SCRFD + ArcFace from buffalo_sc/buffalo_l, whose
++# weights are licensed for non-commercial research only). Until it is decided, the options are:
++#   a) free weights (e.g. YuNet + SFace): new model code in gaze-vision, new pinned
++#      sums in models.rs, then a gaze-models-recognition package here;
++#   b) Community only: a separate gaze-models-insightface package, never in Pro or
++#      Enterprise repos, with det_500m.onnx / w600k_mbf.onnx and their pinned sums;
++# gazed built without model-download does not start (it names this package).
++
++pkgname=gaze-models
++pkgver=0.5.1
++pkgrel=1
++pkgdesc="Free liveness and eye-state models for Gaze face authentication"
++arch=('any')
++url="https://github.com/GunduLabs/gaze"
++license=('Apache-2.0' 'MIT')
++depends=('licenses')
++# Same names as gazed's pinned files; the ModelScope URL needs a local name.
++source=("minifasnet_v2.onnx::https://huggingface.co/garciafido/minifasnet-v2-anti-spoofing-onnx/resolve/main/minifasnet_v2.onnx"
++        "flir_ir_liveness.onnx::https://modelscope.cn/api/v1/models/iic/cv_manual_face-liveness_flir/repo?Revision=2553744d053a9b2046421e1e7b7e9acac18cace6&FilePath=model.onnx"
++        "open_closed_eye.onnx::https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx"
++        'NOTICE')
++sha256sums=('d7b3cd9ba8a7ceb13baa8c4720902e27ca3112eff52f926c08804af6b6eecc7b'
++            'df80cea7228b92562692e56aac965d35766c77399159798c552fb3c77b410c72'
++            '4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593'
++            '570497106fb685b57797222e6097b2d90ce3ad31406eab74eb9f39bf82a65e30')
++# NOTICE is unfinished: complete its copyright lines before the first build, then
++# update its sum.
++
++package() {
++    local model
++    for model in minifasnet_v2.onnx flir_ir_liveness.onnx open_closed_eye.onnx; do
++        # Root-owned, 0644, in a 0755 tree: gazed refuses group or world-writable files.
++        install -Dm644 "$srcdir/$model" "$pkgdir/usr/share/gaze/models/$model"
++    done
++    install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
++}
+diff --git a/packaging/hyprnux/gazed.service b/packaging/hyprnux/gazed.service
+new file mode 100644
+index 0000000..033b06e
+--- /dev/null
++++ b/packaging/hyprnux/gazed.service
+@@ -0,0 +1,72 @@
++# SPDX-FileCopyrightText: 2026 Gundu Labs
++# SPDX-License-Identifier: GPL-3.0-or-later
++#
++# Hyprnux unit for a gazed built with --no-default-features (no model-download):
++# weights come read-only from /usr/share/gaze/models, so the daemon gets no IP at all.
++# Differences from packaging/config/gazed.service are marked "Hyprnux:".
++
++[Unit]
++Description=Daemon for Gaze
++After=dbus.service
++Requires=dbus.service
++# Hyprnux: no StartLimitIntervalSec=0. It only existed to retry offline model downloads;
++# a missing or tampered packaged model cannot fix itself, so the default start limit applies.
++
++[Service]
++ExecStart=/usr/bin/gazed
++Restart=on-failure
++RestartSec=5
++# 78 is gaze_core::cpu::EXIT_UNSUPPORTED_CPU (no AVX2) and 77 is gazed's template-storage
++# block (no TPM, or untrusted templates): restarting can only reproduce either exit.
++RestartPreventExitStatus=78 77
++StateDirectory=gaze
++StateDirectoryMode=0700
++# Hyprnux: the cache only holds accelerator session caches, never weights.
++CacheDirectory=gaze
++CacheDirectoryMode=0700
++RuntimeDirectory=gaze
++RuntimeDirectoryMode=0700
++# Keep resume history until reboot.
++RuntimeDirectoryPreserve=yes
++Environment=XDG_CACHE_HOME=/var/cache/gaze
++UMask=0077
++LimitCORE=0
++NoNewPrivileges=yes
++PrivateTmp=yes
++ProtectSystem=strict
++# Hyprnux: the packaged weights are read-only even for root inside the unit ("-": a missing
++# tree reaches gazed, which names the model package to install).
++ReadOnlyPaths=-/usr/share/gaze/models
++InaccessiblePaths=/home /root
++ProtectClock=yes
++ProtectHostname=yes
++ProtectKernelTunables=yes
++ProtectKernelModules=yes
++ProtectControlGroups=yes
++ProtectKernelLogs=yes
++RestrictNamespaces=yes
++RestrictRealtime=yes
++RestrictSUIDSGID=yes
++LockPersonality=yes
++SystemCallArchitectures=native
++# Hyprnux: no AF_INET/AF_INET6. AF_UNIX carries D-Bus (bus, logind, polkit, UPower).
++# AF_NETLINK stays because camera enumeration starts a GStreamer DeviceMonitor
++# (gaze-vision camera/enumerate.rs, camera/source.rs), whose V4L2 provider follows udev
++# uevents over a netlink socket. PrivateNetwork= is not used for the same reason.
++RestrictAddressFamilies=AF_UNIX AF_NETLINK
++# Hyprnux: even an AF_UNIX-only daemon gets no IP traffic should the list above loosen.
++IPAddressDeny=any
++# Broad system-service profile; violations fail with EPERM rather than killing
++# the daemon outright.
++SystemCallFilter=@system-service
++SystemCallErrorNumber=EPERM
++# No ProtectProc: the SSH heuristic walks /proc/<pid>/environ and comm up the
++# caller chain, which needs other processes visible.
++CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
++ReadWritePaths=-/etc/gaze -/etc/dconf/db
++# The UVC emitter control ioctl needs read/write on the IR /dev/video* node, so /dev is left
++# intact (no PrivateDevices) and the video group is added defensively for non-root setups.
++SupplementaryGroups=video
++
++[Install]
++WantedBy=multi-user.target
+-- 
+2.56.1
+

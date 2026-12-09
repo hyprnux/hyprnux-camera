@@ -1,0 +1,735 @@
+From f068f8e52580a83ad01d2598bd89899f2261558b Mon Sep 17 00:00:00 2001
+From: Jeremy T <jeremy@hyprnux.org>
+Date: Sun, 15 Nov 2026 12:47:41 +0100
+Subject: [PATCH 4/5] feat(gazed): keep templates encrypted on machines without
+ a TPM
+
+With encrypt_templates on and no TPM, gazed exits 77. A new file-only
+setting, [storage] host_key_fallback, lets it start instead with a
+random key kept in /var/lib/gaze/hostkey/dek.key (dir 0700, file 0600,
+owner-checked, never repaired or replaced when unsafe or corrupt).
+
+The key source is picked once: a store already sealed by a TPM stays on
+the TPM, so a missing or refusing TPM still stops the daemon; a host key
+that exists keeps its templates readable; otherwise a present TPM wins
+and the host key is used only when the setting allows it. Keyring unlock
+is turned off for the run on the host key, since it needs a sealed key.
+
+The daemon publishes the result as the StorageProtection property
+("tpm", "host-key" or "none") so a settings app can warn. The upstream
+config keeps the fallback off; the Hyprnux config turns it on.
+---
+ crates/gaze-core/src/config/mod.rs      |  18 ++-
+ crates/gaze-core/src/dbus.rs            |   1 +
+ crates/gazed/src/daemon/config.rs       |  33 +++--
+ crates/gazed/src/daemon/interface.rs    |   8 ++
+ crates/gazed/src/daemon/mod.rs          |   1 +
+ crates/gazed/src/main.rs                |  44 +++++--
+ crates/gazed/src/tpm/hostkey.rs         | 144 +++++++++++++++++++++
+ crates/gazed/src/tpm/mod.rs             | 163 +++++++++++++++++++++++-
+ crates/gazed/src/tpm/store.rs           |   2 +-
+ crates/gazed/tests/hyprnux_packaging.rs |  19 +++
+ packaging/config/config.toml            |   6 +
+ packaging/hyprnux/config.toml           |   4 +
+ packaging/hyprnux/gazed.service         |   3 +
+ 13 files changed, 426 insertions(+), 20 deletions(-)
+ create mode 100644 crates/gazed/src/tpm/hostkey.rs
+
+diff --git a/crates/gaze-core/src/config/mod.rs b/crates/gaze-core/src/config/mod.rs
+index 3aa5f12..d999c00 100644
+--- a/crates/gaze-core/src/config/mod.rs
++++ b/crates/gaze-core/src/config/mod.rs
+@@ -184,6 +184,11 @@ pub struct StorageConfig {
+     pub unlock_gnome_keyring: bool,
+     #[serde(default = "default_false")]
+     pub unlock_kwallet: bool,
++    /// With no TPM, keep templates encrypted under a root-only key file instead of refusing
++    /// to start. Weaker than a TPM: whoever reads the disk as root reads the key. A store
++    /// already sealed by a TPM never falls back. File-only.
++    #[serde(default = "default_false")]
++    pub host_key_fallback: bool,
+ }
+ 
+ impl Config {
+@@ -204,6 +209,7 @@ impl Default for StorageConfig {
+             encrypt_templates: true,
+             unlock_gnome_keyring: false,
+             unlock_kwallet: false,
++            host_key_fallback: false,
+         }
+     }
+ }
+@@ -905,13 +911,14 @@ const OPTIONAL_CONFIG_KEYS: [(&str, &str); 4] = [
+     ("cameras", "ir_source_driver"),
+ ];
+ 
+-const FILE_ONLY_CONFIG_KEYS: [&str; 6] = [
++const FILE_ONLY_CONFIG_KEYS: [&str; 7] = [
+     "liveness.ir_model",
+     "liveness.ir_threshold",
+     "cameras.allow_nonphysical_rgb",
+     "cameras.allow_untrusted_rgb_writers",
+     "cameras.ir_source_marker",
+     "cameras.ir_source_driver",
++    "storage.host_key_fallback",
+ ];
+ const FILE_ONLY_CONFIG_SECTIONS: [&str; 1] = ["duress"];
+ 
+@@ -2107,6 +2114,7 @@ mod tests {
+                 encrypt_templates: true,
+                 unlock_gnome_keyring: true,
+                 unlock_kwallet: true,
++                host_key_fallback: true,
+             },
+             duress: DuressConfig {
+                 enabled: true,
+@@ -2155,6 +2163,14 @@ mod tests {
+         assert!(loaded.storage.encrypt_templates);
+         assert!(loaded.storage.unlock_gnome_keyring);
+         assert!(loaded.storage.unlock_kwallet);
++        assert!(loaded.storage.host_key_fallback);
++        assert!(!Config::default().storage.host_key_fallback);
++        assert!(
++            Config::default()
++                .with_key("storage.host_key_fallback", "true")
++                .is_err(),
++            "the host key fallback is file-only"
++        );
+         assert!(loaded.duress.enabled);
+         assert_eq!(loaded.duress.closed_threshold, 0.8);
+         assert_eq!(loaded.duress.hold_ms, 900);
+diff --git a/crates/gaze-core/src/dbus.rs b/crates/gaze-core/src/dbus.rs
+index e8e2fdd..c13bb76 100644
+--- a/crates/gaze-core/src/dbus.rs
++++ b/crates/gaze-core/src/dbus.rs
+@@ -265,6 +265,7 @@ impl From<DbusConfig> for Config {
+                 encrypt_templates: config.storage.encrypt_templates,
+                 unlock_gnome_keyring: false,
+                 unlock_kwallet: false,
++                host_key_fallback: false,
+             },
+             duress: crate::config::DuressConfig::default(),
+         }
+diff --git a/crates/gazed/src/daemon/config.rs b/crates/gazed/src/daemon/config.rs
+index 7592a4f..6d4a944 100644
+--- a/crates/gazed/src/daemon/config.rs
++++ b/crates/gazed/src/daemon/config.rs
+@@ -195,6 +195,7 @@ struct PreparedConfig {
+     models: ModelSessions,
+     liveness: Option<LivenessDetector>,
+     cipher: Option<crate::crypto::EmbeddingCipher>,
++    key_source: Option<crate::tpm::KeySource>,
+ }
+ 
+ impl PreparedConfig {
+@@ -275,20 +276,25 @@ impl PreparedConfig {
+         } else {
+             None
+         };
+-        let cipher = if current.storage.encrypt_templates != requested.storage.encrypt_templates {
+-            let state_dir = std::path::Path::new(crate::tpm::STATE_DIR);
+-            let dek = crate::tpm::load_or_create_dek(state_dir).map_err(|e| {
+-                fdo::Error::Failed(format!("cannot change template encryption: {e}"))
+-            })?;
+-            Some(crate::crypto::EmbeddingCipher::new(&dek))
+-        } else {
+-            None
+-        };
++        let (cipher, key_source) =
++            if current.storage.encrypt_templates != requested.storage.encrypt_templates {
++                let (dek, source) =
++                    crate::tpm::load_template_key(current.storage.host_key_fallback).map_err(
++                        |e| fdo::Error::Failed(format!("cannot change template encryption: {e}")),
++                    )?;
++                (
++                    Some(crate::crypto::EmbeddingCipher::new(&dek)),
++                    Some(source),
++                )
++            } else {
++                (None, None)
++            };
+         Ok(Self {
+             reload,
+             models,
+             liveness,
+             cipher,
++            key_source,
+         })
+     }
+ }
+@@ -313,6 +319,7 @@ impl AuthDaemon {
+                     requested.duress = current.duress.clone();
+                     requested.liveness.ir_model = current.liveness.ir_model;
+                     requested.liveness.ir_threshold = current.liveness.ir_threshold;
++                    requested.storage.host_key_fallback = current.storage.host_key_fallback;
+                     requested.cameras.inherit_nonphysical_rgb(&current.cameras);
+                     requested.cameras.inherit_ir_bridge_source(&current.cameras);
+                     requested
+@@ -333,6 +340,7 @@ impl AuthDaemon {
+                 },
+                 move |requested, prepared| {
+                     let encryption_changed = prepared.cipher.is_some();
++                    let key_source = prepared.key_source;
+                     let mut store = db.blocking_lock();
+                     let migrated = store
+                         .apply_settings(
+@@ -359,6 +367,13 @@ impl AuthDaemon {
+                         if let Err(e) = store.record_store_format(format) {
+                             warn!("Could not record the template store format: {e}");
+                         }
++                        crate::tpm::publish_protection(
++                            requested
++                                .storage
++                                .encrypt_templates
++                                .then_some(key_source)
++                                .flatten(),
++                        );
+                     }
+                     drop(store);
+                     if migrated > 0 {
+diff --git a/crates/gazed/src/daemon/interface.rs b/crates/gazed/src/daemon/interface.rs
+index e3535cd..d24cb0c 100644
+--- a/crates/gazed/src/daemon/interface.rs
++++ b/crates/gazed/src/daemon/interface.rs
+@@ -1136,6 +1136,14 @@ impl AuthDaemon {
+         Ok(cleared)
+     }
+ 
++    /// How face templates are protected: "tpm", "host-key" (a root-only key file on a
++    /// machine without a TPM; Settings should warn) or "none" (plaintext). It only changes
++    /// with SetConfig, so clients re-read it after a change instead of watching a signal.
++    #[zbus(property(emits_changed_signal = "false"))]
++    async fn storage_protection(&self) -> String {
++        crate::tpm::protection().to_string()
++    }
++
+     // The value depends on who asks, so there is no single value to broadcast. zbus would
+     // also build the change signal through this getter without a header, failing every Set.
+     #[zbus(property(emits_changed_signal = "false"))]
+diff --git a/crates/gazed/src/daemon/mod.rs b/crates/gazed/src/daemon/mod.rs
+index 119e51c..063a46d 100644
+--- a/crates/gazed/src/daemon/mod.rs
++++ b/crates/gazed/src/daemon/mod.rs
+@@ -524,6 +524,7 @@ fn validate_keyring_verification(
+         encrypt_templates: templates_encrypted,
+         unlock_gnome_keyring: required,
+         unlock_kwallet: false,
++        host_key_fallback: false,
+     }
+     .validate_keyring(liveness)
+     .map_err(|e| fdo::Error::Failed(format!("Keyring verification unavailable: {e}")))
+diff --git a/crates/gazed/src/main.rs b/crates/gazed/src/main.rs
+index a60e985..7bbbd6b 100644
+--- a/crates/gazed/src/main.rs
++++ b/crates/gazed/src/main.rs
+@@ -106,6 +106,7 @@ fn main() -> anyhow::Result<()> {
+         gaze_security::storage::disk_encryption_for_paths(&[
+             std::path::Path::new(USERS_DIR),
+             std::path::Path::new(tpm::STATE_DIR),
++            std::path::Path::new(tpm::hostkey::DIR),
+             std::path::Path::new(gaze_security::keyring::STORE_DIR),
+             std::path::Path::new(gaze_security::keyring::KWALLET_STORE_DIR),
+         ]),
+@@ -217,6 +218,7 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
+     if config.storage.encrypt_templates
+         && upgraded_store
+         && !tpm::available()
++        && !config.storage.host_key_fallback
+         && !UserDatabase::new(USERS_DIR, config.enrollment.max_templates as usize)?
+             .has_encrypted_templates()?
+     {
+@@ -241,20 +243,44 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
+             "Face-template encryption is disabled: biometrics are stored in plaintext. Enable [storage] encrypt_templates with a usable TPM, and protect state storage with full-disk encryption."
+         );
+     }
++    let mut key_source = None;
+     let dek = if config.storage.encrypt_templates {
+-        if !tpm::available() {
++        let host_key_allowed = config.storage.host_key_fallback;
++        if tpm::select_key_source(
++            tpm::tpm_sealed_state_present(std::path::Path::new(tpm::STATE_DIR)),
++            tpm::hostkey::present(std::path::Path::new(tpm::hostkey::DIR)),
++            tpm::available(),
++            host_key_allowed,
++        )
++        .is_none()
++        {
+             storage_blocked(
+-                "template encryption is enabled ([storage] encrypt_templates) but this machine has no TPM, so the daemon is refusing to start rather than write unprotected biometric data. Set encrypt_templates = false to accept plaintext storage",
++                "template encryption is enabled ([storage] encrypt_templates) but this machine has no TPM, so the daemon is refusing to start rather than write unprotected biometric data. Set host_key_fallback = true to keep templates encrypted under a root-only key file, or encrypt_templates = false to accept plaintext storage",
+             );
+         }
+-        let dek = tpm::load_or_create_dek(std::path::Path::new(tpm::STATE_DIR)).map_err(|e| {
++        let (dek, source) = tpm::load_template_key(host_key_allowed).map_err(|e| {
+             anyhow::anyhow!(
+-                "template encryption is enabled ([storage] encrypt_templates) but no usable TPM \
+-                 is available, so the daemon is refusing to start rather than write unprotected \
++                "template encryption is enabled ([storage] encrypt_templates) but its key is \
++                 unusable, so the daemon is refusing to start rather than write unprotected \
+                  biometric data: {e}"
+             )
+         })?;
+-        info!("Template encryption enabled (AES-256-GCM under a TPM-sealed key)");
++        match source {
++            tpm::KeySource::Tpm => {
++                info!("Template encryption enabled (AES-256-GCM under a TPM-sealed key)")
++            }
++            tpm::KeySource::HostKey => {
++                warn!(
++                    "Template encryption uses a root-only key file because this machine has no TPM: templates are protected from other users, not from someone who reads the disk; use full-disk encryption"
++                );
++                if config.storage.unlock_gnome_keyring || config.storage.unlock_kwallet {
++                    warn!("Keyring unlock needs a TPM-sealed key; turning it off for this run");
++                    config.storage.unlock_gnome_keyring = false;
++                    config.storage.unlock_kwallet = false;
++                }
++            }
++        }
++        key_source = Some(source);
+         Some(dek)
+     } else {
+         None
+@@ -287,8 +313,8 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
+     if !encrypt_templates && db.has_encrypted_templates()? {
+         // Without the TPM the templates stay unreadable, but refusing to start would also
+         // block the troubleshooting fix of turning encryption off when the TPM is gone.
+-        match tpm::load_or_create_dek(std::path::Path::new(tpm::STATE_DIR))
+-            .and_then(|dek| db.decrypt_all_with(&crypto::EmbeddingCipher::new(&dek)))
++        match tpm::load_template_key(config.storage.host_key_fallback)
++            .and_then(|(dek, _)| db.decrypt_all_with(&crypto::EmbeddingCipher::new(&dek)))
+         {
+             Ok(n) => {
+                 info!(
+@@ -304,6 +330,8 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
+         }
+     }
+ 
++    tpm::publish_protection(key_source);
++
+     if record_store_format {
+         let format = if encrypt_templates {
+             users::StoreFormat::Encrypted
+diff --git a/crates/gazed/src/tpm/hostkey.rs b/crates/gazed/src/tpm/hostkey.rs
+new file mode 100644
+index 0000000..26bc457
+--- /dev/null
++++ b/crates/gazed/src/tpm/hostkey.rs
+@@ -0,0 +1,144 @@
++// SPDX-FileCopyrightText: 2026 Gundu Labs
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//! Template key kept in a root-only file, for machines without a TPM.
++//!
++//! It keeps templates encrypted against other users and against copies of the user
++//! directory, not against someone who reads the disk as root or offline: pair it with
++//! full-disk encryption. The daemon publishes "host-key" so Settings can say so.
++
++use std::path::Path;
++
++use anyhow::{Context as _, anyhow, ensure};
++use gaze_security::tpm::SealedKey;
++use zeroize::{Zeroize, Zeroizing};
++
++use super::store::{ensure_private_dir, read_private_file, write_private_file};
++use crate::crypto::KEY_LEN;
++
++pub const DIR: &str = "/var/lib/gaze/hostkey";
++const KEY_FILE: &str = "dek.key";
++const MAGIC: &[u8; 5] = b"GZHK1";
++
++/// Whether a host key file exists (even an unusable one, which then blocks start).
++pub fn present(dir: &Path) -> bool {
++    std::fs::symlink_metadata(dir.join(KEY_FILE)).is_ok()
++}
++
++/// Reads the host key, or draws and stores a new one when none exists. The directory is
++/// forced to 0700; a key file that is a link, has other links, is not owned by the daemon's
++/// user or is readable by anyone else is refused, never repaired.
++pub fn load_or_create(dir: &Path) -> anyhow::Result<SealedKey> {
++    ensure_private_dir(dir)
++        .with_context(|| format!("failed to prepare host key directory {}", dir.display()))?;
++    let path = dir.join(KEY_FILE);
++    if let Some(mut bytes) = read_private_file(&path)? {
++        let key = decode(&bytes);
++        bytes.zeroize();
++        return key;
++    }
++
++    let mut key = Zeroizing::new([0u8; KEY_LEN]);
++    getrandom::fill(&mut *key)
++        .map_err(|e| anyhow!("failed to draw a random data-encryption key: {e}"))?;
++    let mut encoded = Zeroizing::new(Vec::with_capacity(MAGIC.len() + KEY_LEN));
++    encoded.extend_from_slice(MAGIC);
++    encoded.extend_from_slice(&*key);
++    write_private_file(&path, &encoded)?;
++    Ok(key)
++}
++
++fn decode(bytes: &[u8]) -> anyhow::Result<SealedKey> {
++    ensure!(
++        bytes.len() == MAGIC.len() + KEY_LEN && bytes.starts_with(MAGIC),
++        "invalid host key file; refusing to replace it, restore it from backup or re-enroll"
++    );
++    let mut key = Zeroizing::new([0u8; KEY_LEN]);
++    key.copy_from_slice(&bytes[MAGIC.len()..]);
++    Ok(key)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++    use std::os::unix::fs::PermissionsExt;
++    use std::path::PathBuf;
++
++    // Left in the test temp dir on purpose: these tests never remove files.
++    fn scratch(name: &str) -> PathBuf {
++        let unique = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap()
++            .as_nanos();
++        std::env::temp_dir().join(format!(
++            "gaze-hostkey-test-{}-{unique}-{name}",
++            std::process::id()
++        ))
++    }
++
++    fn mode(path: &Path) -> u32 {
++        fs::metadata(path).unwrap().permissions().mode() & 0o777
++    }
++
++    #[test]
++    fn a_new_key_is_root_only_and_read_back_unchanged() {
++        let dir = scratch("create");
++        assert!(!present(&dir));
++        let first = load_or_create(&dir).unwrap();
++        assert!(present(&dir));
++        assert_eq!(mode(&dir), 0o700);
++        assert_eq!(mode(&dir.join(KEY_FILE)), 0o600);
++        assert_ne!(*first, [0u8; KEY_LEN]);
++        let again = load_or_create(&dir).unwrap();
++        assert_eq!(*first, *again);
++    }
++
++    #[test]
++    fn a_loose_directory_is_tightened_to_0700() {
++        let dir = scratch("loose-dir");
++        fs::create_dir(&dir).unwrap();
++        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
++        load_or_create(&dir).unwrap();
++        assert_eq!(mode(&dir), 0o700);
++    }
++
++    #[test]
++    fn a_readable_key_file_is_refused_not_repaired() {
++        let dir = scratch("loose-file");
++        load_or_create(&dir).unwrap();
++        let path = dir.join(KEY_FILE);
++        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
++        assert!(load_or_create(&dir).is_err());
++        assert_eq!(mode(&path), 0o644);
++    }
++
++    #[test]
++    fn a_symlinked_or_corrupt_key_is_refused_without_a_replacement() {
++        let dir = scratch("symlink");
++        fs::create_dir(&dir).unwrap();
++        let elsewhere = scratch("symlink-target");
++        fs::write(&elsewhere, [0u8; 37]).unwrap();
++        std::os::unix::fs::symlink(&elsewhere, dir.join(KEY_FILE)).unwrap();
++        assert!(present(&dir));
++        assert!(load_or_create(&dir).is_err());
++
++        let dir = scratch("corrupt");
++        fs::create_dir(&dir).unwrap();
++        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
++        write_private_file(&dir.join(KEY_FILE), b"GZHK1short").unwrap();
++        let err = load_or_create(&dir).unwrap_err().to_string();
++        assert!(err.contains("invalid host key file"), "{err}");
++        assert_eq!(fs::read(dir.join(KEY_FILE)).unwrap(), b"GZHK1short");
++    }
++
++    #[test]
++    fn a_symlinked_directory_is_refused() {
++        let real = scratch("real-dir");
++        fs::create_dir(&real).unwrap();
++        let link = scratch("dir-link");
++        std::os::unix::fs::symlink(&real, &link).unwrap();
++        assert!(load_or_create(&link).is_err());
++        assert!(!real.join(KEY_FILE).exists());
++    }
++}
+diff --git a/crates/gazed/src/tpm/mod.rs b/crates/gazed/src/tpm/mod.rs
+index f19ba4a..5ae89c3 100644
+--- a/crates/gazed/src/tpm/mod.rs
++++ b/crates/gazed/src/tpm/mod.rs
+@@ -20,11 +20,101 @@ use crate::crypto::KEY_LEN;
+ 
+ pub const STATE_DIR: &str = "/var/lib/gaze/tpm";
+ 
++pub mod hostkey;
+ mod store;
+ #[cfg(test)]
+-use store::{BUNDLE_FILE, PRIV_FILE, PUB_FILE, write_private_file};
++use store::write_private_file;
++use store::{BUNDLE_FILE, PRIV_FILE, PUB_FILE};
+ use store::{ensure_private_dir, persist_bundle, read_sealed_blobs};
+ 
++/// Where the template key comes from.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum KeySource {
++    Tpm,
++    HostKey,
++}
++
++impl KeySource {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::Tpm => "tpm",
++            Self::HostKey => "host-key",
++        }
++    }
++}
++
++/// Picks the template key source, or `None` when the daemon must refuse to start.
++///
++/// A store a TPM already sealed stays on the TPM: a TPM that is missing or refuses blocks
++/// start, it never mints a weaker key. A host key that exists keeps the templates it
++/// protects readable. Otherwise a present TPM wins, and the host key is used only when the
++/// administrator allowed it.
++pub fn select_key_source(
++    tpm_sealed: bool,
++    host_key_present: bool,
++    tpm_present: bool,
++    host_key_allowed: bool,
++) -> Option<KeySource> {
++    if tpm_sealed {
++        return Some(KeySource::Tpm);
++    }
++    if host_key_allowed && host_key_present {
++        return Some(KeySource::HostKey);
++    }
++    if tpm_present {
++        return Some(KeySource::Tpm);
++    }
++    host_key_allowed.then_some(KeySource::HostKey)
++}
++
++/// Whether `state_dir` holds a TPM-sealed key (bundle or legacy pair, even a broken one).
++pub fn tpm_sealed_state_present(state_dir: &Path) -> bool {
++    [BUNDLE_FILE, PUB_FILE, PRIV_FILE]
++        .iter()
++        .any(|name| std::fs::symlink_metadata(state_dir.join(name)).is_ok())
++}
++
++/// Loads or creates the template key from the source [`select_key_source`] picks.
++pub fn load_template_key(host_key_allowed: bool) -> anyhow::Result<(SealedKey, KeySource)> {
++    let tpm_dir = Path::new(STATE_DIR);
++    let host_dir = Path::new(hostkey::DIR);
++    let source = select_key_source(
++        tpm_sealed_state_present(tpm_dir),
++        hostkey::present(host_dir),
++        available(),
++        host_key_allowed,
++    )
++    .ok_or_else(|| {
++        anyhow!("no TPM, and [storage] host_key_fallback is off, so there is no template key")
++    })?;
++    let key = match source {
++        KeySource::Tpm => load_or_create_dek(tpm_dir)?,
++        KeySource::HostKey => hostkey::load_or_create(host_dir)?,
++    };
++    Ok((key, source))
++}
++
++static PROTECTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++
++/// Records how templates are protected now; `None` means stored in plaintext.
++pub fn publish_protection(source: Option<KeySource>) {
++    let value = match source {
++        None => 0,
++        Some(KeySource::Tpm) => 1,
++        Some(KeySource::HostKey) => 2,
++    };
++    PROTECTION.store(value, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// "tpm", "host-key" or "none", for the StorageProtection D-Bus property.
++pub fn protection() -> &'static str {
++    match PROTECTION.load(std::sync::atomic::Ordering::Relaxed) {
++        1 => KeySource::Tpm.as_str(),
++        2 => KeySource::HostKey.as_str(),
++        _ => "none",
++    }
++}
++
+ /// The DEK stays inside a `Zeroizing` wrapper. Callers borrow it to set up the
+ /// cipher, and the wrapper wipes it on drop so it does not remain in freed memory.
+ pub fn load_or_create_dek(state_dir: &Path) -> anyhow::Result<SealedKey> {
+@@ -185,6 +275,77 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_tpm_sealed_store_never_falls_back_to_the_host_key() {
++        // Sealed state wins even when the TPM is gone and a host key exists: start then
++        // fails on the TPM, it never mints or reuses a weaker key.
++        for host_key_present in [false, true] {
++            for tpm_present in [false, true] {
++                assert_eq!(
++                    select_key_source(true, host_key_present, tpm_present, true),
++                    Some(KeySource::Tpm)
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn without_a_tpm_the_host_key_needs_the_admin_setting() {
++        assert_eq!(select_key_source(false, false, false, false), None);
++        assert_eq!(select_key_source(false, true, false, false), None);
++        assert_eq!(
++            select_key_source(false, false, false, true),
++            Some(KeySource::HostKey)
++        );
++    }
++
++    #[test]
++    fn a_present_tpm_is_preferred_unless_a_host_key_already_protects_templates() {
++        assert_eq!(
++            select_key_source(false, false, true, true),
++            Some(KeySource::Tpm)
++        );
++        assert_eq!(
++            select_key_source(false, false, true, false),
++            Some(KeySource::Tpm)
++        );
++        assert_eq!(
++            select_key_source(false, true, true, true),
++            Some(KeySource::HostKey)
++        );
++        assert_eq!(
++            select_key_source(false, true, true, false),
++            Some(KeySource::Tpm)
++        );
++    }
++
++    #[test]
++    fn sealed_state_detection_counts_broken_and_legacy_files() {
++        // Left in the test temp dir on purpose: this test never removes files.
++        let dir = std::env::temp_dir().join(format!(
++            "gaze-tpm-sealed-state-{}-{}",
++            std::process::id(),
++            std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .unwrap()
++                .as_nanos()
++        ));
++        ensure_private_dir(&dir).unwrap();
++        assert!(!tpm_sealed_state_present(&dir));
++        write_private_file(&dir.join(PRIV_FILE), b"x").unwrap();
++        assert!(tpm_sealed_state_present(&dir));
++    }
++
++    #[test]
++    fn protection_is_published_for_settings() {
++        publish_protection(Some(KeySource::HostKey));
++        assert_eq!(protection(), "host-key");
++        publish_protection(Some(KeySource::Tpm));
++        assert_eq!(protection(), "tpm");
++        publish_protection(None);
++        assert_eq!(protection(), "none");
++    }
++
+     #[test]
+     fn writability_probe_reports_missing_devices() {
+         let err = device_is_writable("/dev/gaze-does-not-exist").expect_err("must fail");
+diff --git a/crates/gazed/src/tpm/store.rs b/crates/gazed/src/tpm/store.rs
+index a73fae3..8314f84 100644
+--- a/crates/gazed/src/tpm/store.rs
++++ b/crates/gazed/src/tpm/store.rs
+@@ -14,7 +14,7 @@ pub(super) const PRIV_FILE: &str = "dek.priv";
+ pub(super) const BUNDLE_FILE: &str = "dek.blob";
+ const BUNDLE_MAGIC: &[u8; 5] = b"GZDK1";
+ 
+-fn read_private_file(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
++pub(super) fn read_private_file(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+     let file = match OpenOptions::new()
+         .read(true)
+         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+diff --git a/crates/gazed/tests/hyprnux_packaging.rs b/crates/gazed/tests/hyprnux_packaging.rs
+index 5eca13d..d900689 100644
+--- a/crates/gazed/tests/hyprnux_packaging.rs
++++ b/crates/gazed/tests/hyprnux_packaging.rs
+@@ -143,3 +143,22 @@ fn the_hyprnux_config_is_ir_only_with_the_ir_anti_spoof_model() {
+     config.inference.validate().unwrap();
+     config.duress.validate().unwrap();
+ }
++
++#[test]
++fn the_hyprnux_config_keeps_templates_encrypted_without_a_tpm() {
++    let config = gaze_core::config::Config::load_from(HYPRNUX_CONFIG).unwrap();
++    assert!(config.storage.encrypt_templates);
++    assert!(config.storage.host_key_fallback);
++    assert!(!config.storage.unlock_gnome_keyring);
++    assert!(!config.storage.unlock_kwallet);
++}
++
++#[test]
++fn the_upstream_config_keeps_the_host_key_fallback_off() {
++    let path = concat!(
++        env!("CARGO_MANIFEST_DIR"),
++        "/../../packaging/config/config.toml"
++    );
++    let config = gaze_core::config::Config::load_from(path).unwrap();
++    assert!(!config.storage.host_key_fallback);
++}
+diff --git a/packaging/config/config.toml b/packaging/config/config.toml
+index 3dcfacd..beadd97 100644
+--- a/packaging/config/config.toml
++++ b/packaging/config/config.toml
+@@ -117,6 +117,12 @@ ir_threshold = 0.5
+ # No usable TPM: gazed fails closed. Set false explicitly to accept plaintext storage.
+ # TPM sealing is machine-bound, not boot-bound: protect /var/lib/gaze with disk encryption.
+ encrypt_templates = true
++# No TPM: keep templates encrypted under a root-only key file (/var/lib/gaze/hostkey)
++# instead of refusing to start. Weaker than a TPM: anyone who reads the disk as root or
++# offline gets the key, so pair it with disk encryption. Keyring unlock stays off with it,
++# a store already sealed by a TPM never falls back, and the daemon reports
++# StorageProtection = "host-key" so clients can warn. File-only setting.
++host_key_fallback = false
+ # Opt-in GNOME Keyring unlock on gdm-face. Requires TPM encryption and liveness.
+ # Enroll each user's keyring password with `gaze keyring`; no secrets go in this file.
+ unlock_gnome_keyring = false
+diff --git a/packaging/hyprnux/config.toml b/packaging/hyprnux/config.toml
+index 1ed4986..0b1b80d 100644
+--- a/packaging/hyprnux/config.toml
++++ b/packaging/hyprnux/config.toml
+@@ -55,6 +55,10 @@ ir_threshold = 0.5
+ 
+ [storage]
+ encrypt_templates = true
++# Hyprnux: a machine without a TPM keeps encrypted templates under a root-only key file
++# instead of exiting with 77; Settings reads StorageProtection and warns on "host-key".
++# A TPM that exists but refuses still stops the daemon (fail-closed).
++host_key_fallback = true
+ unlock_gnome_keyring = false
+ unlock_kwallet = false
+ 
+diff --git a/packaging/hyprnux/gazed.service b/packaging/hyprnux/gazed.service
+index 033b06e..5321f4c 100644
+--- a/packaging/hyprnux/gazed.service
++++ b/packaging/hyprnux/gazed.service
+@@ -18,6 +18,9 @@ Restart=on-failure
+ RestartSec=5
+ # 78 is gaze_core::cpu::EXIT_UNSUPPORTED_CPU (no AVX2) and 77 is gazed's template-storage
+ # block (no TPM, or untrusted templates): restarting can only reproduce either exit.
++# Hyprnux sets [storage] host_key_fallback = true, so a machine without a TPM starts on
++# the root-only key in /var/lib/gaze/hostkey; 77 then means untrusted templates, or no
++# TPM with the fallback turned off. A TPM that is present but refuses fails, not 77.
+ RestartPreventExitStatus=78 77
+ StateDirectory=gaze
+ StateDirectoryMode=0700
+-- 
+2.56.1
+

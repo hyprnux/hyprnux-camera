@@ -1,0 +1,11 @@
+// Gaze: enrolling, renaming or deleting one's own faces asks for one's own
+// password (kept a few minutes), not an administrator's. gazed asks
+// manage-faces only for the caller's own account: another account's faces
+// need com.gundulabs.gaze.manage-other-users, which keeps upstream's
+// auth_admin. Only for a local, active session.
+polkit.addRule(function (action, subject) {
+    if (action.id == "com.gundulabs.gaze.manage-faces" &&
+        subject.local && subject.active) {
+        return polkit.Result.AUTH_SELF_KEEP;
+    }
+});

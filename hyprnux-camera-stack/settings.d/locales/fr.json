@@ -1,0 +1,289 @@
+{
+  "camera": {
+    "name": "Caméra",
+    "sections": {
+      "preview": "Aperçu",
+      "image": "Image",
+      "tone": "Tons",
+      "colour": "Réglage des couleurs",
+      "freeColour": "Couleurs libres",
+      "light": "Lumière",
+      "noise": "Bruit",
+      "size": "Taille",
+      "exposure": "Exposition",
+      "whiteBalance": "Balance des blancs",
+      "processing": "Traitement"
+    },
+    "preview": {
+      "label": "Ouvrir l’aperçu",
+      "description": "La caméra s’allume.",
+      "busy": "Ouverture…",
+      "results": {
+        "ok": "Aperçu ouvert.",
+        "notStarted": "L'aperçu n'a pas démarré",
+        "usage": "L’aperçu a rencontré un problème.",
+        "noWayland": "Pas de session Wayland.",
+        "noCamera": "Aucune caméra disponible pour l’instant.",
+        "alreadyOpen": "Aperçu déjà ouvert.",
+        "hyprRefused": "Hyprland ne répond pas à l’aperçu."
+      }
+    },
+    "status": {
+      "notHandled": "Cette caméra n’est pas gérée par Hyprnux ici.",
+      "noDaemon": "Le service caméra n’est pas lancé.",
+      "unavailable": "Réglages indisponibles pour cette caméra.",
+      "busy": "Une autre appli utilise déjà la caméra.",
+      "sensorDefaults": "Valeurs de départ propres à ce capteur.",
+      "colourFree": "Couleurs non calibrées, réglez à l’œil."
+    },
+    "preset": {
+      "label": "Préréglage",
+      "description": "Un curseur bougé passe avant.",
+      "info": "La flèche d’un curseur le rend au préréglage.",
+      "options": {
+        "none": "Aucun",
+        "relief": "Relief",
+        "natural": "Naturel",
+        "vivid": "Vif",
+        "faithful": "Fidèle",
+        "contrasted": "Contrasté",
+        "contrast-1.15": "Contraste 1,15"
+      }
+    },
+    "brightness": {
+      "label": "Luminosité",
+      "info": "Plus clair ou plus sombre. 1 EV double la lumière.",
+      "dark": "Sombre",
+      "light": "Clair"
+    },
+    "contrast": {
+      "label": "Contraste",
+      "info": "Au-dessus de 100 % : noirs plus profonds, blancs plus clairs.",
+      "flat": "Plat",
+      "strong": "Fort"
+    },
+    "saturation": {
+      "label": "Couleurs",
+      "info": "0 % donne du noir et blanc.",
+      "grey": "Gris",
+      "vivid": "Vives"
+    },
+    "sharpness": {
+      "label": "Netteté",
+      "info": "Bords plus nets, un peu plus de bruit.",
+      "off": "Non",
+      "soft": "Douce",
+      "sharp": "Nette"
+    },
+    "gamma": {
+      "label": "Gamma",
+      "info": "Plus haut : ombres et tons moyens plus clairs.",
+      "dark": "Sombre",
+      "light": "Clair"
+    },
+    "vibrance": {
+      "label": "Vibrance",
+      "info": "Ravive les couleurs ternes, ménage les vives.",
+      "dull": "Ternes",
+      "vivid": "Vives"
+    },
+    "temperature": {
+      "label": "Température",
+      "info": "Plus froide (bleue) ou plus chaude (orange) que la balance des blancs.",
+      "cool": "Froide",
+      "warm": "Chaude"
+    },
+    "tint": {
+      "label": "Vert / magenta",
+      "info": "Retire une teinte verte ou magenta.",
+      "green": "Vert",
+      "magenta": "Magenta"
+    },
+    "hue": {
+      "label": "Teinte",
+      "info": "Tourne toutes les couleurs. Les gris restent gris."
+    },
+    "matrix": {
+      "label": "Force des couleurs",
+      "info": "Correction des couleurs du capteur. 0 % : aucune. 100 % : comme livrée. 200 % : pleine force.",
+      "raw": "Brutes",
+      "strong": "Fortes"
+    },
+    "freeColour": {
+      "note": "Réglez à l’œil, vos valeurs sont gardées."
+    },
+    "redGain": {
+      "label": "Gain rouge",
+      "description": "Renforce ou atténue le rouge."
+    },
+    "blueGain": {
+      "label": "Gain bleu",
+      "description": "Renforce ou atténue le bleu."
+    },
+    "mixRg": {
+      "label": "Vert dans le rouge",
+      "description": "Mélange du vert au rouge."
+    },
+    "mixRb": {
+      "label": "Bleu dans le rouge",
+      "description": "Mélange du bleu au rouge."
+    },
+    "mixGr": {
+      "label": "Rouge dans le vert",
+      "description": "Mélange du rouge au vert."
+    },
+    "mixGb": {
+      "label": "Bleu dans le vert",
+      "description": "Mélange du bleu au vert."
+    },
+    "mixBr": {
+      "label": "Rouge dans le bleu",
+      "description": "Mélange du rouge au bleu."
+    },
+    "mixBg": {
+      "label": "Vert dans le bleu",
+      "description": "Mélange du vert au bleu."
+    },
+    "evenLight": {
+      "label": "Équilibrer la lumière",
+      "description": "Visage près d’une fenêtre.",
+      "info": "Baisse l’exposition si le visage brûle et éclaire les ombres. Fort garde aussi le détail des blancs.",
+      "options": {
+        "off": "Non",
+        "mild": "Léger",
+        "strong": "Fort"
+      }
+    },
+    "flicker": {
+      "label": "Fréquence du secteur",
+      "info": "Retire le scintillement des lampes. Auto vaut 50 Hz sauf si la caméra trouve 60.",
+      "disabledReason": "Sans effet en exposition manuelle.",
+      "options": {
+        "auto": "Auto",
+        "50": "50 Hz",
+        "60": "60 Hz",
+        "off": "Non"
+      }
+    },
+    "highlights": {
+      "label": "Protéger les zones claires",
+      "description": "Garde un visage devant une lampe.",
+      "info": "La part de l’image qui peut brûler avant que l’exposition baisse. Non : pas de garde.",
+      "off": "Non"
+    },
+    "awbClip": {
+      "label": "Balance sans zones brûlées",
+      "description": "Moins de teinte verte.",
+      "info": "La balance des blancs laisse de côté les zones trop claires."
+    },
+    "temporal": {
+      "label": "Réduire le bruit dans le temps",
+      "info": "Moins de bruit sur les zones immobiles. Un geste lent et peu marqué peut laisser une traîne."
+    },
+    "temporalStrength": {
+      "label": "Force dans le temps",
+      "info": "Plus fort : zones immobiles plus lisses, traînes plus longues.",
+      "light": "Légère",
+      "strong": "Forte"
+    },
+    "denoise": {
+      "label": "Lisser l’image",
+      "info": "Moins de bruit, un peu moins de détail fin.",
+      "off": "Non"
+    },
+    "reduction": {
+      "label": "Moyenne des pixels",
+      "description": "Automatique et Bloc large sont identiques ici.",
+      "info": "Comment chaque point d’une image plus petite est fait des pixels du capteur. Plus le bloc est grand, moins il y a de bruit, un peu moins de netteté. Agit en 1080p et moins.",
+      "options": {
+        "auto": "Automatique",
+        "block4": "Bloc large",
+        "footprint": "Surface exacte",
+        "demosaic-area": "Couleur pleine, surface",
+        "demosaic-cubic": "Couleur pleine, lisse"
+      }
+    },
+    "digitalGain": {
+      "label": "Gain du capteur",
+      "description": "1x : moins de bruit, scène sombre plus sombre.",
+      "info": "Capteur : le gain que règle le pilote. 1x : le gain numérique reste à 1, le gain analogique prend la place. 2x et 4x : le double et le quadruple de 1x.",
+      "disabledReason": "Ce capteur n’a pas de gain numérique.",
+      "clampNote": "Un niveau trop haut est ramené au maximum.",
+      "options": {
+        "sensor": "Capteur",
+        "unity": "1x",
+        "x2": "2x",
+        "x4": "4x"
+      }
+    },
+    "minSize": {
+      "label": "Taille minimale",
+      "description": "S’applique quand aucune appli n’a la caméra.",
+      "info": "La plus petite image offerte aux applis. Avec 1280 x 720, les navigateurs ne prennent plus 640 x 480.",
+      "options": {
+        "off": "Aucune",
+        "720": "1280 x 720",
+        "1080": "1920 x 1080"
+      }
+    },
+    "who": {
+      "auto": "Auto",
+      "lock": "Figée",
+      "manual": "Manuelle"
+    },
+    "exposure": {
+      "label": "Exposition",
+      "info": "Figée garde l’exposition du moment. Manuelle utilise le temps et le gain ci-dessous."
+    },
+    "exposureUs": {
+      "label": "Temps d’exposition",
+      "info": "La caméra permet moins ; elle garde le plus proche possible."
+    },
+    "gain": {
+      "label": "Gain",
+      "info": "Plus haut : plus clair, plus de bruit. La caméra permet moins.",
+      "clampNote": "Valeur hors des limites de ce capteur."
+    },
+    "slowInDark": {
+      "label": "Plus lent dans le noir",
+      "info": "Jusqu’à 1/15 s par image en faible lumière : moins de bruit, plus de flou de mouvement.",
+      "disabledReason": "Sans effet en exposition manuelle."
+    },
+    "whiteBalance": {
+      "label": "Balance des blancs",
+      "info": "Figée garde le blanc du moment. Manuelle utilise la couleur de lumière ci-dessous."
+    },
+    "kelvin": {
+      "label": "Couleur de la lumière",
+      "description": "Approximative sur cette caméra.",
+      "info": "La couleur de la lumière de la pièce. Les blancs de cette caméra ne sont pas mesurés : la couleur est proche, pas exacte.",
+      "warm": "Chaude",
+      "daylight": "Jour"
+    },
+    "treatment": {
+      "label": "Traitement",
+      "description": "Au-delà de 1080p, toujours Équilibré.",
+      "info": "Léger consomme le moins. Équilibré retire plus de bruit, toujours à faible consommation.",
+      "options": {
+        "balanced": "Équilibré",
+        "light": "Léger"
+      }
+    },
+    "detail": {
+      "label": "Détail",
+      "info": "Lisse : moins de bruit. Net : bords plus nets, plus de bruit.",
+      "options": {
+        "auto": "Auto",
+        "smooth": "Lisse",
+        "natural": "Naturel",
+        "sharp": "Net"
+      }
+    },
+    "sitePattern": {
+      "label": "Corriger le motif du capteur",
+      "description": "Sans effet à 720p et 1080p en automatique.",
+      "info": "Retire la fine grille de points du capteur.",
+      "disabledReason": "Ce capteur n’a pas de motif à corriger."
+    }
+  }
+}

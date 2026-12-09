@@ -1,0 +1,45 @@
+Hyprnux: media: i2c: ov08x40: take the client_info argument on Linux 7.4
+
+Linux 7.4 (read on v7.4-rc5) adds a "const struct v4l2_subdev_client_info
+*ci" argument, between sd and state, to the .set_fmt, .get_selection and
+.set_selection pad operations (include/media/v4l2-subdev.h). Without it
+this driver does not compile against 7.4 headers.
+
+ov08x40_set_pad_format() and ov08x40_get_selection() (added by 0002) take
+ci when LINUX_VERSION_CODE is 7.4.0 or later, and keep their signature
+below. ci is unused. The 7.3 build is unchanged.
+
+Applies after 0001, 0002, 0004 and 0005, on ov08x40.c of Linux 7.3.4.
+The API of 7.4-rc5 can still move before 7.4: recheck it against the 7.4
+headers of Arch.
+
+--- a/ov08x40.c
++++ b/ov08x40.c
+@@ -10,6 +10,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/unaligned.h>
++#include <linux/version.h>
+ 
+ #include <media/v4l2-common.h>
+ #include <media/v4l2-ctrls.h>
+@@ -1719,6 +1720,9 @@
+ 
+ static int
+ ov08x40_set_pad_format(struct v4l2_subdev *sd,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++		       const struct v4l2_subdev_client_info *ci,
++#endif
+ 		       struct v4l2_subdev_state *sd_state,
+ 		       struct v4l2_subdev_format *fmt)
+ {
+@@ -1929,6 +1933,9 @@
+ };
+ 
+ static int ov08x40_get_selection(struct v4l2_subdev *sd,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++				 const struct v4l2_subdev_client_info *ci,
++#endif
+ 				 struct v4l2_subdev_state *sd_state,
+ 				 struct v4l2_subdev_selection *sel)
+ {

@@ -1,0 +1,55 @@
+# OmniVision OV02E10, straight on an IPU6 CSI2 receiver (no bridge).
+# Sources: the mainline driver drivers/media/i2c/ov02e10.c at kernel
+# v7.3.4, each value labelled [ov02e10.c v7.3.4 l.N]; [derived] is
+# arithmetic on such values; [assumption] is a neutral value the driver
+# does not give, the same one the stack assumes for a sensor without a
+# file (README, "Refining a sensor"). Colour is neutral: no per-sensor
+# TOML until a tester sends real data.
+schema: hyprnux-camera-sensor/1
+sensor: {name: ov02e10, kind: color}
+modes:
+  # The driver's one mode, 1928x1088 [ov02e10.c v7.3.4 l.208-219], one
+  # code SGRBG10_1X10 [ov02e10.c v7.3.4 l.662-665, 677]. HFLIP and VFLIP
+  # write register 0x32 [ov02e10.c v7.3.4 l.430-438] and never change the
+  # reported code [ov02e10.c v7.3.4 l.464]; the driver does not state the
+  # order after a flip.
+  - id: full
+    bus_code: SGRBG10_1X10
+    size: {w: 1928, h: 1088}
+    # The whole frame [assumption]: the driver has no selection
+    # [ov02e10.c v7.3.4 l.701-708].
+    active_area: {x: 0, y: 0, w: 1928, h: 1088}
+    # HTS 534 at SCLK 36 MHz [ov02e10.c v7.3.4 l.18, 212, 271-278]: 2136
+    # pixels at the pixel rate of 144 MHz, 360 MHz x 2 x 2 lanes / 10
+    # [ov02e10.c v7.3.4 l.17, 20, 262-269]: 14833.3 ns [derived].
+    line_time_ns: 14833
+    # VTS 2244..0x7fff, default 2244 [ov02e10.c v7.3.4 l.44-46, 213-214];
+    # VBLANK step 1 [ov02e10.c v7.3.4 l.400-405].
+    frame_length: {min_lines: 2244, max_lines: 32767, step_lines: 1}
+    # Minimum 1, step 1, at most the frame length minus 2
+    # [ov02e10.c v7.3.4 l.53-55, 299-300, 422].
+    exposure: {min_lines: 1, step_lines: 1, margin_lines: 2}
+# [assumption] 64 at 10 bits: the driver neither sets nor states a black
+# level.
+black_level: {bits: 10, r: 64, gr: 64, gb: 64, b: 64}
+# Codes 0x10..0xf8, step 1, default 0x10 [ov02e10.c v7.3.4 l.59-61,
+# 414-416]. unity_code [assumption]: the smallest code is 1x, the gain
+# linear in the code.
+analogue_gain: {min_code: 16, max_code: 248, unity_code: 16, step_code: 1}
+# 256..1020, default 256 [ov02e10.c v7.3.4 l.65-68, 418-420]; the stack
+# writes the default at each start.
+digital_gain: {min_code: 256, max_code: 1020, driver_default: 256}
+# [assumption] two frames for the exposure and the analogue gain, two for
+# the frame length (it must not land after the exposure).
+delays: {exposure: 2, analogue_gain: 2, vertical_blanking: 2}
+# [assumption] half a period.
+latch: {deadline_fraction: 0.5}
+# The driver holds each control on its own, COMMAND_HOLD then UPDATE
+# around one control's write [ov02e10.c v7.3.4 l.71-73, 314-315, 364-365],
+# never a call's writes together: no group hold for the stack.
+group_hold: false
+# [assumption] the OV08X40's noise model, at the largest analogue code and
+# the held digital code.
+noise: {k_dn_per_e: 2.93, read_dn2: 13.81, at: {analogue: 248, digital: 256}}
+# Menu: 0 Disabled, 1 Color Bar [ov02e10.c v7.3.4 l.199-202].
+test_pattern: {colour_bars: 1}

@@ -1,0 +1,3 @@
+4  label          ok
+5  label-fr       ok
+6  contrast       ok

@@ -1,0 +1,21 @@
+# Hyprnux (hyprnux-camera-relay package): guvcview from the application
+# menu, through hide-raw-camera, opening the Hyprnux Camera device itself
+# (/dev/hyprnux-camera, 72-hyprnux-camera-relay.rules) instead of its default
+# /dev/video0. The guvcview package's own entry, its Exec changed.
+# Installed as /usr/share/hyprnux/camera-relay/guvcview/applications/guvcview.desktop
+# Same desktop file id as the guvcview package's (guvcview.desktop): menus
+# take this one while its folder comes first in XDG_DATA_DIRS
+# (60-hyprnux-camera-relay.lua, only while that package's entry is installed).
+[Desktop Entry]
+Type=Application
+Name=guvcview
+GenericName=Webcam viewer
+GenericName[fr]=Visionneuse de caméra
+Comment=View and record the camera
+Comment[fr]=Voir et enregistrer la caméra
+Icon=guvcview
+TryExec=/usr/bin/guvcview
+Exec=/usr/lib/hyprnux-camera-relay/hide-raw-camera /usr/bin/guvcview --device=/dev/hyprnux-camera
+Terminal=false
+StartupNotify=true
+Categories=Video;AudioVideo;

@@ -1,0 +1,160 @@
+{
+  "preset": {
+    "value": "none",
+    "from": "built in"
+  },
+  "treatment": {
+    "value": "light",
+    "from": "~/.config/hyprnux/camera/config.toml"
+  },
+  "detail": {
+    "value": "auto",
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "temporal": {
+    "value": true,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "temporal-strength": {
+    "value": 1,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "denoise": {
+    "value": 1,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "sharpness": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "reduction": {
+    "value": "auto",
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "brightness": {
+    "value": 1.25,
+    "from": "/etc/hyprnux/camera/config.toml"
+  },
+  "contrast": {
+    "value": 1,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "gamma": {
+    "value": 2.2,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "saturation": {
+    "value": 1.2,
+    "from": "~/.config/hyprnux/camera/config.toml"
+  },
+  "vibrance": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "matrix": {
+    "value": 0,
+    "from": "built in"
+  },
+  "hue": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "highlights": {
+    "value": 0.5,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "even-light": {
+    "value": "mild",
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "site-pattern": {
+    "value": true,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "exposure": {
+    "value": "auto",
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "exposure-us": {
+    "value": 10000,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "gain": {
+    "value": 1,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "digital-gain": {
+    "value": "sensor",
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "white-balance": {
+    "value": "auto",
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "kelvin": {
+    "value": 5000,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "temperature": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "tint": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "red-gain": {
+    "value": 1,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "blue-gain": {
+    "value": 1,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "mix-rg": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "mix-rb": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "mix-gr": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "mix-gb": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "mix-br": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "mix-bg": {
+    "value": 0,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "awb-clip": {
+    "value": true,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "flicker": {
+    "value": "60",
+    "from": "/etc/hyprnux/camera/config.toml"
+  },
+  "slow-in-dark": {
+    "value": true,
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "min-size": {
+    "value": "1280x720",
+    "from": "/usr/share/hyprnux/camera/config.toml"
+  },
+  "ignored": [
+    "~/.config/hyprnux/camera/config.toml:4: unknown key \"contrst\", ignored"
+  ],
+  "other-stack": [
+    "~/.config/hyprnux/camera/config.toml:5: \"look\" is read by the libcamera stack only"
+  ]
+}

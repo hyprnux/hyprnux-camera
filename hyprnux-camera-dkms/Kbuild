@@ -1,0 +1,4 @@
+# Every driver of this package, one folder each (its own Kbuild):
+# - ov08x40/: drivers/media/i2c/ov08x40.c;
+# - intel_cvs/: the objects of drivers/media/i2c/cvs/Makefile in Linux 7.3.4.
+obj-m += ov08x40/ intel_cvs/

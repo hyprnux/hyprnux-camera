@@ -1,0 +1,4 @@
+# The Intel CVS bridge driver: the objects of drivers/media/i2c/cvs/Makefile
+# in Linux 7.3.4. icvs.h sits next to them, as in the kernel tree.
+obj-m := intel_cvs.o
+intel_cvs-y := core.o v4l2.o

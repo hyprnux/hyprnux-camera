@@ -1,0 +1,480 @@
+Media controller API version 7.3.4
+
+Media device information
+------------------------
+driver          intel-ipu6
+model           ipu6
+serial          
+bus info        PCI:0000:00:05.0
+hw revision     0x10280d33
+driver version  7.3.4
+
+Device topology
+- entity 1: Intel IPU6 ISYS Capture 0 (1 pad, 1 link)
+            type Node subtype V4L flags 0
+            device node name /dev/video1
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 0":1 []
+
+- entity 5: Intel IPU6 ISYS Capture 1 (1 pad, 1 link)
+            type Node subtype V4L flags 0
+            device node name /dev/video2
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 0":2 []
+
+- entity 9: Intel IPU6 ISYS Capture 2 (1 pad, 1 link)
+            type Node subtype V4L flags 0
+            device node name /dev/video3
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 0":3 []
+
+- entity 13: Intel IPU6 ISYS Capture 3 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video4
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 0":4 []
+
+- entity 17: Intel IPU6 ISYS Capture 4 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video5
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 0":5 []
+
+- entity 21: Intel IPU6 ISYS Capture 5 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video6
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 0":6 []
+
+- entity 25: Intel IPU6 ISYS Capture 6 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video7
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 0":7 []
+
+- entity 29: Intel IPU6 ISYS Capture 7 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video8
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 0":8 []
+
+- entity 33: Intel IPU6 ISYS Capture 8 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video9
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 1":1 [ENABLED]
+
+- entity 37: Intel IPU6 ISYS Capture 9 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video10
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 1":2 []
+
+- entity 41: Intel IPU6 ISYS Capture 10 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video11
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 1":3 []
+
+- entity 45: Intel IPU6 ISYS Capture 11 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video12
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 1":4 []
+
+- entity 49: Intel IPU6 ISYS Capture 12 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video13
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 1":5 []
+
+- entity 53: Intel IPU6 ISYS Capture 13 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video14
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 1":6 []
+
+- entity 57: Intel IPU6 ISYS Capture 14 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video15
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 1":7 []
+
+- entity 61: Intel IPU6 ISYS Capture 15 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video16
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 1":8 []
+
+- entity 65: Intel IPU6 ISYS Capture 16 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video17
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 2":1 []
+
+- entity 69: Intel IPU6 ISYS Capture 17 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video18
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 2":2 []
+
+- entity 73: Intel IPU6 ISYS Capture 18 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video19
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 2":3 []
+
+- entity 77: Intel IPU6 ISYS Capture 19 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video20
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 2":4 []
+
+- entity 81: Intel IPU6 ISYS Capture 20 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video21
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 2":5 []
+
+- entity 85: Intel IPU6 ISYS Capture 21 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video22
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 2":6 []
+
+- entity 89: Intel IPU6 ISYS Capture 22 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video23
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 2":7 []
+
+- entity 93: Intel IPU6 ISYS Capture 23 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video24
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 2":8 []
+
+- entity 97: Intel IPU6 ISYS Capture 24 (1 pad, 1 link)
+             type Node subtype V4L flags 0
+             device node name /dev/video25
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 3":1 []
+
+- entity 101: Intel IPU6 ISYS Capture 25 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video26
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 3":2 []
+
+- entity 105: Intel IPU6 ISYS Capture 26 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video27
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 3":3 []
+
+- entity 109: Intel IPU6 ISYS Capture 27 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video28
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 3":4 []
+
+- entity 113: Intel IPU6 ISYS Capture 28 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video29
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 3":5 []
+
+- entity 117: Intel IPU6 ISYS Capture 29 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video30
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 3":6 []
+
+- entity 121: Intel IPU6 ISYS Capture 30 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video31
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 3":7 []
+
+- entity 125: Intel IPU6 ISYS Capture 31 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video32
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 3":8 []
+
+- entity 129: Intel IPU6 ISYS Capture 32 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video33
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 4":1 [ENABLED]
+
+- entity 133: Intel IPU6 ISYS Capture 33 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video34
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 4":2 []
+
+- entity 137: Intel IPU6 ISYS Capture 34 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video35
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 4":3 []
+
+- entity 141: Intel IPU6 ISYS Capture 35 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video36
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 4":4 []
+
+- entity 145: Intel IPU6 ISYS Capture 36 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video37
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 4":5 []
+
+- entity 149: Intel IPU6 ISYS Capture 37 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video38
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 4":6 []
+
+- entity 153: Intel IPU6 ISYS Capture 38 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video39
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 4":7 []
+
+- entity 157: Intel IPU6 ISYS Capture 39 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video40
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 4":8 []
+
+- entity 161: Intel IPU6 ISYS Capture 40 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video41
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 5":1 []
+
+- entity 165: Intel IPU6 ISYS Capture 41 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video42
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 5":2 []
+
+- entity 169: Intel IPU6 ISYS Capture 42 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video43
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 5":3 []
+
+- entity 173: Intel IPU6 ISYS Capture 43 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video44
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 5":4 []
+
+- entity 177: Intel IPU6 ISYS Capture 44 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video45
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 5":5 []
+
+- entity 181: Intel IPU6 ISYS Capture 45 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video46
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 5":6 []
+
+- entity 185: Intel IPU6 ISYS Capture 46 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video47
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 5":7 []
+
+- entity 189: Intel IPU6 ISYS Capture 47 (1 pad, 1 link)
+              type Node subtype V4L flags 0
+              device node name /dev/video48
+	pad0: SINK,MUST_CONNECT
+		<- "Intel IPU6 CSI2 5":8 []
+
+- entity 193: Intel IPU6 CSI2 0 (9 pads, 8 links, 0 routes)
+              type V4L2 subdev subtype Unknown flags 0
+              device node name /dev/v4l-subdev0
+	pad0: SINK,MUST_CONNECT
+		[stream:0 fmt:SGRBG10_1X10/4096x3072 field:none]
+	pad1: SOURCE
+		[stream:0 fmt:SGRBG10_1X10/4096x3072 field:none
+		 crop.bounds:(0,0)/4096x3072
+		 crop:(0,0)/0x0]
+		-> "Intel IPU6 ISYS Capture 0":0 []
+	pad2: SOURCE
+		-> "Intel IPU6 ISYS Capture 1":0 []
+	pad3: SOURCE
+		-> "Intel IPU6 ISYS Capture 2":0 []
+	pad4: SOURCE
+		-> "Intel IPU6 ISYS Capture 3":0 []
+	pad5: SOURCE
+		-> "Intel IPU6 ISYS Capture 4":0 []
+	pad6: SOURCE
+		-> "Intel IPU6 ISYS Capture 5":0 []
+	pad7: SOURCE
+		-> "Intel IPU6 ISYS Capture 6":0 []
+	pad8: SOURCE
+		-> "Intel IPU6 ISYS Capture 7":0 []
+
+- entity 203: Intel IPU6 CSI2 1 (9 pads, 9 links, 0 routes)
+              type V4L2 subdev subtype Unknown flags 0
+              device node name /dev/v4l-subdev1
+	pad0: SINK,MUST_CONNECT
+		[stream:0 fmt:Y10_1X10/648x368 field:none colorspace:raw]
+		<- "hm1092 17-0024":0 [ENABLED,IMMUTABLE]
+	pad1: SOURCE
+		[stream:0 fmt:Y10_1X10/648x368 field:none colorspace:raw
+		 crop.bounds:(0,0)/648x368
+		 crop:(0,0)/648x368]
+		-> "Intel IPU6 ISYS Capture 8":0 [ENABLED]
+	pad2: SOURCE
+		-> "Intel IPU6 ISYS Capture 9":0 []
+	pad3: SOURCE
+		-> "Intel IPU6 ISYS Capture 10":0 []
+	pad4: SOURCE
+		-> "Intel IPU6 ISYS Capture 11":0 []
+	pad5: SOURCE
+		-> "Intel IPU6 ISYS Capture 12":0 []
+	pad6: SOURCE
+		-> "Intel IPU6 ISYS Capture 13":0 []
+	pad7: SOURCE
+		-> "Intel IPU6 ISYS Capture 14":0 []
+	pad8: SOURCE
+		-> "Intel IPU6 ISYS Capture 15":0 []
+
+- entity 213: Intel IPU6 CSI2 2 (9 pads, 8 links, 0 routes)
+              type V4L2 subdev subtype Unknown flags 0
+              device node name /dev/v4l-subdev2
+	pad0: SINK,MUST_CONNECT
+		[stream:0 fmt:SGRBG10_1X10/4096x3072 field:none]
+	pad1: SOURCE
+		[stream:0 fmt:SGRBG10_1X10/4096x3072 field:none
+		 crop.bounds:(0,0)/4096x3072
+		 crop:(0,0)/0x0]
+		-> "Intel IPU6 ISYS Capture 16":0 []
+	pad2: SOURCE
+		-> "Intel IPU6 ISYS Capture 17":0 []
+	pad3: SOURCE
+		-> "Intel IPU6 ISYS Capture 18":0 []
+	pad4: SOURCE
+		-> "Intel IPU6 ISYS Capture 19":0 []
+	pad5: SOURCE
+		-> "Intel IPU6 ISYS Capture 20":0 []
+	pad6: SOURCE
+		-> "Intel IPU6 ISYS Capture 21":0 []
+	pad7: SOURCE
+		-> "Intel IPU6 ISYS Capture 22":0 []
+	pad8: SOURCE
+		-> "Intel IPU6 ISYS Capture 23":0 []
+
+- entity 223: Intel IPU6 CSI2 3 (9 pads, 8 links, 0 routes)
+              type V4L2 subdev subtype Unknown flags 0
+              device node name /dev/v4l-subdev3
+	pad0: SINK,MUST_CONNECT
+		[stream:0 fmt:SGRBG10_1X10/4096x3072 field:none]
+	pad1: SOURCE
+		[stream:0 fmt:SGRBG10_1X10/4096x3072 field:none
+		 crop.bounds:(0,0)/4096x3072
+		 crop:(0,0)/0x0]
+		-> "Intel IPU6 ISYS Capture 24":0 []
+	pad2: SOURCE
+		-> "Intel IPU6 ISYS Capture 25":0 []
+	pad3: SOURCE
+		-> "Intel IPU6 ISYS Capture 26":0 []
+	pad4: SOURCE
+		-> "Intel IPU6 ISYS Capture 27":0 []
+	pad5: SOURCE
+		-> "Intel IPU6 ISYS Capture 28":0 []
+	pad6: SOURCE
+		-> "Intel IPU6 ISYS Capture 29":0 []
+	pad7: SOURCE
+		-> "Intel IPU6 ISYS Capture 30":0 []
+	pad8: SOURCE
+		-> "Intel IPU6 ISYS Capture 31":0 []
+
+- entity 233: Intel IPU6 CSI2 4 (9 pads, 9 links, 0 routes)
+              type V4L2 subdev subtype Unknown flags 0
+              device node name /dev/v4l-subdev4
+	pad0: SINK,MUST_CONNECT
+		[stream:0 fmt:SGRBG10_1X10/3856x2176 field:none]
+		<- "Intel CVS":1 [ENABLED,IMMUTABLE]
+	pad1: SOURCE
+		[stream:0 fmt:SGRBG10_1X10/3856x2176 field:none
+		 crop.bounds:(0,0)/3856x2176
+		 crop:(0,0)/3856x2176]
+		-> "Intel IPU6 ISYS Capture 32":0 [ENABLED]
+	pad2: SOURCE
+		-> "Intel IPU6 ISYS Capture 33":0 []
+	pad3: SOURCE
+		-> "Intel IPU6 ISYS Capture 34":0 []
+	pad4: SOURCE
+		-> "Intel IPU6 ISYS Capture 35":0 []
+	pad5: SOURCE
+		-> "Intel IPU6 ISYS Capture 36":0 []
+	pad6: SOURCE
+		-> "Intel IPU6 ISYS Capture 37":0 []
+	pad7: SOURCE
+		-> "Intel IPU6 ISYS Capture 38":0 []
+	pad8: SOURCE
+		-> "Intel IPU6 ISYS Capture 39":0 []
+
+- entity 243: Intel IPU6 CSI2 5 (9 pads, 8 links, 0 routes)
+              type V4L2 subdev subtype Unknown flags 0
+              device node name /dev/v4l-subdev5
+	pad0: SINK,MUST_CONNECT
+		[stream:0 fmt:SGRBG10_1X10/4096x3072 field:none]
+	pad1: SOURCE
+		[stream:0 fmt:SGRBG10_1X10/4096x3072 field:none
+		 crop.bounds:(0,0)/4096x3072
+		 crop:(0,0)/0x0]
+		-> "Intel IPU6 ISYS Capture 40":0 []
+	pad2: SOURCE
+		-> "Intel IPU6 ISYS Capture 41":0 []
+	pad3: SOURCE
+		-> "Intel IPU6 ISYS Capture 42":0 []
+	pad4: SOURCE
+		-> "Intel IPU6 ISYS Capture 43":0 []
+	pad5: SOURCE
+		-> "Intel IPU6 ISYS Capture 44":0 []
+	pad6: SOURCE
+		-> "Intel IPU6 ISYS Capture 45":0 []
+	pad7: SOURCE
+		-> "Intel IPU6 ISYS Capture 46":0 []
+	pad8: SOURCE
+		-> "Intel IPU6 ISYS Capture 47":0 []
+
+- entity 349: hm1092 17-0024 (1 pad, 1 link, 0 routes)
+              type V4L2 subdev subtype Sensor flags 0
+              device node name /dev/v4l-subdev6
+	pad0: SOURCE
+		[stream:0 fmt:Y10_1X10/648x368 field:none colorspace:raw xfer:none
+		 crop.bounds:(0,0)/648x368
+		 crop:(0,0)/648x368]
+		-> "Intel IPU6 CSI2 1":0 [ENABLED,IMMUTABLE]
+
+- entity 367: Intel CVS (2 pads, 2 links, 0 routes)
+              type V4L2 subdev subtype Unknown flags 0
+              device node name /dev/v4l-subdev7
+	pad0: SINK
+		[stream:0 fmt:SGRBG10_1X10/3856x2176 field:none]
+		<- "ov08x40 18-0036":0 [ENABLED,IMMUTABLE]
+	pad1: SOURCE
+		[stream:0 fmt:SGRBG10_1X10/3856x2176 field:none]
+		-> "Intel IPU6 CSI2 4":0 [ENABLED,IMMUTABLE]
+
+- entity 374: ov08x40 18-0036 (1 pad, 1 link, 0 routes)
+              type V4L2 subdev subtype Sensor flags 0
+              device node name /dev/v4l-subdev8
+	pad0: SOURCE
+		[stream:0 fmt:SGRBG10_1X10/3856x2176 field:none
+		 crop.bounds:(0,0)/3872x2432
+		 crop:(0,112)/3872x2208]
+		-> "Intel CVS":0 [ENABLED,IMMUTABLE]
+

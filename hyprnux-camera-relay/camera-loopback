@@ -1,0 +1,142 @@
+#!/usr/bin/bash
+# Hyprnux (hyprnux-camera-relay package): the "Hyprnux Camera" virtual
+# camera device, for applications that open /dev/video* themselves
+# (Discord, Electron apps).
+# Installed as /usr/lib/hyprnux-camera-relay/camera-loopback
+#
+# Run as root by hyprnux-camera-loopback.service, early at boot:
+#   check   exit 0 when an Intel IPU6 or IPU7 is on the PCI bus, else 1.
+#           Used as ExecCondition: on any other machine the service is
+#           skipped and no module is loaded.
+#   add     create the "Hyprnux Camera" v4l2loopback device if it is missing.
+#           Nobody loaded the module: it is loaded with devices=0, so no
+#           "Dummy video device" appears. Someone already loaded it (OBS,
+#           another tool): our device is added next to theirs, which stay as
+#           they are.
+#   remove  delete our device; left in place while an application holds it.
+#
+# The device is made at run time through /dev/v4l2loopback (root only), the
+# way NixOS's v4l2-relayd module does it (devices=0, then
+# "v4l2loopback-ctl add -x 1 -n <label>"). The package ships no modprobe.d
+# file: the module is not ours, and other users of it keep their settings.
+#
+# modinfo, modprobe and v4l2loopback-ctl are run by their full path in
+# /usr/bin (kmod, v4l2loopback-utils), never looked up in PATH.
+# Tests only: HYPRNUX_CAMERA_SYSFS, HYPRNUX_CAMERA_DEV and
+# HYPRNUX_CAMERA_TOOLS replace /sys, /dev and /usr/bin (fake trees and fake
+# tools of tests/test-sans-camera.sh). Only the unit sets the environment of
+# this root service: no user can set them.
+set -euo pipefail
+shopt -s nullglob
+
+readonly LABEL="Hyprnux Camera"
+readonly SYSFS=${HYPRNUX_CAMERA_SYSFS:-/sys}
+readonly DEV=${HYPRNUX_CAMERA_DEV:-/dev}
+readonly TOOLS=${HYPRNUX_CAMERA_TOOLS:-/usr/bin}
+# WebRTC's own capture code (Discord's engine) lists /dev/video0 to
+# /dev/video63 only (modules/video_capture/linux/device_info_v4l2.cc,
+# "for (int n = 0; n < 64; n++)").
+readonly WEBRTC_LAST=63
+readonly MAX_WIDTH=1920 MAX_HEIGHT=1080
+
+log() { printf 'hyprnux-camera-loopback: %s\n' "$*" >&2; }
+
+# An Intel IPU6 or IPU7: a PCI modalias matched by one of the globs that
+# modinfo gives for intel_ipu6 and intel_ipu7 ("pci:v00008086d...").
+ipu_present() {
+    local -a aliases=()
+    local module line modalias alias
+    for module in intel_ipu6 intel_ipu7; do
+        while IFS= read -r line; do
+            [[ $line == pci:* ]] && aliases+=("$line")
+        done < <("$TOOLS/modinfo" -F alias "$module" 2>/dev/null || true)
+    done
+    if (( ${#aliases[@]} == 0 )); then
+        return 1
+    fi
+    for modalias in "$SYSFS"/bus/pci/devices/*/modalias; do
+        line=$(<"$modalias")
+        for alias in "${aliases[@]}"; do
+            # The alias is a glob on purpose: unquoted on the right.
+            if [[ $line == $alias ]]; then
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+# Our device: the video4linux node whose name is LABEL. Prints "videoN".
+find_ours() {
+    local dir
+    for dir in "$SYSFS"/devices/virtual/video4linux/video*; do
+        [[ -r $dir/name ]] || continue
+        if [[ $(<"$dir/name") == "$LABEL" ]]; then
+            printf '%s\n' "${dir##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ctl_add() {
+    # --exclusive-caps 1: the device says CAPTURE only while our relay holds
+    # its output. Chromium skips a device that says CAPTURE and OUTPUT at
+    # once (video_capture_device_factory_v4l2.cc), so without it Electron
+    # apps would not list it.
+    # No --buffers: the device keeps the module's 2 buffers. With
+    # v4l2loopback 0.15.x, whose output DQBUF can return a buffer never
+    # queued, 2 is the count where v4l2sink only logs it (a line about
+    # every second frame); with more, v4l2sink's waiting DQBUF can get one
+    # too, which ends the relay (read from both sources, not measured).
+    # More buffers wait for v4l2loopback's fix (pull request 656).
+    "$TOOLS/v4l2loopback-ctl" add --name "$LABEL" --exclusive-caps 1 \
+        --max-width "$MAX_WIDTH" --max-height "$MAX_HEIGHT" "$@" >/dev/null
+}
+
+do_add() {
+    local node nr
+    if [[ ! -d $SYSFS/module/v4l2loopback ]]; then
+        "$TOOLS/modprobe" v4l2loopback devices=0
+    fi
+    if node=$(find_ours); then
+        log "already there: $DEV/$node"
+        return 0
+    fi
+    # /dev/video0 comes first in Chromium's sorted list and in WebRTC's
+    # loop, so apps pick it by default. It is usually free here: this runs
+    # before the udev coldplug, and the IPU6 driver loads from the coldplug
+    # (PCI modalias).
+    if [[ ! -e $DEV/video0 ]] && ctl_add 0; then
+        :
+    else
+        ctl_add
+    fi
+    if ! node=$(find_ours); then
+        log "v4l2loopback-ctl add gave no \"$LABEL\" device"
+        return 1
+    fi
+    log "created $DEV/$node"
+    nr=${node#video}
+    if (( nr > WEBRTC_LAST )); then
+        log "warning: $DEV/$node is above /dev/video$WEBRTC_LAST: Discord will not list it"
+    fi
+}
+
+do_remove() {
+    local node
+    node=$(find_ours) || return 0
+    if ! "$TOOLS/v4l2loopback-ctl" delete "${node#video}" >/dev/null; then
+        log "$DEV/$node is still open: left in place"
+    fi
+}
+
+case ${1:-} in
+    check) ipu_present ;;
+    add) do_add ;;
+    remove) do_remove ;;
+    *)
+        log "usage: ${0##*/} check|add|remove"
+        exit 2
+        ;;
+esac

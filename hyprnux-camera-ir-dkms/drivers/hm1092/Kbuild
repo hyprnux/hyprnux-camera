@@ -1,0 +1,2 @@
+# The HM1092 infrared sensor driver: hm1092.c, one object.
+obj-m := hm1092.o

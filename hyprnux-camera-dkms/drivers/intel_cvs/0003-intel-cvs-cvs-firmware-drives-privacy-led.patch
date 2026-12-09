@@ -1,0 +1,43 @@
+Hyprnux: media: i2c: cvs: let the CVS firmware drive the privacy LED
+
+The quirk entry of the Synaptics CVS bridge (USB 06cb:0701) sets
+ICVS_HOST_PRIV_CTRL. At probe and at system resume, intel_cvs then sends
+SET_DEV_HOST_ID with bit 30 set: the host owns the privacy LED. But
+intel_cvs has no LED code, and nothing else declares a privacy LED for the
+sensor behind the bridge, so nothing drives it: the LED stays off while
+the camera streams.
+
+This patch removes ICVS_HOST_PRIV_CTRL from that entry, and only it. The
+quirks go from 0x7a to 0x3a, SET_DEV_HOST_ID goes out without bit 30, and
+the CVS firmware drives the LED itself.
+
+Intel made the same change in its own CVS driver:
+  Change privacy LED bit (#105): "Privacy LED to be controlled by CV FW"
+  https://github.com/intel/vision-drivers/commit/fc4981411e140674b016a3d7dc062434848f5311
+  privacy_led_host = 1 -> privacy_led_host = 0
+for Launchpad bug 2106807 ("Privacy LED off all the time", CVS firmware
+132.39.66.9 or later).
+
+Applies to drivers/media/i2c/cvs/core.c of Linux 7.3.4. The entry is the
+same in Linux 7.3.4 and in the mainline tree read on 2026-11-15.
+
+--- a/core.c
++++ b/core.c
+@@ -72,7 +72,16 @@
+ 	},	/* Lattice NX33 */
+ 	{ 0x06CB, 0x0701, ICVS_SKIP_FW_RESET |
+ 			  ICVS_HOST_SENSOR_PWR_CTRL |
+-			  ICVS_HOST_PRIV_CTRL |
++			  /*
++			   * Hyprnux: no ICVS_HOST_PRIV_CTRL. With it, the CVS
++			   * firmware leaves the privacy LED to the host, and
++			   * no host code drives it: the LED stays off while
++			   * the camera streams. Without it, the firmware
++			   * drives the LED, as in Intel's own CVS driver:
++			   * https://github.com/intel/vision-drivers/commit/fc4981411e140674b016a3d7dc062434848f5311
++			   * (Launchpad bug 2106807, "Privacy LED off all the
++			   * time").
++			   */
+ 			  ICVS_FW_BUF_SIZE_256 |
+ 			  ICVS_FW_HEADER_SIZE_256
+ 	},	/* Synaptics SVP7xxx */

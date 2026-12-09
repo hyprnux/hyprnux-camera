@@ -1,0 +1,41 @@
+key                value       from
+preset             "none"      built in
+treatment          "balanced"  built in
+detail             "auto"      built in (smooth, from treatment balanced)
+temporal           true        built in
+temporal-strength  1           built in
+denoise            1           built in
+sharpness          0           built in
+reduction          "auto"      built in
+brightness         0.75        built in
+contrast           1           built in
+gamma              2.2         built in
+saturation         1           built in
+vibrance           0           built in
+matrix             0           built in
+hue                0           built in
+highlights         0.5         built in
+even-light         "mild"      built in
+site-pattern       true        built in
+exposure           "auto"      built in
+exposure-us        10000       built in (read with manual only)
+gain               1           built in (read with manual only)
+digital-gain       "sensor"    built in
+white-balance      "auto"      built in
+kelvin             5000        built in (read with manual only)
+temperature        0           built in
+tint               0           built in
+red-gain           1           built in
+blue-gain          1           built in
+mix-rg             0           built in
+mix-rb             0           built in
+mix-gr             0           built in
+mix-gb             0           built in
+mix-br             0           built in
+mix-bg             0           built in
+awb-clip           true        built in
+flicker            "auto"      built in
+slow-in-dark       true        built in
+min-size           "1280x720"  built in
+
+A change reaches a running camera within a few images; min-size waits until no application uses the camera.

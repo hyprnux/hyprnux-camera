@@ -1,0 +1,15 @@
+# The shipped code returns errors instead of unwrapping; a test unwraps freely.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# No timers and no polling: completion is waited on a sync_file with poll()
+# and no timeout (or vkWaitForFences with an infinite one). A sleep is how a
+# polling loop starts, so none is allowed anywhere.
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "no timers: wait on an event (sync_file poll, fence)" },
+    { path = "std::thread::sleep_ms", reason = "no timers: wait on an event (sync_file poll, fence)" },
+    { path = "std::thread::park_timeout", reason = "no timers: wait on an event (sync_file poll, fence)" },
+    { path = "rustix::thread::nanosleep", reason = "no timers: wait on an event (sync_file poll, fence)" },
+    { path = "rustix::thread::clock_nanosleep_relative", reason = "no timers: wait on an event (sync_file poll, fence)" },
+    { path = "rustix::thread::clock_nanosleep_absolute", reason = "no timers: wait on an event (sync_file poll, fence)" },
+]

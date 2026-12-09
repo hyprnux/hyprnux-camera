@@ -1,0 +1,46 @@
+[package]
+name = "hyprnux-camera-stack-relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Its own field, not the workspace's: this crate is an application.
+license = "GPL-3.0-or-later"
+authors.workspace = true
+description = "The per-user relay that publishes the Hyprnux camera in PipeWire"
+
+[[bin]]
+name = "hyprnux-camera-stack-relay"
+path = "src/main.rs"
+
+[dependencies]
+# The socket protocol shared with the daemon.
+hyprnux-camera-stack-proto = { path = "../proto" }
+# The output ring: sealed memfds and their udmabuf, allocated by the relay
+# because it holds the udmabuf ACL.
+hyprnux-camera-stack-uapi = { path = "../uapi" }
+# The only crate of the stack linking libpipewire (pm's fetch word of
+# 2026-11-18 names this exact version). libspa comes with it as
+# `pipewire::spa`. `v0_3_34`: pw_stream_trigger_process, how a DRIVER
+# stream runs its graph cycle (the system has PipeWire 1.x).
+pipewire = { version = "=0.10.1", features = ["v0_3_34"] }
+# `event`: eventfd into the PipeWire loop. `fs`: memfd seals. `process`: the
+# relay's own uid against the seat's active session.
+rustix = { version = "1.1", features = ["event", "fs", "process", "std"] }
+# Seat following: Seat.ActiveSession and Session.User on the system bus.
+zbus = "5"
+# The user's option layer under ~/.config, watched by inotify. No `stream`
+# feature: no async runtime.
+inotify = { version = "0.11.5", default-features = false }
+# The user's config.toml, read with the daemon's own settings reader; its
+# good keys go in OpenStream.
+hyprnux-camera-stack-sensor = { path = "../sensor" }
+# Typed errors inside the relay's modules; `anyhow` at its edges.
+thiserror = "2"
+anyhow = "1"
+
+[dev-dependencies]
+# The fake daemon that drives the relay's side of the protocol in tests.
+hyprnux-camera-stack-proto = { path = "../proto", features = ["test-support"] }
+
+[lints]
+workspace = true

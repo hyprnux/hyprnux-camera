@@ -1,0 +1,42 @@
+Hyprnux: media: i2c: cvs: take the client_info argument on Linux 7.4
+
+Linux 7.4 (read on v7.4-rc5) adds a "const struct v4l2_subdev_client_info
+*ci" argument, between sd and state, to the .set_fmt pad operation
+(include/media/v4l2-subdev.h). Without it this driver does not compile
+against 7.4 headers.
+
+cvs_csi_set_fmt() takes ci when LINUX_VERSION_CODE is 7.4.0 or later, and
+keeps its signature below. ci is unused. The 7.3 build is unchanged.
+
+Applies on v4l2.c of Linux 7.3.4 (no other patch touches it).
+The API of 7.4-rc5 can still move before 7.4: recheck it against the 7.4
+headers of Arch.
+
+--- a/v4l2.c
++++ b/v4l2.c
+@@ -9,6 +9,7 @@
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/property.h>
++#include <linux/version.h>
+ 
+ #include <media/v4l2-async.h>
+ #include <media/v4l2-common.h>
+@@ -190,6 +191,7 @@
+ /**
+  * cvs_csi_set_fmt - Negotiate pad format
+  * @sd: Sub-device
++ * @ci: Client info (Linux 7.4 and later), unused
+  * @state: State
+  * @format: Desired / returned format
+  *
+@@ -199,6 +201,9 @@
+  * Return: 0.
+  */
+ static int cvs_csi_set_fmt(struct v4l2_subdev *sd,
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++			   const struct v4l2_subdev_client_info *ci,
++#endif
+ 			   struct v4l2_subdev_state *state,
+ 			   struct v4l2_subdev_format *format)
+ {
