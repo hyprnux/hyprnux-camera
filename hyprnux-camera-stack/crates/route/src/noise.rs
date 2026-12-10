@@ -104,6 +104,52 @@ mod tests {
         assert!((f64::from(at.b) - point.read_dn2()).abs() < 1e-6);
     }
 
+    /// A sensor described from its driver (no file) gets a noise point that
+    /// the stage's scaling turns into the generic small sensor's variance at
+    /// the sensor's own total gain, not at the OV08X40's gain codes.
+    #[test]
+    fn a_probed_sensor_s_noise_uses_its_own_gains() {
+        use hyprnux_camera_stack_sensor::description::BusCode;
+        use hyprnux_camera_stack_sensor::probe::{describe, DriverFacts, DriverMode, Range};
+
+        let range = |min, max, default| Range {
+            min,
+            max,
+            step: 1,
+            default,
+        };
+        let facts = DriverFacts {
+            name: "xx9999".into(),
+            modes: vec![DriverMode {
+                code: BusCode::Srggb10,
+                width: 1928,
+                height: 1092,
+                active: Some((0, 0, 1928, 1092)),
+                pixel_rate: Some(180_000_000),
+                hblank: Some(range(272, 272, 272)),
+                vblank: Some(range(8, 63_000, 1160)),
+                exposure: Some(range(4, 2244, 1000)),
+            }],
+            analogue: Some(range(16, 248, 16)),
+            digital: Some(range(256, 4095, 1024)),
+            flipped: false,
+        };
+        let probed = describe(&facts).unwrap();
+        let bytes = include_bytes!("../../../data/sensors/ov08x40.yaml");
+        let shipped =
+            SensorDescription::from_yaml(std::path::Path::new("ov08x40.yaml"), bytes).unwrap();
+        let noise = FrameNoise::of_point(probed.description.noise(), shipped.noise()).unwrap();
+        // The digital code 1024 over its smallest, 256: a held gain of 4.
+        for analogue in [1.0_f64, 4.0, 15.5] {
+            let total = 4.0 * analogue;
+            let at = noise.at(analogue as f32);
+            let a = 2.9302 / 38.75 * total;
+            let b = (13.81 - 1.0) / (38.75 * 38.75) * total * total + 1.0;
+            assert!((f64::from(at.a) / a - 1.0).abs() < 1e-3, "a at {analogue}");
+            assert!((f64::from(at.b) / b - 1.0).abs() < 1e-3, "b at {analogue}");
+        }
+    }
+
     #[test]
     fn a_frame_s_noise_follows_its_analogue_gain() {
         let noise = FrameNoise::ov08x40();

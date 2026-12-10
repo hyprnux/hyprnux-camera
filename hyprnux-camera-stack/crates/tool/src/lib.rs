@@ -33,6 +33,7 @@
 use hyprnux_camera_stack_gpu::RenderMinor;
 
 pub mod gpu_clients;
+pub mod graph_check;
 pub mod isp_adapter;
 pub mod isp_floor;
 pub mod isp_look;

@@ -29,12 +29,15 @@
       }
     },
     "status": {
-      "notHandled": "Hyprnux does not handle this camera here.",
-      "noDaemon": "The camera service is not running.",
-      "unavailable": "Settings unavailable for this camera.",
-      "busy": "Another app is already using the camera.",
+      "noCamera": "No camera was found.",
+      "linkOff": "The camera is there, but it stays off.",
+      "unread": "The system cannot read the camera.",
+      "unknownPart": "This camera model is not handled yet.",
       "stockDriver": "Camera blocked: its light would not turn on.",
       "adviceUpdate": "Update the system, then restart.",
+      "adviceRestart": "Restart the computer to try again.",
+      "noDaemon": "The camera service is not running.",
+      "busy": "Another app is already using the camera.",
       "sensorDefaults": "Starting values specific to this sensor.",
       "colourFree": "Colors are not calibrated, adjust by eye."
     },

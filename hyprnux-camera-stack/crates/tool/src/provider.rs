@@ -29,7 +29,10 @@
 //!   camera (its `served` file in the user's runtime folder, believed only
 //!   while the daemon it names runs) and the package holds
 //!   `sensor-defaults/<sensor>.toml`, those values stand between the
-//!   shipped file's and the computer's.
+//!   shipped file's and the computer's; a sensor with no such file that the
+//!   stack has not been measured on has the package's generic
+//!   `sensor-defaults/unmeasured.toml` in its place ([`config::sensor_level`],
+//!   the choice the daemon makes).
 //!
 //! `list` names every key of the file, then every key the reader knows that
 //! the file does not hold, so that Settings reads the whole page in one
@@ -427,8 +430,9 @@ impl Provider {
 
     /// The files of the levels under the user's: shipped, then the sensor
     /// served's defaults (`sensor-defaults/<sensor>.toml` of the shipped
-    /// folder, none for a sensor with no file or no camera served), then
-    /// computer.
+    /// folder, or the generic `unmeasured.toml` for a sensor with no file
+    /// the stack has not been measured on, none for a measured sensor with
+    /// no file or no camera served), then computer.
     fn below(&self) -> Vec<Layer> {
         let mut layers = Vec::with_capacity(3);
         if let Some(dir) = &self.folders.shipped {
@@ -440,7 +444,7 @@ impl Provider {
             layers.extend(
                 sensor
                     .as_deref()
-                    .and_then(|sensor| config::read_sensor_defaults(dir, sensor)),
+                    .and_then(|sensor| config::sensor_level(dir, sensor)),
             );
         }
         layers.push(config::read_file(

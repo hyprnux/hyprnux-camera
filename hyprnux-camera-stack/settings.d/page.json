@@ -56,10 +56,10 @@
             "in": ["no-camera", "unread", "link-off", "unknown-part", "stock-driver", "no-daemon", "busy"]
           },
           "options": [
-            { "value": "no-camera", "label": "$camera.status.notHandled" },
-            { "value": "unread", "label": "$camera.status.notHandled" },
-            { "value": "link-off", "label": "$camera.status.notHandled" },
-            { "value": "unknown-part", "label": "$camera.status.notHandled" },
+            { "value": "no-camera", "label": "$camera.status.noCamera" },
+            { "value": "unread", "label": "$camera.status.unread" },
+            { "value": "link-off", "label": "$camera.status.linkOff" },
+            { "value": "unknown-part", "label": "$camera.status.unknownPart" },
             { "value": "stock-driver", "label": "$camera.status.stockDriver" },
             { "value": "no-daemon", "label": "$camera.status.noDaemon" },
             { "value": "busy", "label": "$camera.status.busy" }
@@ -67,18 +67,18 @@
         },
         {
           "type": "info",
+          "key": "state-reason",
           "label": "",
-          "value": "$camera.status.unavailable",
           "condition": {
             "key": "state-reason",
-            "in": ["no-camera", "unread", "link-off", "unknown-part"]
-          }
-        },
-        {
-          "type": "info",
-          "label": "",
-          "value": "$camera.status.adviceUpdate",
-          "condition": { "key": "state-reason", "eq": "stock-driver" }
+            "in": ["no-camera", "unread", "link-off", "stock-driver"]
+          },
+          "options": [
+            { "value": "no-camera", "label": "$camera.status.adviceUpdate" },
+            { "value": "unread", "label": "$camera.status.adviceRestart" },
+            { "value": "link-off", "label": "$camera.status.adviceRestart" },
+            { "value": "stock-driver", "label": "$camera.status.adviceUpdate" }
+          ]
         },
         {
           "type": "action",

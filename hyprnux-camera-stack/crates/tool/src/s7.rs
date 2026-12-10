@@ -81,7 +81,7 @@ pub const REPORT_NAME: &str = "s7-report.json";
 
 /// Why a forced NVIDIA ends in an error and not on renderD128.
 pub const FORCED_NVIDIA_POLICY: &str = "strict filter, no fallback: a configured render node or \
-     PCI address is a filter, not a hint (design §2), so a filter naming the NVIDIA GPU leaves no \
+     PCI address is a filter, not a hint, so a filter naming the NVIDIA GPU leaves no \
      device to try, and the rule returns the typed error that lists every candidate with its \
      reason. That error is what the next rung of the fallback ladder (L2, built by S8) reacts to; \
      S7 only shows that it is typed and that nothing crashes.";

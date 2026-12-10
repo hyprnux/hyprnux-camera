@@ -66,7 +66,7 @@ fn the_committed_fragment_is_the_render_of_the_measured_list() {
          (first difference at line {line}). The fragment is a committed file made from \
          that list, with the function `measured::fragment`. If you changed the list or \
          the function, the right text is now in {path}: read it, then copy it over with \
-         `cp {path} packages/hyprnux-camera-stack/{FRAGMENT}` and commit both. If you \
+         `cp {path} hyprnux-camera-stack/{FRAGMENT}` and commit both. If you \
          edited the fragment by hand, put the change in the list or in the function \
          instead.",
         path = expected.display(),

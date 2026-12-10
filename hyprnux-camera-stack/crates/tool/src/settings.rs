@@ -186,7 +186,8 @@ pub fn show(folders: &Folders, home: Option<&Path>, json: bool) -> String {
 
 /// [`show`] for a camera whose sensor is `sensor`: the sensor's defaults
 /// file in the shipped folder is a level of its own, between the shipped
-/// and the machine's.
+/// and the machine's (the generic `unmeasured.toml` for a sensor with no
+/// file that the stack has not been measured on).
 pub fn show_for(
     folders: &Folders,
     sensor: Option<&str>,

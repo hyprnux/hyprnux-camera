@@ -19,8 +19,9 @@
 //!   length's two as well: it must not land after the exposure);
 //! - neutral colour: no matrix, grey-world white balance, no lens shading,
 //!   no defect map (no file gives any, so none applies);
-//! - the noise model of the shipped OV08X40, the latch at half a period,
-//!   no group hold.
+//! - the noise of a generic small sensor at the sensor's own gains (the
+//!   OV08X40's model brought to gain 1 and carried to the gain range the
+//!   driver gives), the latch at half a period, no group hold.
 //!
 //! The frame-length floor is the driver's default frame (`VBLANK`'s
 //! default): the rate the driver runs by default, never faster.
@@ -319,6 +320,76 @@ fn kept(facts: &DriverFacts, skipped: &mut Vec<String>) -> Vec<DriverMode> {
     modes
 }
 
+/// The OV08X40's noise model as the noise stage starts from it: K in DN per
+/// electron and the read noise in DN² at the total gain `MODEL_GAIN`
+/// (analogue 15.5 times the digital 2.5 it holds), the part of the read
+/// noise after the gain, which the gain does not scale (all in DN at 10
+/// bits, the unit the ISP works in: samples of another depth are brought
+/// to it before the noise is read).
+const MODEL_K: f64 = 2.9302;
+const MODEL_READ: f64 = 13.81;
+const MODEL_GAIN: f64 = 38.75;
+const MODEL_AFTER_GAIN: f64 = 1.0;
+/// The digital gain the noise stage holds a frame's gain at.
+const HELD_DIGITAL: f64 = 2.5;
+/// The shipped OV08X40 file's noise point: K, read noise, and the product of
+/// its analogue and digital codes (1984 and 2560). The stage scales its
+/// model by a file's point over this one.
+const POINT_K: f64 = 2.93;
+const POINT_READ: f64 = 13.81;
+const POINT_CODES: f64 = 1984.0 * 2560.0;
+
+/// The bounds of the `k_dn_per_e` and `read_dn2` the guess writes, which
+/// `generic_noise` clamps to. Over the codes the probe accepts (the analogue
+/// maximum `a` in 2..=[`MAX_CODE`], the digital default `d` in 1..=
+/// [`MAX_CODE`] over its minimum `d0`, at least 1) the unclamped K is
+/// `2.93 * (d / d0) * a * d / (1984 * 2560 * 2.5)`: from 4.6e-7 (`a` 2, `d`
+/// = `d0` = 1) to 1.0e6 (`a` = `d` = [`MAX_CODE`], `d0` 1), so the floor
+/// only catches the smallest corner; the unclamped read noise is
+/// `1 + 0.0085 * (held gain)²` with the held gain up to 1.3e7 times the
+/// point's, past 1e9 at the largest corner, where the ceiling catches it.
+/// The tuning file's `noise-k` and `noise-read` take a decade more at each
+/// end ([`crate::tuning`]), so a starting file the stack writes for any
+/// such sensor is read back whole.
+pub const NOISE_K_MIN: f64 = 1e-6;
+pub const NOISE_K_MAX: f64 = 1e9;
+pub const NOISE_READ_MIN: f64 = MODEL_AFTER_GAIN;
+pub const NOISE_READ_MAX: f64 = 1e9;
+
+/// The `k_dn_per_e` and `read_dn2` to write for a sensor of this gain
+/// range, `a_max` being the analogue code of its noise point and
+/// `d_default` the digital code held (`d_min` is the digital unity).
+///
+/// The guess: the OV08X40 brought to gain 1 (`a₁ = 2.9302 / 38.75` DN per
+/// electron; the read noise before the gain `(13.81 − 1) / 38.75²`, plus 1
+/// after it) and carried to the sensor's total gain: its analogue ratio `x`
+/// (1.0 at the unity code) times its held digital gain `d_default / d_min`.
+/// In DN at 10 bits, the unit of the ISP's model: the stage works there
+/// whatever the bus depth (12-bit samples are shifted down by 2 before it).
+///
+/// The noise stage does not know the sensor's unity codes: it reads the
+/// point as the OV08X40's, scaling its gain by the product of the point's
+/// two codes over the shipped file's, K by the ratio of the K and the read
+/// noise by the ratio of the read noise, and asks the model at `x` times
+/// its own 2.5. Writing the point so that this comes out as the guess for
+/// every `x` gives a K and a read noise that are not the sensor's own at
+/// the point, which is why they differ from the figures of a measured
+/// sensor: they are what makes the stage's variance right.
+fn generic_noise(a_max: i64, d_min: i64, d_default: i64) -> (f64, f64) {
+    let held = d_default as f64 / d_min.max(1) as f64;
+    // The stage's entry gain over the 2.5 it multiplies `x` by.
+    let carry = MODEL_GAIN * (a_max as f64 * d_default as f64 / POINT_CODES) / HELD_DIGITAL;
+    let k_gain1 = MODEL_K / MODEL_GAIN;
+    let read_gain1 = (MODEL_READ - MODEL_AFTER_GAIN) / (MODEL_GAIN * MODEL_GAIN);
+    // a = entry.a * r and b = (entry.b - after) * r² + after, r = x / carry:
+    // equal to k_gain1 * held * x and read_gain1 * (held * x)² + after.
+    let entry_a = k_gain1 * held * carry;
+    let entry_b = MODEL_AFTER_GAIN + read_gain1 * held * held * carry * carry;
+    let k = (entry_a * POINT_K / MODEL_K).clamp(NOISE_K_MIN, NOISE_K_MAX);
+    let read = (entry_b * POINT_READ / MODEL_READ).clamp(NOISE_READ_MIN, NOISE_READ_MAX);
+    (k, read)
+}
+
 /// The description of a colour sensor from its driver's answers, or why
 /// none can be made (no Bayer mode at all, no name). The first mode is the
 /// largest.
@@ -450,17 +521,21 @@ pub fn describe(facts: &DriverFacts) -> Result<Probed, String> {
         "neutral colour: no matrix, grey-world white balance, no lens shading, no defect map"
             .into(),
     );
-    assumptions.push("the noise model of the shipped OV08X40".into());
+    assumptions
+        .push("noise: guessed from a generic small sensor at this gain range, not measured".into());
+    let (noise_k, noise_read) = generic_noise(a_max, d_min, d_default);
     let _ = writeln!(
         text,
-        "# [assumption] the OV08X40's noise model, at the largest analogue code and\n\
-         # the held digital code. Colour is neutral: no matrix, grey-world white\n\
-         # balance, no lens shading, no defect map, until a tester's file gives them."
+        "# [assumption] noise guessed from a generic small sensor at this gain range, not\n\
+         # measured: the OV08X40's model brought to gain 1 and carried to this sensor's\n\
+         # gains (the largest analogue code {a_max}, the held digital code {d_default}),\n\
+         # in DN at 10 bits. Colour is neutral: no matrix, grey-world white balance, no\n\
+         # lens shading, no defect map, until a tester's file gives them."
     );
     let _ = writeln!(
         text,
-        "noise: {{k_dn_per_e: 2.93, read_dn2: 13.81, at: {{analogue: {a_max}, digital: \
-         {d_default}}}}}"
+        "noise: {{k_dn_per_e: {noise_k:.9}, read_dn2: {noise_read:.9}, at: {{analogue: \
+         {a_max}, digital: {d_default}}}}}"
     );
     let file = format!("{name}.yaml");
     let description = SensorDescription::from_yaml(Path::new(&file), text.as_bytes())
@@ -586,6 +661,64 @@ mod tests {
         assert_eq!(m.active_area().w(), 1280);
         assert!(probed.assumptions.len() >= 5, "{:?}", probed.assumptions);
         assert!(probed.text.contains("180-degree"));
+    }
+
+    /// What the noise stage makes of a sensor file's noise point at a frame
+    /// of analogue ratio `x`: the OV08X40's entry scaled by the point's
+    /// codes, K and read noise over the shipped file's, then taken at
+    /// `x` times the 2.5 digital gain it holds: (a, b).
+    fn stage_at(point: &crate::description::Noise, x: f64) -> (f64, f64) {
+        let codes = f64::from(point.analogue_code().get()) * f64::from(point.digital_code().get());
+        let entry_gain = 38.75 * codes / (1984.0 * 2560.0);
+        let a = 2.9302 * point.k_dn_per_e() / 2.93;
+        let b = 13.81 * point.read_dn2() / 13.81;
+        let r = 2.5 * x / entry_gain;
+        (a * r, (b - 1.0) * r * r + 1.0)
+    }
+
+    #[test]
+    fn a_probed_noise_point_follows_the_drivers_gain_range() {
+        let generic = |digital: f64, x: f64| {
+            // The OV08X40 at gain 1, at the sensor's total gain.
+            let total = x * digital;
+            (
+                2.9302 / 38.75 * total,
+                (13.81 - 1.0) / (38.75 * 38.75) * total * total + 1.0,
+            )
+        };
+        // Analogue codes 16..248 (1x at 16), digital held at 1024 over a
+        // smallest code of 256: 4x.
+        let probed = describe(&facts()).unwrap();
+        let point = probed.description.noise();
+        assert_eq!(point.analogue_code().get(), 248);
+        assert_eq!(point.digital_code().get(), 1024);
+        for x in [1.0, 4.0, 15.5] {
+            let (a, b) = stage_at(point, x);
+            let (want_a, want_b) = generic(4.0, x);
+            assert!((a / want_a - 1.0).abs() < 1e-4, "a at {x}: {a} {want_a}");
+            assert!((b / want_b - 1.0).abs() < 1e-4, "b at {x}: {b} {want_b}");
+        }
+        assert!(probed
+            .assumptions
+            .iter()
+            .any(|a| a.contains("guessed from a generic small sensor")));
+        assert!(probed.text.contains("guessed from a generic small sensor"));
+        // A 12-bit sensor with a wider range and no DIGITAL_GAIN control
+        // (held 1x): the variance follows its own total gain, in the same
+        // unit (DN at 10 bits) whatever the bus depth.
+        let mut wide = facts();
+        wide.modes[0].code = BusCode::Sgrbg12;
+        wide.analogue = Some(range(1, 1023, 1, 1));
+        wide.digital = None;
+        let wide = describe(&wide).unwrap();
+        let point = wide.description.noise();
+        assert_eq!(point.analogue_code().get(), 1023);
+        for x in [1.0, 64.0, 1023.0] {
+            let (a, b) = stage_at(point, x);
+            let (want_a, want_b) = generic(1.0, x);
+            assert!((a / want_a - 1.0).abs() < 1e-4, "a at {x}: {a} {want_a}");
+            assert!((b / want_b - 1.0).abs() < 1e-4, "b at {x}: {b} {want_b}");
+        }
     }
 
     #[test]

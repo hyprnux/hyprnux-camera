@@ -670,6 +670,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hyprnux-camera-stack-aaa",
+ "hyprnux-camera-stack-capture",
  "hyprnux-camera-stack-floor",
  "hyprnux-camera-stack-gpu",
  "hyprnux-camera-stack-isp",

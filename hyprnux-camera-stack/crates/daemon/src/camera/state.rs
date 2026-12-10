@@ -43,7 +43,7 @@ impl Why {
 
 impl From<&GraphError> for Why {
     fn from(error: &GraphError) -> Why {
-        Why::new(reason_of(error), error.to_string())
+        Why::new(reason_of(error), error.sentence())
     }
 }
 
@@ -57,10 +57,7 @@ fn reason_of(error: &GraphError) -> Reason {
             Problem::NoDataLink | Problem::LinkDisabled | Problem::NotEnabledAfter => {
                 Reason::LinkOff
             }
-            Problem::NoBridgeFile
-            | Problem::BridgeRefusesSensor
-            | Problem::NotCsi2
-            | Problem::BusCode => Reason::UnknownPart,
+            Problem::NoBridgeFile | Problem::NotCsi2 | Problem::BusCode => Reason::UnknownPart,
             Problem::TwoDataLinks
             | Problem::NotSource
             | Problem::NotSink
@@ -300,7 +297,6 @@ mod tests {
             (Problem::LinkDisabled, Reason::LinkOff),
             (Problem::NotEnabledAfter, Reason::LinkOff),
             (Problem::NoBridgeFile, Reason::UnknownPart),
-            (Problem::BridgeRefusesSensor, Reason::UnknownPart),
             (Problem::NotCsi2, Reason::UnknownPart),
             (Problem::BusCode, Reason::UnknownPart),
             (Problem::TwoDataLinks, Reason::Unread),
@@ -319,8 +315,67 @@ mod tests {
     #[test]
     fn the_sentence_of_the_journal_is_the_refusal_s_own() {
         let error = entity(Problem::LinkDisabled);
-        assert_eq!(Why::from(&error).text, error.to_string());
-        assert!(Why::from(&error).text.contains("Intel IPU6 CSI2 4"));
+        let text = Why::from(&error).text;
+        assert_eq!(text, error.sentence());
+        assert!(text.contains("Intel IPU6 CSI2 4"), "{text}");
+        // The refusal's own text is in it, unchanged.
+        assert!(text.contains(&error.to_string()), "{text}");
+    }
+
+    #[test]
+    fn every_refusal_has_a_reason_and_a_sentence() {
+        let problems = [
+            Problem::NoDataLink,
+            Problem::TwoDataLinks,
+            Problem::LinkDisabled,
+            Problem::NotSource,
+            Problem::NotSink,
+            Problem::NotCsi2,
+            Problem::NoCaptureLink,
+            Problem::NoInterface,
+            Problem::NoBridgeFile,
+            Problem::NotCapture,
+            Problem::BusCode,
+            Problem::TooManyRoutes,
+            Problem::NotEnabledAfter,
+        ];
+        let mut errors = vec![
+            GraphError::Busy,
+            GraphError::NoSensor {
+                seen: "mono 5-0010".to_owned(),
+            },
+            GraphError::Kernel(KernelError::new(Op::Topology, Errno::NOTTY)),
+            GraphError::MediaVersion { found: 0x30000 },
+            GraphError::Format {
+                place: place(),
+                field: Field::Width,
+                want: 3856,
+                got: 1928,
+            },
+            GraphError::Changed {
+                before: 1,
+                after: 2,
+            },
+            GraphError::Size {
+                sensor: "ov08x40".to_owned(),
+                bridge: "intel-cvs".to_owned(),
+                w: 3856,
+                h: 2176,
+            },
+        ];
+        errors.extend(problems.into_iter().map(entity));
+        for error in &errors {
+            let why = Why::from(error);
+            // One line, in plain words, that holds the refusal's text.
+            assert!(!why.text.is_empty() && !why.text.contains('\n'), "{error}");
+            assert!(why.text.contains(&error.to_string()), "{}", why.text);
+            assert!(
+                why.text.len() > error.to_string().len() + 20,
+                "{}",
+                why.text
+            );
+            assert_eq!(why.reason, reason_of(error), "{error}");
+        }
     }
 
     /// The tree the kernel shows for a loaded driver: its folder with

@@ -48,7 +48,12 @@
 //! hyprnux-camera-stack-tool sensor-file SENSOR [--data-dir DIR] [--state-dir DIR]
 //! hyprnux-camera-stack-tool sensor-file SENSOR --defaults FILE [--data-dir DIR]
 //! hyprnux-camera-stack-tool sensor-file --config FILE --kelvin K
+//! hyprnux-camera-stack-tool graph-check FILE [--data-dir DIR]
 //! ```
+//!
+//! `graph-check` says in one line whether the stack serves a recorded camera
+//! graph (the `media-ctl -p` of each `/dev/media*`, end to end) or why not
+//! (`graph_check.rs`); exit status 0 served, 1 refused.
 //!
 //! `sensor-file` prints a tester's starting `sensors/<sensor>.toml`, each
 //! value commented with its source (`sensor_file.rs`); with `--defaults FILE`
@@ -202,7 +207,8 @@ const USAGE: &str = "usage:
   hyprnux-camera-stack-tool settings provider
   hyprnux-camera-stack-tool sensor-file SENSOR [--data-dir DIR] [--state-dir DIR]
   hyprnux-camera-stack-tool sensor-file SENSOR --defaults FILE [--data-dir DIR]
-  hyprnux-camera-stack-tool sensor-file --config FILE --kelvin K";
+  hyprnux-camera-stack-tool sensor-file --config FILE --kelvin K
+  hyprnux-camera-stack-tool graph-check FILE [--data-dir DIR]";
 
 fn main() -> ExitCode {
     // `settings` reads files only and gives its own exit statuses (65, 66).
@@ -216,6 +222,10 @@ fn main() -> ExitCode {
     // `sensor-file` reads files only, with the same exit statuses.
     if std::env::args().nth(1).as_deref() == Some("sensor-file") {
         return hyprnux_camera_stack_tool::sensor_file::main(std::env::args().skip(2));
+    }
+    // `graph-check` reads a recorded graph and the description files only.
+    if std::env::args().nth(1).as_deref() == Some("graph-check") {
+        return hyprnux_camera_stack_tool::graph_check::main(std::env::args().skip(2));
     }
     match run() {
         Ok(true) => ExitCode::SUCCESS,

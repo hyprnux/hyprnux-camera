@@ -38,7 +38,7 @@ ccm-fallback-kelvin = 5000
 # Measured values of sensors/ov08x40.yaml, which this file can override
 # (a running camera rebuilds its processing with them):
 # black-level = [64, 64, 64, 64]      # R Gr Gb B, 10-bit codes
-# noise-k = 2.93                      # DN per electron, 2.1..6.4
+# noise-k = 2.93                      # DN per electron, 1e-7..1e10
 # noise-read = 13.81                  # DN^2
 # noise-at-analogue = 1984
 # noise-at-digital = 2560

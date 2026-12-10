@@ -677,8 +677,9 @@ fn every_text_is_in_both_catalogs() {
     page_texts(&page, &mut names);
     assert!(names.len() > 100, "{} texts", names.len());
     let short = short_texts(&page);
-    // 4 reasons, 7 fixed values, 7 options of the status line, 7 results.
-    assert!(short.len() >= 25, "{} short texts", short.len());
+    // 4 reasons, 5 fixed values, 7 options of the status line and 4 of the
+    // advice line, 7 results.
+    assert!(short.len() >= 27, "{} short texts", short.len());
     for (language, source) in [("en", LOCALE_EN), ("fr", LOCALE_FR)] {
         let catalog: Json = serde_json::from_str(source).unwrap();
         for name in &names {
@@ -1596,13 +1597,12 @@ fn every_state_value_a_condition_names_is_one_the_provider_gives() {
 }
 
 /// Each reason the daemon writes (and the two the provider adds) has its
-/// notice, or none on purpose: `ok` and `unknown` show nothing; the four a
-/// camera is not handled for show « not handled » and « settings
-/// unavailable »; a camera blocked by the driver guard shows « camera
-/// blocked » and the advice to update; no daemon and a busy graph show one
-/// line each. A word with
-/// no label would show raw, so the status line has an option for each word
-/// it shows.
+/// notice, or none on purpose: `ok` and `unknown` show nothing; the five a
+/// camera is not handled for (the four of the graph and the driver guard's)
+/// each say what is wrong, and four of them add one line of advice (a model
+/// not handled yet has none); no daemon and a busy graph show one line each.
+/// A word with no label would show raw, so each line has an option for each
+/// word it shows.
 #[test]
 fn every_reason_of_the_daemon_has_its_notice_or_none() {
     let page = page();
@@ -1612,13 +1612,10 @@ fn every_reason_of_the_daemon_has_its_notice_or_none() {
             condition_keys(&info["condition"]) == BTreeSet::from(["state-reason".to_owned()])
         })
         .collect();
-    assert_eq!(
-        status.len(),
-        3,
-        "the status line, « settings unavailable » and the advice to update"
-    );
-    let unavailable = notice(&page, "$camera.status.unavailable");
-    let advice = notice(&page, "$camera.status.adviceUpdate");
+    assert_eq!(status.len(), 2, "the status line and the advice line");
+    let (line, advice) = (status[0], status[1]);
+    assert_eq!(line["key"], "state-reason");
+    assert_eq!(advice["key"], "state-reason");
     let mut words: Vec<&str> = Reason::ALL.iter().map(|reason| reason.word()).collect();
     words.extend(["no-daemon", "unknown"]);
     let set = provider::STATE_VALUES[0].1;
@@ -1627,63 +1624,80 @@ fn every_reason_of_the_daemon_has_its_notice_or_none() {
         set.iter().copied().collect::<BTreeSet<_>>(),
         "the words of state-reason are the daemon's and two more"
     );
-    for word in words {
-        let values = given(&[("state-reason", json!(word))]);
-        let shown: Vec<&&Json> = status
-            .iter()
-            .filter(|info| state_holds(&info["condition"], &values))
-            .collect();
-        let silent = matches!(word, "ok" | "unknown");
-        assert_eq!(shown.is_empty(), silent, "{word}");
-        // The line that words the reason has a label for it.
-        let line = status
-            .iter()
-            .find(|info| info["key"] == "state-reason")
-            .expect("the status line");
-        let labelled = line["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|option| option["value"] == word);
-        assert_eq!(labelled, !silent, "{word}: a label, or none to show");
-        // « Settings unavailable » for the four of a camera not handled.
-        let not_handled = matches!(word, "no-camera" | "unread" | "link-off" | "unknown-part");
-        assert_eq!(
-            state_holds(&unavailable["condition"], &values),
-            not_handled,
-            "{word}"
-        );
-        // The advice to update shows for the blocked camera and no other.
-        assert_eq!(
-            state_holds(&advice["condition"], &values),
-            word == "stock-driver",
-            "{word}"
-        );
-    }
-    // The labels: « not handled » for the four, one each for the other two.
-    let label_of = |word: &str| -> String {
-        let line = status
-            .iter()
-            .find(|info| info["key"] == "state-reason")
-            .unwrap();
-        line["options"]
+    // The label a line gives a word, if it gives one.
+    let label_in = |info: &Json, word: &str| -> Option<String> {
+        info["options"]
             .as_array()
             .unwrap()
             .iter()
             .find(|option| option["value"] == word)
             .map(|option| option["label"].as_str().unwrap().to_owned())
-            .unwrap_or_else(|| panic!("no label for {word}"))
     };
-    for word in ["no-camera", "unread", "link-off", "unknown-part"] {
-        assert_eq!(label_of(word), "$camera.status.notHandled", "{word}");
+    for word in words {
+        let values = given(&[("state-reason", json!(word))]);
+        let silent = matches!(word, "ok" | "unknown");
+        assert_eq!(
+            state_holds(&line["condition"], &values),
+            !silent,
+            "{word}: the status line"
+        );
+        // The line that words the reason has a label for it.
+        assert_eq!(
+            label_in(line, word).is_some(),
+            !silent,
+            "{word}: a label, or none to show"
+        );
+        // The advice: for the four a restart or an update may mend.
+        let advised = matches!(word, "no-camera" | "unread" | "link-off" | "stock-driver");
+        assert_eq!(
+            state_holds(&advice["condition"], &values),
+            advised,
+            "{word}: the advice line"
+        );
+        assert_eq!(label_in(advice, word).is_some(), advised, "{word}");
     }
-    assert_eq!(label_of("no-daemon"), "$camera.status.noDaemon");
-    assert_eq!(label_of("busy"), "$camera.status.busy");
-    assert_eq!(label_of("stock-driver"), "$camera.status.stockDriver");
-    // The two texts are in both catalogs, short and without a no-break space.
+    // The labels: one for each reason of a camera not handled, and the
+    // advice that goes with it.
+    for (word, said, advised) in [
+        ("no-camera", "noCamera", Some("adviceUpdate")),
+        ("unread", "unread", Some("adviceRestart")),
+        ("link-off", "linkOff", Some("adviceRestart")),
+        ("unknown-part", "unknownPart", None),
+        ("stock-driver", "stockDriver", Some("adviceUpdate")),
+    ] {
+        assert_eq!(
+            label_in(line, word),
+            Some(format!("$camera.status.{said}")),
+            "{word}"
+        );
+        assert_eq!(
+            label_in(advice, word),
+            advised.map(|name| format!("$camera.status.{name}")),
+            "{word}"
+        );
+    }
+    assert_eq!(
+        label_in(line, "no-daemon").as_deref(),
+        Some("$camera.status.noDaemon")
+    );
+    assert_eq!(
+        label_in(line, "busy").as_deref(),
+        Some("$camera.status.busy")
+    );
+    // The texts of the state of the camera are in both catalogs, short and
+    // without a no-break space.
     for (language, catalog) in catalogs() {
-        for key in ["$camera.status.stockDriver", "$camera.status.adviceUpdate"] {
-            let shown = text(&catalog, key).unwrap_or_else(|| panic!("{language}: no {key}"));
+        for name in [
+            "noCamera",
+            "linkOff",
+            "unread",
+            "unknownPart",
+            "stockDriver",
+            "adviceUpdate",
+            "adviceRestart",
+        ] {
+            let key = format!("$camera.status.{name}");
+            let shown = text(&catalog, &key).unwrap_or_else(|| panic!("{language}: no {key}"));
             assert!(
                 shown.split_whitespace().count() <= SHORT_WORDS,
                 "{language} {key}"
@@ -1804,9 +1818,12 @@ fn the_notices_show_only_where_they_apply() {
     assert_eq!(preview["id"], "preview");
     let controls = preview["controls"].as_array().unwrap();
     assert_eq!(controls[0]["key"], "state-reason");
-    assert_eq!(controls[1]["value"], "$camera.status.unavailable");
-    assert_eq!(controls[2]["value"], "$camera.status.adviceUpdate");
-    assert_eq!(controls[3]["type"], "action");
+    assert_eq!(controls[1]["key"], "state-reason");
+    assert_eq!(
+        controls[1]["options"][0]["label"],
+        "$camera.status.adviceUpdate"
+    );
+    assert_eq!(controls[2]["type"], "action");
 }
 
 /// « Free colors »: a section of its own right after « Color tuning », with

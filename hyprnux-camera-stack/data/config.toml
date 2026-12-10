@@ -70,7 +70,9 @@ vibrance = 0
 
 # Strength of the sensor's colour matrices, from 0 to 2: 0 is none, 1 the
 # shipped matrices, 2 the published ones. A sensor with no matrices of its
-# own takes a generic one at this strength. 0 by default:
+# own takes a generic one at this strength. 0 by default; a sensor with no
+# file of its own that the stack has not been measured on starts at 1
+# (sensor-defaults/unmeasured.toml):
 # matrix = 0
 
 # Turns every colour, in degrees, from -180 to 180; greys stay grey.

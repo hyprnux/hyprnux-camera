@@ -22,9 +22,13 @@ are measured; the OV02E10, OV02C10, OV01A10, OV2740 and Hi-556 files
 hold their kernel drivers' values, each with its driver line, and the
 same neutral values as below where the driver says nothing. Another
 colour sensor is described from its driver, with neutral values where
-the driver says nothing, so it still gives a picture (see "Refining a
-sensor"). An
-infrared or monochrome sensor is never taken as the colour camera. It
+the driver says nothing, so it still gives a picture, straight on the IPU6
+or behind the Intel CVS bridge (when the bridge's file does not list it, the
+journal says so and the sensor's own modes pass); a sensor the stack has not been measured on starts
+with generic values (see "Refining a sensor"). An infrared or monochrome
+sensor is never taken as the colour camera. A camera the stack cannot serve
+gets one sentence in the journal (what happened and what to do) and a short
+message in the Camera page of Settings. It
 replaces libcamera for the sensors it has been measured on; the other
 sensors keep libcamera as their fallback when it is installed (see
 "libcamera and the measured sensors").
@@ -51,6 +55,7 @@ cadence, and each image's timestamp carries it.
 | `/usr/share/hyprnux/camera/config.toml` | The settings the package ships. Do not edit it: see `config.md`. |
 | `/usr/share/hyprnux/camera/presets/` | The presets the package ships: `natural`, `vivid`, `faithful`, `contrasted`, `relief` and `contrast-1.15`. |
 | `/usr/share/hyprnux/camera/sensors/ov08x40.toml` | The sensor's image data that can differ from one camera to another: its colour matrices, and the place for its white locus and lens shading. |
+| `/usr/share/hyprnux/camera/sensor-defaults/unmeasured.toml` | The generic starting values (`matrix = 1`) of a sensor that has no file of its own and that the stack has not been measured on. Do not edit it: see `config.md`. |
 | `/usr/share/hyprnux/camera/sensor-defaults/ov02e10.toml` | The settings the package ships for the OV02E10 camera alone (values tuned by eye, to be reviewed after a measurement). Do not edit it: see `config.md`. |
 | `/usr/share/hyprnux/camera/sensors/`, `bridges/`, `platforms/` | The descriptions of the sensors (`ov08x40`, `ov02e10`, `ov02c10`, `ov01a10`, `ov2740`, `hi556`), the bridge chip and the IPU6. |
 | `/usr/share/hyprnux/camera/measured-sensors.toml` | The sensors the stack has been measured on. See "libcamera and the measured sensors". |
@@ -203,7 +208,9 @@ package of this project, built for the running kernel series. The daemon
 therefore refuses to list, or to stream from, a sensor served through that
 bridge unless the modules are the DKMS build. The bridge file names them
 (`dkms:` in `data/bridges/`); for the OV08X40 that is `intel_cvs` and
-`ov08x40`, for another sensor behind the bridge `intel_cvs` alone.
+`ov08x40`, for another sensor behind the bridge `intel_cvs` alone, whether
+or not the bridge file lists that sensor (a sensor the file does not list
+passes with its own modes, and is held to the same drivers).
 
 A bridge file holds a sensor in two cases, and asks the same modules in
 both:
@@ -300,10 +307,13 @@ pattern field, the digital gain on a sensor that has none. A control stays
 active while the page does not know (no camera served, an older daemon).
 
 The page also says what the camera served is, in a line at the head of the
-section it concerns: « Preview » says when the camera is not handled by
-Hyprnux, when it is blocked because its drivers are the kernel's own (with
-the advice to update the system and restart), when the camera service is not
-running and when another app holds the camera; « Image » says when the starting values are the sensor's own;
+section it concerns: « Preview » says what is wrong when the camera is not
+handled by Hyprnux (no camera found, the camera off, the camera unreadable,
+a model not handled yet), with a line of advice to update the system or to
+restart when that may help, when it is blocked because its drivers are the
+kernel's own (with the advice to update the system and restart), when the
+camera service is not running and when another app holds the camera;
+« Image » says when the starting values are the sensor's own;
 « Colour tuning » says when the colours are not calibrated; « Exposure » and
 « Noise » say when a manual gain or a digital level is brought to the
 sensor's limit. The provider reads these from the daemon's `served` file at
@@ -393,9 +403,16 @@ reads its modes, timing and gain ranges from its driver, and assumes the
 rest, each assumption written in the journal (`journalctl --user -u
 hyprnux-camera-stack`): a black level of 64 at 10 bits, an analogue gain
 linear in its code with 1x at the smallest code, two frames of delay for
-the exposure and the gain, and neutral colour (no colour matrix of its own,
-grey-world white balance, no lens shading; with `matrix` above 0 the generic
-matrix applies). It keeps that description in
+the exposure and the gain, a noise level guessed, not measured (the OV08X40's
+model brought to gain 1 and carried to the sensor's own gain range, its
+largest analogue code and its held digital gain, in DN at 10 bits), and
+neutral colour (no colour matrix of its own,
+grey-world white balance, no lens shading). A sensor with no file of its own
+that the stack has not been measured on also starts with `matrix = 1`, from
+the package's `sensor-defaults/unmeasured.toml`, so the generic colour matrix
+applies; the journal says so once (`not measured, generic starting values in
+force`). The computer's and your own files still win. It keeps that
+description in
 `~/.local/state/hyprnux-camera-stack/probed/<sensor>.yaml`.
 
 A tester refines one sensor with one TOML file, `sensors/<sensor>.toml`:
@@ -428,6 +445,20 @@ with the laptop's model, the sensor's name, the output of
 `journalctl --user -u hyprnux-camera-stack -b | grep -E 'camera |assumed'`
 (the sensor's size, rate and assumptions) and how each value was measured.
 A sensor with real data then gets its own shipped file.
+
+To check whether the stack serves a camera, record its media graph on the
+computer: `for m in /dev/media*; do media-ctl -p -d "$m"; done > graph.txt`.
+Then run `hyprnux-camera-stack-tool graph-check graph.txt` (add `--data-dir
+DIR` to use another folder of description files). It runs the daemon's own
+graph walk and start on a fake kernel and prints one line: `served <sensor>
+<size> <entities>` (with what it had to assume for a sensor no file names),
+or `refused: <sentence>`, the sentence the daemon would journal. The exit
+status is 0 when served and 1 when refused. The kernel is simulated: the line
+says what the stack makes of the graph, not that the hardware streams. The
+check runs on a simulated kernel and does not go through the driver guard (see
+"The driver guard"), which depends on the modules loaded on the machine. A
+sensor whose pad shows no format in the recording cannot be judged. Send the
+file with a refusal and the part can be added.
 
 Two limits are known. Without a file, the line time probed from the
 ov02e10's driver is about 10 % short (13.39 µs against 14.83 µs). The

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use hyprnux_camera_stack_sensor::config::{self, merge, read_layer, Source};
+use hyprnux_camera_stack_sensor::config::{self, merge, read_layer, Key, Source};
 use hyprnux_camera_stack_sensor::description::{BridgeDescription, Cfa, SensorKind};
 use hyprnux_camera_stack_sensor::settings::MinSize;
 use hyprnux_camera_stack_sensor::units::Lines;
@@ -646,7 +646,8 @@ fn recipe() -> Option<String> {
 
 /// Every file of `data/sensor-defaults/` is installed by the PKGBUILD (its
 /// `_data` names each one, and names no file that is not there), is a
-/// sensor's defaults for a sensor shipped with a description, is read as
+/// sensor's defaults for a sensor shipped with a description (or the
+/// generic `unmeasured.toml`, which sets `matrix` alone), is read as
 /// the sensor level with no note and at least one key, and is under the
 /// reader's bound (so that the camera reads it whole).
 #[test]
@@ -675,8 +676,9 @@ fn every_shipped_sensor_defaults_file_is_installed_and_reads_clean() {
         let name = file
             .strip_suffix(".toml")
             .unwrap_or_else(|| panic!("{file}: a sensor-defaults file ends in .toml"));
+        let generic = name == config::UNMEASURED_DEFAULTS;
         assert!(
-            SHIPPED_SENSORS.contains(&name),
+            generic || SHIPPED_SENSORS.contains(&name),
             "{file}: no sensor {name} ships"
         );
         let path = dir.join(file);
@@ -687,6 +689,13 @@ fn every_shipped_sensor_defaults_file_is_installed_and_reads_clean() {
         let layer = config::read_file(Source::Sensor, &path);
         assert_eq!(layer.notes, Vec::new(), "{file}");
         assert!(!layer.is_empty(), "{file}: no key");
+        if generic {
+            let set: Vec<Key> = Key::ALL
+                .into_iter()
+                .filter(|key| layer.get(*key).is_some())
+                .collect();
+            assert_eq!(set, [Key::Matrix], "{file}");
+        }
         // The camera finds it by the sensor's name.
         let by_name = config::read_sensor_defaults(&root.join("data"), name).unwrap();
         assert_eq!(by_name, layer, "{file}");
@@ -699,7 +708,7 @@ fn every_shipped_sensor_defaults_file_is_installed_and_reads_clean() {
         );
     }
     // No default for the sensors the shipped file already suits.
-    assert_eq!(files, ["ov02e10.toml"]);
+    assert_eq!(files, ["ov02e10.toml", "unmeasured.toml"]);
 }
 
 /// The top-level keys of a sensor file that hold values a source must

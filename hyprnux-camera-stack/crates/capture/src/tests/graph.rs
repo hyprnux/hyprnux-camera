@@ -1,7 +1,10 @@
 //! P1-P9: the graph walk and setup; P10-P13: sensors without a file, straight
 //! on a CSI2 or through an unknown entity; P14: the machine's
 //! recorded graph; P15: several colour sensors give one pick; P16: 10 bits
-//! before 8.
+//! before 8; P17: the OV08X40 with no bridge; P18-P19: a sensor the bridge
+//! file does not list passes with a note; P20: every refusal has a sentence;
+//! P21: the recorded graphs are served or refused as expected; P22: a 12-bit
+//! sensor.
 
 use hyprnux_camera_stack_sensor::description::BusCode;
 use hyprnux_camera_stack_sensor::units::Size;
@@ -9,13 +12,18 @@ use hyprnux_camera_stack_sensor::Catalog;
 use hyprnux_camera_stack_uapi::media::{LINK_TYPE_DATA, LINK_TYPE_MASK, MEDIA_VERSION_V2_INDEX};
 use hyprnux_camera_stack_uapi::subdev::{Route, MBUS_SGRBG10_1X10, ROUTE_ACTIVE};
 use hyprnux_camera_stack_uapi::video::{
-    FIELD_NONE, PIX_FMT_BAYER10, PIX_FMT_BAYER10P, PIX_FMT_SGRBG10, PIX_FMT_SGRBG10P,
+    FIELD_NONE, PIX_FMT_BAYER10, PIX_FMT_BAYER10P, PIX_FMT_BAYER12, PIX_FMT_SGRBG10,
+    PIX_FMT_SGRBG10P,
 };
 
 use super::{bridge_without_sensor, catalog, full, infrared_file, platform};
-use crate::fake::{BenchSensor, Event, FakeGraph, FakeKernel, Handle, Script, MEDIA_DEV};
-use crate::graph::{self, Field, GraphError, Listed, ListedWhy, Opened, Path, Want};
-use crate::kernel::{Errno, Kernel, Op, Topology};
+use crate::fake::{
+    check_recording, BenchSensor, Event, FakeGraph, FakeKernel, Handle, Script, Verdict, MEDIA_DEV,
+};
+use crate::graph::{
+    self, Field, GraphError, Listed, ListedWhy, Opened, Path, Place, Problem, Want,
+};
+use crate::kernel::{Errno, Kernel, KernelError, Op, Topology};
 use crate::trace::Trace;
 
 type Started = Result<(Path, Opened<FakeKernel>), GraphError>;
@@ -158,14 +166,7 @@ fn p2_sensors_and_bridges_without_a_fitting_file_are_never_opened() {
             infrared_file("ov08x40").as_bytes(),
         )
         .unwrap();
-    let mut refusing = catalog();
-    refusing
-        .load_bridge(
-            std::path::Path::new("intel-cvs.yaml"),
-            bridge_without_sensor().as_bytes(),
-        )
-        .unwrap();
-    let cases: [(&str, FakeGraph, Catalog, &str, &[&str]); 3] = [
+    let cases: [(&str, FakeGraph, Catalog, &str, &[&str]); 2] = [
         (
             "sensor with no file, its driver lists no code",
             no_file,
@@ -178,13 +179,6 @@ fn p2_sensors_and_bridges_without_a_fitting_file_are_never_opened() {
             FakeGraph::ipu6(),
             ov_infrared,
             PATH[0],
-            &[],
-        ),
-        (
-            "bridge allow lacks the sensor",
-            FakeGraph::ipu6(),
-            refusing,
-            "Intel CVS",
             &[],
         ),
     ];
@@ -987,4 +981,418 @@ fn p17_the_ov08x40_straight_on_the_receiver_has_no_bridge_and_its_file() {
     assert_eq!((f.width, f.height), (3856, 2176));
     gazed_untouched(&kernel);
     println!("P17: the OV08X40 with no bridge streams from its file");
+}
+
+/// A colour sensor no file names, behind the entity the shipped bridge
+/// file names: the bridge file lists the OV08X40 only, and holds nothing
+/// against another sensor, which passes with its own modes and a note.
+#[test]
+fn p18_an_unknown_sensor_behind_a_known_bridge_passes_with_a_note() {
+    let catalog = catalog();
+    let mut kernel = fake(
+        FakeGraph::ipu6_bench(&[bench("unknown-cvs")]),
+        Script::default(),
+    );
+    let run = start(&mut kernel, &catalog, full(), true);
+    let (path, started) = run.result.unwrap();
+    assert_eq!(
+        names(&path),
+        [
+            "xx2100 18-0036",
+            "Intel CVS",
+            "Intel IPU6 CSI2 4",
+            "Intel IPU6 ISYS Capture 32"
+        ]
+    );
+    assert_eq!(path.sensor_file, "xx2100");
+    assert!(path.probed.is_some());
+    assert_eq!(path.bridge.as_ref().unwrap().file, None);
+    assert_eq!(path.links.len(), 3);
+    let note = "Intel CVS: the bridge file intel-cvs does not list xx2100 18-0036; \
+                passed with the sensor's own modes";
+    assert!(path.notes.iter().any(|n| n == note), "{:?}", path.notes);
+    assert!(path
+        .notes
+        .iter()
+        .all(|n| !n.contains("no bridge file names")));
+    // Its own modes reach the receiver, the largest first.
+    let with = graph::with_probed(&catalog, &path);
+    let sizes: Vec<(u32, u32)> = path
+        .modes(&with)
+        .iter()
+        .map(|m| (m.size().w(), m.size().h()))
+        .collect();
+    assert_eq!(sizes, [(2000, 1500), (1000, 750)]);
+    assert_eq!(
+        path.full_mode(&with).map(|m| (m.size().w(), m.size().h())),
+        Some((2000, 1500))
+    );
+    let f = started.format;
+    assert_eq!(
+        (f.width, f.height, f.pixelformat, f.bytesperline),
+        (2000, 1500, PIX_FMT_BAYER10P[3], 2500)
+    );
+    check_trace(&kernel, &path, &run.trace);
+    gazed_untouched(&kernel);
+    println!("P18: unknown sensor behind the CVS: {:?}", path.notes);
+}
+
+/// A sensor with a file the bridge file does not list passes the same way;
+/// the OV08X40, which the shipped file lists, keeps the bridge's modes and
+/// raises no note.
+#[test]
+fn p19_a_sensor_file_the_bridge_does_not_list_passes_with_a_note() {
+    // Listed: the bridge's allow list decides the modes, no note.
+    let listed = catalog();
+    let mut kernel = fake(FakeGraph::ipu6(), Script::default());
+    let run = start(&mut kernel, &listed, full(), false);
+    let (path, _started) = run.result.unwrap();
+    assert_eq!(
+        path.bridge.as_ref().unwrap().file.as_deref(),
+        Some("intel-cvs")
+    );
+    assert!(path.notes.is_empty(), "{:?}", path.notes);
+    assert_eq!(path.modes(&listed).len(), 1);
+
+    // Not listed: all the file's modes, the note, and the same path.
+    let mut unlisted = catalog();
+    unlisted
+        .load_bridge(
+            std::path::Path::new("intel-cvs.yaml"),
+            bridge_without_sensor().as_bytes(),
+        )
+        .unwrap();
+    let mut kernel = fake(FakeGraph::ipu6(), Script::default());
+    let run = start(&mut kernel, &unlisted, full(), false);
+    let (path, started) = run.result.unwrap();
+    assert_eq!(names(&path), PATH);
+    assert_eq!(path.sensor_file, "ov08x40");
+    assert!(path.probed.is_none());
+    assert_eq!(path.bridge.as_ref().unwrap().file, None);
+    assert_eq!(
+        path.notes,
+        [
+            "Intel CVS: the bridge file intel-cvs does not list ov08x40 22-0036; \
+          passed with the sensor's own modes"
+        ]
+    );
+    let own = unlisted.sensor("ov08x40").unwrap().modes().len();
+    assert_eq!(path.modes(&unlisted).len(), own);
+    assert_eq!(started.format.width, 3856);
+    check_trace(&kernel, &path, &run.trace);
+    println!(
+        "P19: sensor file not listed by the bridge: {:?}",
+        path.notes
+    );
+}
+
+/// Every refusal of the walk and every reason to leave a sensor alone is
+/// one plain line that carries the technical text unchanged.
+#[test]
+fn p20_every_refusal_and_listing_has_a_sentence() {
+    let place = || Place {
+        entity: "Intel CVS".into(),
+        pad: Some(1),
+    };
+    // A new problem has to be placed here: no wildcard.
+    let problems = [
+        Problem::NoDataLink,
+        Problem::TwoDataLinks,
+        Problem::LinkDisabled,
+        Problem::NotSource,
+        Problem::NotSink,
+        Problem::NotCsi2,
+        Problem::NoCaptureLink,
+        Problem::NoInterface,
+        Problem::NoBridgeFile,
+        Problem::NotCapture,
+        Problem::BusCode,
+        Problem::TooManyRoutes,
+        Problem::NotEnabledAfter,
+    ];
+    for problem in problems {
+        match problem {
+            Problem::NoDataLink
+            | Problem::TwoDataLinks
+            | Problem::LinkDisabled
+            | Problem::NotSource
+            | Problem::NotSink
+            | Problem::NotCsi2
+            | Problem::NoCaptureLink
+            | Problem::NoInterface
+            | Problem::NoBridgeFile
+            | Problem::NotCapture
+            | Problem::BusCode
+            | Problem::TooManyRoutes
+            | Problem::NotEnabledAfter => {}
+        }
+    }
+    let mut errors = vec![
+        GraphError::Kernel(KernelError::new(Op::Topology, Errno::NOTTY)),
+        GraphError::Busy,
+        GraphError::MediaVersion { found: 0x3_0000 },
+        GraphError::NoSensor {
+            seen: "xx0100 6-0010 (monochrome codes only)".into(),
+        },
+        GraphError::Size {
+            sensor: "xx2100".into(),
+            bridge: "intel-cvs".into(),
+            w: 3856,
+            h: 2176,
+        },
+        GraphError::Format {
+            place: place(),
+            field: Field::Width,
+            want: 3856,
+            got: 1928,
+        },
+        GraphError::Changed {
+            before: 1,
+            after: 2,
+        },
+    ];
+    errors.extend(problems.map(|problem| GraphError::Entity {
+        place: place(),
+        problem,
+    }));
+    for error in &errors {
+        let line = error.sentence();
+        assert!(!line.is_empty() && !line.contains('\n'), "{error}");
+        assert!(line.contains(&error.to_string()), "{line}");
+        assert!(line.len() > error.to_string().len() + 20, "{line}");
+        if let GraphError::Entity { place, .. } | GraphError::Format { place, .. } = error {
+            assert!(line.contains(&place.entity), "{line}");
+        }
+    }
+    // The gestures that exist: the other program, the kernel, the graph.
+    let busy = GraphError::Busy.sentence();
+    assert!(busy.contains("Another program"), "{busy}");
+    let old = GraphError::MediaVersion { found: 0x3_0000 }.sentence();
+    assert!(old.contains("newer kernel"), "{old}");
+    let unknown = GraphError::Entity {
+        place: place(),
+        problem: Problem::NotCsi2,
+    }
+    .sentence();
+    assert!(unknown.contains("media-ctl -p"), "{unknown}");
+
+    let why = [
+        ListedWhy::NoFile,
+        ListedWhy::Infrared,
+        ListedWhy::Gazed,
+        ListedWhy::Mono,
+        ListedWhy::NoDescription,
+        ListedWhy::NotChosen,
+    ];
+    for why in why {
+        match why {
+            ListedWhy::NoFile
+            | ListedWhy::Infrared
+            | ListedWhy::Gazed
+            | ListedWhy::Mono
+            | ListedWhy::NoDescription
+            | ListedWhy::NotChosen => {}
+        }
+        let line = why.sentence();
+        assert!(!line.is_empty() && !line.contains('\n'), "{why}");
+        assert!(line.contains(&why.to_string()), "{line}");
+        let listed = Listed {
+            entity: "hm1092 17-0024".into(),
+            why,
+        };
+        let line = listed.sentence();
+        assert!(line.starts_with("hm1092 17-0024: "), "{line}");
+        assert!(line.contains(&why.to_string()), "{line}");
+    }
+    println!(
+        "P20: {} refusals and 6 listings have a sentence",
+        errors.len()
+    );
+}
+
+/// A sensor that gives 12-bit codes only: packed lines have no 12-bit
+/// capture format and are refused at the sensor, 16-bit containers start,
+/// as the daemon's retry does.
+#[test]
+fn p22_a_12_bit_sensor_is_refused_packed_and_started_unpacked() {
+    let catalog = catalog();
+    let mut kernel = fake(
+        FakeGraph::ipu6_bench(&[bench("unknown12")]),
+        Script::default(),
+    );
+    let run = start(&mut kernel, &catalog, full(), true);
+    let error = run.result.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            GraphError::Entity { place, problem: Problem::BusCode }
+                if place.entity == "xx1200 8-0010"
+        ),
+        "{error}"
+    );
+    assert!(error.sentence().contains("xx1200 8-0010"));
+    assert_eq!(graph::pixel_format(BusCode::Srggb12, true), None);
+
+    // The retry: a fresh kernel, as one whole start is traced.
+    let mut kernel = fake(
+        FakeGraph::ipu6_bench(&[bench("unknown12")]),
+        Script::default(),
+    );
+    let run = start(&mut kernel, &catalog, full(), false);
+    let (path, started) = run.result.unwrap();
+    assert_eq!(
+        names(&path),
+        [
+            "xx1200 8-0010",
+            "",
+            "Intel IPU6 CSI2 0",
+            "Intel IPU6 ISYS Capture 0"
+        ]
+    );
+    let probed = path.probed.as_ref().unwrap();
+    assert!(probed
+        .description
+        .modes()
+        .iter()
+        .all(|m| m.bus_code() == BusCode::Srggb12));
+    let f = started.format;
+    assert_eq!(
+        (f.width, f.height, f.pixelformat, f.bytesperline),
+        (2000, 1500, PIX_FMT_BAYER12[3], 4032)
+    );
+    assert_eq!(
+        graph::pixel_format(BusCode::Srggb12, false),
+        Some(PIX_FMT_BAYER12[3])
+    );
+    check_trace(&kernel, &path, &run.trace);
+    println!(
+        "P22: 12 bits: packed refused, then {}x{} {:#x}",
+        f.width, f.height, f.pixelformat
+    );
+}
+
+/// The recorded graphs of `tests/data` and what the stack makes of each: a
+/// file with no line in `expected.txt` fails the test and prints its
+/// verdict. The refused cases are built here from the recording of
+/// 2026-11-19, never kept as files that would pass for real recordings.
+#[test]
+fn p21_the_recorded_graphs_are_served_or_refused_as_expected() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let catalog = catalog();
+    let expected = std::fs::read_to_string(dir.join("expected.txt")).unwrap();
+    let lines: Vec<(&str, &str)> = expected
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| l.split_once(": ").unwrap())
+        .collect();
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("media-ctl-") && n.ends_with(".txt"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no recorded graph in {dir:?}");
+    for file in &files {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        let verdict = check_recording(&text, &catalog).to_string();
+        let want = lines
+            .iter()
+            .find(|(name, _)| *name == file.as_str())
+            .map(|l| l.1);
+        assert_eq!(
+            want,
+            Some(verdict.as_str()),
+            "{file}: add the line below to expected.txt, or fix the stack:\n{file}: {verdict}"
+        );
+        println!("P21: {file}: {verdict}");
+    }
+    for (name, _) in &lines {
+        assert!(
+            files.iter().any(|f| f.as_str() == *name),
+            "{name}: no such file"
+        );
+    }
+
+    // The variants, from the recording of 2026-11-19.
+    let text = include_str!("../../tests/data/media-ctl-2026-11-19.txt");
+    let served = "served ov08x40 3856x2176 ov08x40 18-0036 > Intel CVS > Intel IPU6 CSI2 4 > \
+                  Intel IPU6 ISYS Capture 32";
+    assert_eq!(check_recording(text, &catalog).to_string(), served);
+
+    // Several prints end to end, comments ignored, the IPU6 one is read.
+    let other = "Media controller API version 7.3.4\n\nMedia device information\n\
+                 ------------------------\ndriver          uvcvideo\nmodel           \
+                 Integrated Camera\n\nDevice topology\n- entity 1: Integrated Camera (1 pad, \
+                 0 links)\n            type Node subtype V4L flags 0\n            device node \
+                 name /dev/video0\n\tpad0: SINK\n\n";
+    for joined in [
+        format!("# recorded on a laptop\n{other}\n{text}"),
+        format!("{text}\n# the webcam\n{other}"),
+    ] {
+        assert_eq!(check_recording(&joined, &catalog).to_string(), served);
+    }
+
+    // Another driver: refused with its name; no device at all: refused.
+    let ipu7 = text.replacen("intel-ipu6", "intel-ipu7", 1);
+    let verdict = check_recording(&ipu7, &catalog).to_string();
+    assert!(verdict.starts_with("refused: "), "{verdict}");
+    assert!(verdict.contains("intel-ipu7"), "{verdict}");
+    let verdict = check_recording(other, &catalog).to_string();
+    assert!(verdict.contains("drivers seen: uvcvideo"), "{verdict}");
+    let verdict = check_recording("# nothing\n", &catalog).to_string();
+    assert!(verdict.contains("drivers seen: none"), "{verdict}");
+    println!("P21: ipu7: {}", check_recording(&ipu7, &catalog));
+
+    // A link cut between the sensor and the CVS.
+    let cut = text.replacen(
+        "-> \"Intel CVS\":0 [ENABLED,IMMUTABLE]",
+        "-> \"Intel CVS\":0 []",
+        1,
+    );
+    assert_ne!(cut, text);
+    let verdict = check_recording(&cut, &catalog).to_string();
+    assert!(verdict.starts_with("refused: "), "{verdict}");
+    assert!(verdict.contains("switched off"), "{verdict}");
+    assert!(verdict.contains("the data link is disabled"), "{verdict}");
+    println!("P21: link cut: {verdict}");
+
+    // No colour sensor in it.
+    let (head, _) = text.split_once("- entity 374: ov08x40 18-0036").unwrap();
+    let verdict = check_recording(head, &catalog).to_string();
+    assert!(verdict.starts_with("refused: "), "{verdict}");
+    assert!(verdict.contains("No colour camera"), "{verdict}");
+    println!("P21: no sensor: {verdict}");
+
+    // An unknown sensor behind the CVS: with the format its pad shows it is
+    // served and the verdict says what was assumed; with none it is refused.
+    let renamed = text.replace("ov08x40 18-0036", "xx2100 18-0036");
+    let verdict = check_recording(&renamed, &catalog);
+    let line = verdict.to_string();
+    assert!(
+        line.starts_with(
+            "served xx2100 3856x2176 xx2100 18-0036 > Intel CVS > Intel IPU6 CSI2 4 > \
+             Intel IPU6 ISYS Capture 32 (assumed: "
+        ),
+        "{line}"
+    );
+    assert!(
+        line.contains("Intel CVS passes the sensor's own modes"),
+        "{line}"
+    );
+    assert!(matches!(verdict, Verdict::Served { .. }));
+    println!("P21: unknown behind the CVS: {line}");
+    let (head, tail) = renamed.split_once("- entity 374:").unwrap();
+    let blind = format!(
+        "{head}- entity 374:{}",
+        tail.replace("fmt:SGRBG10_1X10/3856x2176", "fmt:none")
+    );
+    let verdict = check_recording(&blind, &catalog).to_string();
+    assert!(verdict.starts_with("refused: "), "{verdict}");
+    assert!(verdict.contains("xx2100 18-0036"), "{verdict}");
+    assert!(
+        verdict.contains("says nothing about the format"),
+        "{verdict}"
+    );
+    println!("P21: unknown, no format: {verdict}");
 }

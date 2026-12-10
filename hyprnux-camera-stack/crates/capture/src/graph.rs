@@ -10,8 +10,9 @@
 //! sensors all have files makes exactly the calls it made before.
 //!
 //! The sensor's path: straight to an IPU6 CSI2, or through one entity. An
-//! entity a bridge file names lets through what its file allows; any other
-//! passes the sensor's own modes, with a note.
+//! entity a bridge file names lets through what its file allows for a
+//! sensor the file lists; any other (no file, or a file that does not list
+//! the sensor) passes the sensor's own modes, with a note.
 //!
 //! Entities are found by name, never by number, and ids are never kept
 //! across starts (D10). This module depends only on the kernel seam and the
@@ -110,8 +111,8 @@ impl std::fmt::Display for ListedWhy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bridge {
     pub node: Node,
-    /// Its bridge file (`intel-cvs`); `None`: no file names the entity,
-    /// which passes the sensor's own modes.
+    /// Its bridge file (`intel-cvs`); `None`: no file names the entity, or
+    /// the file does not list the sensor, and the sensor's own modes pass.
     pub file: Option<String>,
     pub sink: u32,
     pub source: u32,
@@ -156,14 +157,14 @@ impl Path {
     }
 
     /// The sensor's modes that reach the CSI2: through the bridge file when
-    /// one names the entity between them, else all of them.
+    /// one names the entity between them and lists the sensor, else all of
+    /// them.
     pub fn modes<'a>(&'a self, catalog: &'a Catalog) -> Vec<&'a Mode> {
         let file = self.bridge.as_ref().and_then(|b| b.file.as_deref());
         match (&self.probed, file) {
-            (Some(probed), None) => probed.description.modes().iter().collect(),
-            // A probed sensor behind a known bridge: the file's allow list
-            // names sensors by their files' names, so none of a probed one.
-            (Some(_), Some(_)) => Vec::new(),
+            // A probed sensor has no name in a bridge file's allow list: its
+            // own modes pass, and a bridge file is never held against it.
+            (Some(probed), _) => probed.description.modes().iter().collect(),
             (None, file) => catalog.modes_of(&self.sensor_file, file).collect(),
         }
     }
@@ -208,8 +209,6 @@ pub enum Problem {
     NoInterface,
     #[error("no bridge file names this entity")]
     NoBridgeFile,
-    #[error("the bridge file does not allow the sensor")]
-    BridgeRefusesSensor,
     #[error("the node does not stream video capture")]
     NotCapture,
     #[error("the mode's bus code has no capture format")]
@@ -303,9 +302,138 @@ fn refuse(entity: &str, pad: Option<u32>, problem: Problem) -> GraphError {
     }
 }
 
+impl GraphError {
+    /// The refusal as one plain sentence for the person at the computer: what
+    /// the stack found, the gesture that may help when there is one, and the
+    /// refusal's own text ([`Display`](std::fmt::Display)) in parentheses,
+    /// unchanged, for whoever reads the journal.
+    pub fn sentence(&self) -> String {
+        let what = match self {
+            GraphError::Kernel(_) => "The kernel refused a request while the camera was being \
+                 set up; close the applications that use the camera and open it again"
+                .to_owned(),
+            GraphError::Busy => "Another program is setting up the camera at this moment; \
+                 wait a few seconds and open the camera again"
+                .to_owned(),
+            GraphError::MediaVersion { .. } => "The kernel is too old to describe how the \
+                 camera is connected; a newer kernel is needed"
+                .to_owned(),
+            GraphError::NoSensor { .. } => format!(
+                "No colour camera is listed by the kernel; the camera may be off in the \
+                 firmware settings or its driver may not be loaded{SEND_GRAPH}"
+            ),
+            GraphError::Entity { place, problem } => problem_sentence(&place.entity, *problem),
+            GraphError::Size { w, h, .. } => format!(
+                "The camera has no picture size of {w}x{h} that its connection to the \
+                 receiver lets through{SEND_GRAPH}"
+            ),
+            GraphError::Format { place, .. } => format!(
+                "{} did not keep the picture format that was set; a firmware or driver \
+                 update may be needed",
+                place.entity
+            ),
+            GraphError::Changed { .. } => "The camera's connections changed while it was \
+                 starting; open the camera again"
+                .to_owned(),
+        };
+        format!("{what} ({self})")
+    }
+}
+
+/// The gesture that helps when a part of the camera path is not known.
+pub(crate) const SEND_GRAPH: &str =
+    ". Sending the recorded graph of this camera (`media-ctl -p`) to the \
+                          project lets the part be added";
+
+impl ListedWhy {
+    /// Why the sensor is left alone, as one plain sentence followed by the
+    /// reason's own text ([`Display`](std::fmt::Display)) in parentheses.
+    pub fn sentence(&self) -> String {
+        let what = match self {
+            ListedWhy::NoFile => {
+                "A sensor with no file of its own is left alone: another one, which has a file, \
+                 was chosen"
+                    .to_owned()
+            }
+            ListedWhy::Infrared => {
+                "This is an infrared camera, which this stack does not serve".to_owned()
+            }
+            ListedWhy::Gazed => {
+                "This is the infrared camera another program uses, so it is never opened".to_owned()
+            }
+            ListedWhy::Mono => "This sensor offers monochrome pixels only, so it is an infrared \
+                 or black-and-white camera, not the colour one"
+                .to_owned(),
+            ListedWhy::NoDescription => format!(
+                "The sensor's driver did not answer enough to describe it, so it is left \
+                 alone{SEND_GRAPH}"
+            ),
+            ListedWhy::NotChosen => "Another colour sensor was chosen over this one".to_owned(),
+        };
+        format!("{what} ({self})")
+    }
+}
+
+impl Listed {
+    /// The sensor and why it is left alone, as one sentence
+    /// ([`ListedWhy::sentence`]).
+    pub fn sentence(&self) -> String {
+        format!("{}: {}", self.entity, self.why.sentence())
+    }
+}
+
+/// The sentence of a refusal on one entity, without the refusal's own text.
+fn problem_sentence(entity: &str, problem: Problem) -> String {
+    match problem {
+        Problem::NoDataLink => format!(
+            "{entity} is not connected on to the receiver; the camera's driver may not be \
+             loaded, or a privacy switch may have cut it off"
+        ),
+        Problem::TwoDataLinks => format!(
+            "{entity} has two connections on and the stack cannot tell which one carries \
+             the image"
+        ),
+        Problem::LinkDisabled => format!(
+            "The connection from {entity} is switched off; a privacy switch or the \
+             firmware may have turned it off"
+        ),
+        Problem::NotSource | Problem::NotSink => {
+            format!("The connection from {entity} is wired in a way this stack does not read")
+        }
+        Problem::NotCsi2 => format!(
+            "{entity} is not a camera receiver this stack knows, so this computer's camera \
+             path is not one it can serve yet{SEND_GRAPH}"
+        ),
+        Problem::NoCaptureLink => {
+            format!("{entity} has no video output of the platform to deliver images to")
+        }
+        Problem::NoInterface => format!(
+            "{entity} has no device file; the driver may still be loading, so open the \
+             camera again in a moment"
+        ),
+        Problem::NoBridgeFile => format!(
+            "The part between the camera and the receiver ({entity}) is not one this stack \
+             knows{SEND_GRAPH}"
+        ),
+        Problem::NotCapture => format!("{entity} is not a video capture device"),
+        Problem::BusCode => format!(
+            "{entity} sends its pixels in a form the receiver cannot capture (a monochrome \
+             sensor, or a depth this stack does not take){SEND_GRAPH}"
+        ),
+        Problem::TooManyRoutes => format!(
+            "{entity} reports more routes than this stack reads, so it does not serve this \
+             camera"
+        ),
+        Problem::NotEnabledAfter => format!(
+            "The connection through {entity} did not stay on once it was switched on; \
+             another program may have switched it off"
+        ),
+    }
+}
+
 /// The sensor file name in a sensor entity name `<name> <bus>-<4 hex>`
 /// (the I2C bus is assigned at runtime and never used as identity, F3).
-fn sensor_file_name(entity: &str) -> Option<&str> {
+pub(crate) fn sensor_file_name(entity: &str) -> Option<&str> {
     let (name, place) = entity.rsplit_once(' ')?;
     let (bus, address) = place.split_once('-')?;
     let bus_ok = !bus.is_empty() && bus.bytes().all(|b| b.is_ascii_digit());
@@ -318,7 +446,7 @@ fn sensor_file_name(entity: &str) -> Option<&str> {
 
 /// The driver's part of a sensor entity name: the file name it would have,
 /// else the first word.
-fn driver_name(entity: &str) -> &str {
+pub(crate) fn driver_name(entity: &str) -> &str {
     sensor_file_name(entity)
         .or_else(|| entity.split_whitespace().next())
         .unwrap_or(entity)
@@ -978,10 +1106,20 @@ pub fn find<K: Kernel>(
                         .modes_through(&chosen.file, file.name().as_str())
                         .next()
                         .is_some();
-                if !allows {
-                    return Err(refuse(&entity.name, None, Problem::BridgeRefusesSensor));
+                if allows {
+                    Some(file.name().as_str().to_owned())
+                } else {
+                    // A bridge file that does not list the sensor holds
+                    // nothing against it: the receiver and the sensor's
+                    // own answers decide, as for an entity no file names.
+                    notes.push(format!(
+                        "{}: the bridge file {} does not list {}; passed with the sensor's own modes",
+                        entity.name,
+                        file.name().as_str(),
+                        sensor.name
+                    ));
+                    None
                 }
-                Some(file.name().as_str().to_owned())
             }
             None => {
                 notes.push(format!(
@@ -1224,8 +1362,10 @@ pub fn configure_locked<K: Kernel>(
     }
     let code = BusCode::from_mbus(want.code)
         .ok_or_else(|| refuse(&path.sensor.name, None, Problem::BusCode))?;
+    // The refusal names the sensor, as its sentence does: the sensor is what
+    // sends a depth the capture has no format for.
     let pixelformat = pixel_format(code, packed)
-        .ok_or_else(|| refuse(&path.capture.name, None, Problem::BusCode))?;
+        .ok_or_else(|| refuse(&path.sensor.name, None, Problem::BusCode))?;
 
     let streams = kernel.subdev_caps(&csi2)?.capabilities & SUBDEV_CAP_STREAMS != 0;
     if streams {

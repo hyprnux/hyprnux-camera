@@ -42,6 +42,9 @@ hyprnux-camera-stack-sensor = { path = "../sensor" }
 hyprnux-camera-stack-route = { path = "../route" }
 # `isp-render --daemon-path`: the relay's NV12 layout the choice is made against.
 hyprnux-camera-stack-proto = { path = "../proto" }
+# `graph-check`: the daemon's graph walk and start on the fake kernel, to say what
+# the stack makes of a recorded `media-ctl -p`.
+hyprnux-camera-stack-capture = { path = "../capture", features = ["fake"] }
 # Errors at the application boundary, with context.
 anyhow = "1"
 # `settings provider`: edits config.toml keeping every other byte (the

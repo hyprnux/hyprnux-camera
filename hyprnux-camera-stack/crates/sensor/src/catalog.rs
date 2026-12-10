@@ -83,6 +83,11 @@ impl Catalog {
         Ok(&self.platforms[at])
     }
 
+    /// The platform description named `name` (`ipu6`).
+    pub fn platform(&self, name: &str) -> Option<&PlatformDescription> {
+        self.platforms.iter().find(|p| p.name().as_str() == name)
+    }
+
     /// Forgets a platform whose file was deleted.
     pub fn remove_platform(&mut self, name: &str) {
         self.platforms.retain(|p| p.name().as_str() != name);
@@ -127,8 +132,10 @@ impl Catalog {
     }
 
     /// The modes of `sensor` that reach the receiver: through `bridge` when
-    /// a known bridge sits between them, else all of them (the sensor on
-    /// the receiver straight, or behind an entity that passes its modes).
+    /// a known bridge that lists the sensor sits between them, else all of
+    /// them (the sensor on the receiver straight, or behind an entity that
+    /// passes its modes: no file names it, or its file does not list the
+    /// sensor).
     pub fn modes_of<'a>(
         &'a self,
         sensor: &str,

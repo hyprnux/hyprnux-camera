@@ -42,8 +42,9 @@
 //! The ranges are [`crate::calib`]'s: coefficients −8..8, rows summing to
 //! 1 within [`crate::calib::ROW_SUM_TOLERANCE`], ratios 0.05..20, shading
 //! gains 1..4, temperatures 1429..10000 K (100..700 mired); a black level
-//! is at most a quarter of the code range; the noise and quad ranges are
-//! the sensor file's.
+//! is at most a quarter of the code range; `noise-k` is 1e-7..1e10 and
+//! `noise-read` 0.01..1e10 (a probed sensor's guess can be anywhere in them,
+//! `probe::NOISE_K_MIN`), the quad ranges the sensor file's.
 //!
 //! The rules are `config.toml`'s ([`crate::config`]): a mistake never stops
 //! the camera, each gives a [`Note`]. A file that is not TOML gives no key
@@ -69,6 +70,7 @@ use crate::calib::{
     LSC_NODES, LSC_NODES_X, LSC_NODES_Y,
 };
 use crate::description::SensorDescription;
+use crate::probe::{NOISE_K_MAX, NOISE_K_MIN, NOISE_READ_MAX};
 use crate::units::Name;
 
 /// The levels' folder for these files, under each level's camera folder.
@@ -87,6 +89,17 @@ pub const FALLBACK_KELVIN: u32 = 5000;
 /// The temperatures a key may name: 100..700 mired.
 pub const KELVIN_MIN: u32 = 1429;
 pub const KELVIN_MAX: u32 = 10_000;
+
+/// The range of `noise-k`, DN per electron: a decade beyond each end of what
+/// the noise a probed sensor is given can be ([`NOISE_K_MIN`] and
+/// [`NOISE_K_MAX`]), because a sensor's gain range makes its K anything from
+/// well under 1 to hundreds of thousands (the OV08X40's own, 2.93, is one
+/// point of it). Not the OV08X40's 2.1..6.4.
+const NOISE_K_RANGE: (f64, f64) = (NOISE_K_MIN / 10.0, NOISE_K_MAX * 10.0);
+/// The range of `noise-read`, DN²: the floor of a measured read noise, and a
+/// decade over [`NOISE_READ_MAX`] (its own floor is 1, the part of the read
+/// noise after the gain).
+const NOISE_READ_RANGE: (f64, f64) = (0.01, NOISE_READ_MAX * 10.0);
 
 /// `<sensor>.toml`.
 pub fn file_name(sensor: &str) -> String {
@@ -389,8 +402,11 @@ fn read_key(layer: &mut TuningLayer, name: &str, value: &DeValue<'_>, line: usiz
         "shading-centre" => numbers::<2>(value, -1.0, 1.0).map(|v| layer.shading.centre = Some(v)),
         "shading-strength" => ranged(value, 0.0, 1.0).map(|v| layer.shading.strength = Some(v)),
         "black-level" => wholes::<4>(value, 0, 16_383).map(|v| layer.image.black = Some(v)),
-        "noise-k" => ranged(value, 2.1, 6.4).map(|v| layer.image.noise_k = Some(v)),
-        "noise-read" => ranged(value, 0.01, 10_000.0).map(|v| layer.image.noise_read = Some(v)),
+        "noise-k" => {
+            ranged(value, NOISE_K_RANGE.0, NOISE_K_RANGE.1).map(|v| layer.image.noise_k = Some(v))
+        }
+        "noise-read" => ranged(value, NOISE_READ_RANGE.0, NOISE_READ_RANGE.1)
+            .map(|v| layer.image.noise_read = Some(v)),
         "noise-at-analogue" => {
             whole_in(value, 1, 65_535).map(|v| layer.image.noise_analogue = Some(v))
         }

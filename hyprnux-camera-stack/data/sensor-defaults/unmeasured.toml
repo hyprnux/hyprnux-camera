@@ -1,0 +1,11 @@
+# Starting values for a camera whose sensor the stack has not been measured on
+# (it is not in measured-sensors.toml) and that has no file of its own in this
+# folder. Read after config.toml of this package and before the computer's
+# config.toml: your own files still win over it.
+# A sensor with its own file here (ov02e10.toml) or one that has been measured
+# never reads this one.
+# Nothing here was fitted to a camera: it is a start, so that a sensor the
+# project has not seen on the bench still has colour.
+# matrix = 1 gives the generic colour matrix at the shipped strength to a
+# sensor whose file holds none.
+matrix = 1

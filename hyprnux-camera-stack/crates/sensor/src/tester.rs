@@ -81,7 +81,7 @@ pub fn starting_file(
         source(
             origin,
             "noise: DN per e-, read DN², at these codes",
-            "the OV08X40's noise model"
+            "a generic small sensor's noise at its gain range, not measured"
         )
     );
     let _ = writeln!(out, "noise-k = {}", noise.k_dn_per_e());
@@ -195,7 +195,7 @@ mod tests {
             "gain-unity-code = 16",
             "# [assumption] two frames.",
             "delay-exposure = 2",
-            "# [assumption] the OV08X40's noise model.",
+            "# [assumption] a generic small sensor's noise at its gain range, not measured.",
             "# [assumption] neutral colour: no matrix, grey-world white balance,",
         ] {
             assert!(text.lines().any(|l| l == line), "{line:?} in\n{text}");
@@ -204,5 +204,60 @@ mod tests {
         // The whole file fits the user's level.
         assert!(text.len() <= USER_MAX_BYTES, "{} bytes", text.len());
         changes_nothing(&text, &probed.text, &probed.description);
+    }
+
+    /// The noise a probed sensor is given is read back whole at the two
+    /// ends of the gain codes the probe accepts and with no gain control at
+    /// all: the ranges of `noise-k` and `noise-read` hold what it writes.
+    #[test]
+    fn a_probed_sensor_s_noise_is_inside_the_ranges_at_the_ends_of_the_gains() {
+        let range = |min, max, default| Range {
+            min,
+            max,
+            step: 1,
+            default,
+        };
+        let mode = DriverMode {
+            code: crate::description::BusCode::Sbggr10,
+            width: 2000,
+            height: 1500,
+            active: None,
+            pixel_rate: Some(160_000_000),
+            hblank: Some(range(200, 200, 200)),
+            vblank: Some(range(60, 31_267, 100)),
+            exposure: Some(range(4, 1592, 1000)),
+        };
+        let ends = [
+            // The smallest gains: the least K (the floor catches it).
+            (Some(range(1, 2, 1)), Some(range(1, 2, 1))),
+            // A total gain of 3, the least a sensor can reach in practice.
+            (Some(range(1, 3, 1)), None),
+            // The largest codes, the digital gain held at its top.
+            (Some(range(1, 16_383, 1)), Some(range(1, 16_383, 16_383))),
+            // No gain control at all.
+            (None, None),
+        ];
+        for (analogue, digital) in ends {
+            let facts = DriverFacts {
+                name: "xx2000".into(),
+                modes: vec![mode.clone()],
+                analogue,
+                digital,
+                flipped: false,
+            };
+            let probed = describe(&facts).unwrap();
+            let text = starting_file(&probed.description, Origin::Driver, None);
+            let noise = probed.description.noise();
+            assert!(noise.k_dn_per_e() >= crate::probe::NOISE_K_MIN);
+            assert!(noise.k_dn_per_e() <= crate::probe::NOISE_K_MAX);
+            assert!(noise.read_dn2() >= crate::probe::NOISE_READ_MIN);
+            assert!(noise.read_dn2() <= crate::probe::NOISE_READ_MAX);
+            changes_nothing(&text, &probed.text, &probed.description);
+            println!(
+                "noise at the ends: K {} read {}",
+                noise.k_dn_per_e(),
+                noise.read_dn2()
+            );
+        }
     }
 }

@@ -13,7 +13,11 @@
 //!   content ([`Settings`]). `settings.yaml` is no longer read. Between the
 //!   shipped and the machine levels sits the sensor level:
 //!   `<data>/sensor-defaults/<sensor>.toml` for the sensor served, read
-//!   with the shipped level (no watch of its own) and the same notes.
+//!   with the shipped level (no watch of its own) and the same notes. A
+//!   sensor with no such file that the stack has not been measured on reads
+//!   `<data>/sensor-defaults/unmeasured.toml` there instead (the compiled-in
+//!   copy when there is no data folder), and the journal says so once
+//!   ([`config::sensor_level_path`]).
 //! - Calibration: `<sensor>.<module>.calib.yaml` in `<config>/calibration/`,
 //!   else in `<data>/calibration/` (the override directory replaces the
 //!   package's whole); none, or more than one for the sensor in the
@@ -147,8 +151,11 @@ pub fn watched_folders(data: Option<&Path>, config_dir: &Path) -> Vec<(PathBuf, 
 pub struct Settings {
     shipped: Option<Layer>,
     /// The last read of `<data>/sensor-defaults/<sensor>.toml` for the
-    /// sensor last read (the layer's path says which).
+    /// sensor last read (the layer's path says which): the generic file's
+    /// when the sensor has none and is not measured.
     sensor_defaults: Option<Layer>,
+    /// The sensor the journal said the generic defaults are in force for.
+    generic_said: Option<String>,
     machine: Option<Layer>,
     /// The last good read of each preset file, by path.
     presets: HashMap<PathBuf, Preset>,
@@ -210,9 +217,10 @@ impl Settings {
         // The sensor's defaults sit in the shipped folder, just above the
         // shipped file. They are read again with the shipped level (no
         // watch of their own), and at once for a sensor other than the one
-        // last read: the camera served may change between two rereads.
-        let sensor_path =
-            data.and_then(|dir| config::sensor_defaults_path(dir, sensor.name().as_str()));
+        // last read: the camera served may change between two rereads. A
+        // sensor with no file that is not measured reads the generic file.
+        let sensor_name = sensor.name().as_str();
+        let sensor_path = data.and_then(|dir| config::sensor_level_path(dir, sensor_name));
         match sensor_path {
             Some(path) => {
                 if self
@@ -225,8 +233,15 @@ impl Settings {
                 let again = reread.shipped || self.sensor_defaults.is_none();
                 layers.push(read(&mut self.sensor_defaults, Source::Sensor, path, again));
             }
-            None => self.sensor_defaults = None,
+            None => {
+                self.sensor_defaults = None;
+                // No shipped folder: the compiled-in copy of the generic file.
+                if data.is_none() {
+                    layers.extend(config::built_in_sensor_level(sensor_name));
+                }
+            }
         }
+        self.say_generic(&layers, sensor_name);
         layers.push(read(
             &mut self.machine,
             Source::Machine,
@@ -248,6 +263,27 @@ impl Settings {
         }
         note!("settings: {}", summary(&effective));
         (effective, ignored)
+    }
+
+    /// Says once, for `sensor`, that the generic starting values are in
+    /// force when the sensor level in `layers` is the generic file's; says
+    /// it again after a read where they were not.
+    fn say_generic(&mut self, layers: &[Layer], sensor: &str) {
+        let generic = layers
+            .iter()
+            .find(|layer| config::is_unmeasured_level(layer))
+            .filter(|layer| !layer.is_empty());
+        let Some(layer) = generic else {
+            self.generic_said = None;
+            return;
+        };
+        if self.generic_said.as_deref() != Some(sensor) {
+            note!(
+                "{sensor}: not measured, generic starting values in force ({})",
+                keys_of(layer)
+            );
+            self.generic_said = Some(sensor.to_owned());
+        }
     }
 
     /// The preset `layers` pick, as read: the user's own when the relay
@@ -288,6 +324,16 @@ pub fn matrix_strength(effective: &Effective) -> MatrixStrength {
         Value::Matrix(matrix) => MatrixStrength::new(matrix.get()).unwrap_or(MatrixStrength::NONE),
         _ => MatrixStrength::NONE,
     }
+}
+
+/// The keys `layer` sets, each as `key = value`, in the order of
+/// [`Key::ALL`]: what a journal line says of a level.
+fn keys_of(layer: &Layer) -> String {
+    let set: Vec<String> = Key::ALL
+        .into_iter()
+        .filter_map(|key| Some(format!("{} = {}", key.name(), layer.get(key)?)))
+        .collect();
+    set.join(", ")
 }
 
 /// The keys that are not built in, with their level: one journal line.
@@ -1162,6 +1208,78 @@ mod tests {
             Reread::ALL,
         );
         assert!(none.settings.temporal);
+    }
+
+    #[test]
+    fn an_unmeasured_sensor_reads_the_unmeasured_defaults_a_measured_one_does_not() {
+        let (data, config) = (fresh("files-unm-data"), fresh("files-unm-config"));
+        // The OV08X40 is in the measured list the daemon carries, the
+        // OV02E10 is not.
+        let (measured, unmeasured) = (sensor(), other_sensor());
+        put(&data, "sensor-defaults/unmeasured.toml", "matrix = 1\n");
+        let start = |settings: &mut Settings, sensor: &SensorDescription, folder: Option<&Path>| {
+            read(
+                settings,
+                (folder, &config),
+                (sensor, &sensor.modes()[0]),
+                None,
+                Reread::ALL,
+            )
+        };
+        let mut settings = Settings::default();
+        let generic = start(&mut settings, &unmeasured, Some(&data));
+        assert_eq!(generic.effective.source(Key::Matrix), Source::Sensor);
+        assert_eq!(matrix_strength(&generic.effective), MatrixStrength::FULL);
+        let line = summary(&generic.effective);
+        assert!(line.contains("matrix = 1 (sensor)"), "{line}");
+        assert_eq!(generic.refused, 0);
+        // The journal said so for this sensor, and does not say it again.
+        assert_eq!(settings.generic_said.as_deref(), Some("ov02e10"));
+        start(&mut settings, &unmeasured, Some(&data));
+        assert_eq!(settings.generic_said.as_deref(), Some("ov02e10"));
+        // A measured sensor keeps the common levels, and the journal's
+        // memory is cleared.
+        let alone = start(&mut settings, &measured, Some(&data));
+        assert_eq!(alone.effective.source(Key::Matrix), Source::BuiltIn);
+        assert_eq!(matrix_strength(&alone.effective), MatrixStrength::NONE);
+        assert_eq!(settings.generic_said, None);
+        // The computer's file wins over the generic one.
+        let machine_dir = fresh("files-unm-machine");
+        put(&machine_dir, "config.toml", "matrix = 0.5\n");
+        let machine = read(
+            &mut Settings::default(),
+            (Some(&data), &machine_dir),
+            (&unmeasured, &unmeasured.modes()[0]),
+            None,
+            Reread::ALL,
+        );
+        assert_eq!(machine.effective.source(Key::Matrix), Source::Machine);
+        // A file of the sensor's own replaces it.
+        put(&data, "sensor-defaults/ov02e10.toml", "brightness = -0.5\n");
+        let own = start(&mut Settings::default(), &unmeasured, Some(&data));
+        assert_eq!(own.effective.source(Key::Brightness), Source::Sensor);
+        assert_eq!(own.effective.source(Key::Matrix), Source::BuiltIn);
+        // A folder whose list of measured sensors names the sensor: no
+        // generic level for it.
+        let listed = fresh("files-unm-listed");
+        put(&listed, "sensor-defaults/unmeasured.toml", "matrix = 1\n");
+        put(
+            &listed,
+            "measured-sensors.toml",
+            "[ov02e10]\nlibcamera-product = \"ov02e10\"\ndate = \"2026-01-01\"\n\
+             evidence = \"a test\"\n",
+        );
+        let kept = start(&mut Settings::default(), &unmeasured, Some(&listed));
+        assert_eq!(kept.effective.source(Key::Matrix), Source::BuiltIn);
+        // A folder with no generic file: no level, whatever the sensor.
+        let bare = fresh("files-unm-bare");
+        let none = start(&mut Settings::default(), &unmeasured, Some(&bare));
+        assert_eq!(none.effective.source(Key::Matrix), Source::BuiltIn);
+        // No data folder: the compiled-in copy of the generic file.
+        let built_in = start(&mut Settings::default(), &unmeasured, None);
+        assert_eq!(built_in.effective.source(Key::Matrix), Source::Sensor);
+        let kept = start(&mut Settings::default(), &measured, None);
+        assert_eq!(kept.effective.source(Key::Matrix), Source::BuiltIn);
     }
 
     #[test]

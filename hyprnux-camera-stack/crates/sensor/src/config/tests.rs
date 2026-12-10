@@ -1381,7 +1381,7 @@ fn the_ov02e10_file_sets_exactly_its_fourteen_keys_with_no_note() {
 }
 
 #[test]
-fn the_other_sensors_have_no_file_and_read_as_the_common_defaults() {
+fn the_other_sensors_have_no_file_and_read_the_common_defaults_or_the_unmeasured_ones() {
     let data = data_dir();
     let machine = folder("sensor-none-machine");
     let folders = Folders {
@@ -1389,26 +1389,127 @@ fn the_other_sensors_have_no_file_and_read_as_the_common_defaults() {
         machine,
         user: None,
     };
-    for name in ["xx2000", "hi556", "ov08x40", "ov01a10", "ov02c10", "ov2740"] {
+    // The OV08X40 is measured: the common levels alone.
+    assert!(read_sensor_defaults(&data, "ov08x40").is_none());
+    assert_eq!(folders.read_for(Some("ov08x40")), folders.read());
+    // The others have no file and are not measured: the generic file is
+    // their sensor level, and nothing but the matrix moves.
+    let common = merge(&folders.read());
+    for name in ["xx2000", "hi556", "ov01a10", "ov02c10", "ov2740"] {
         assert!(read_sensor_defaults(&data, name).is_none(), "{name}");
-        assert_eq!(folders.read_for(Some(name)), folders.read(), "{name}");
+        let layers = folders.read_for(Some(name));
+        let sources: Vec<Source> = layers.iter().map(|layer| layer.source).collect();
         assert_eq!(
-            merge(&folders.read_for(Some(name))).settings,
-            merge(&folders.read()).settings,
+            sources,
+            [Source::Shipped, Source::Sensor, Source::Machine],
             "{name}"
         );
+        let with = merge(&layers);
+        assert_eq!(with.source(Key::Matrix), Source::Sensor, "{name}");
+        assert_eq!(with.matrix().get(), 1.0, "{name}");
+        for key in Key::ALL.into_iter().filter(|key| *key != Key::Matrix) {
+            assert_eq!(with.value(key), common.value(key), "{name}: {key:?}");
+        }
     }
-    // The one file there is changes the sensor it is for.
+    // The file of its own changes the sensor it is for, and not the matrix.
     let with = merge(&folders.read_for(Some("ov02e10")));
-    assert_ne!(with.settings, merge(&folders.read()).settings);
+    assert_ne!(with.settings, common.settings);
     assert_eq!(with.source(Key::Gamma), Source::Sensor);
     assert_eq!(with.source(Key::Brightness), Source::Sensor);
-    // The package's data folder holds the OV02E10's file alone.
+    assert_eq!(with.source(Key::Matrix), Source::BuiltIn);
+    // The package's data folder holds the OV02E10's file and the generic one.
     let mut files: Vec<String> = ok(std::fs::read_dir(data.join(SENSOR_DEFAULTS_DIR)))
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .collect();
     files.sort();
-    assert_eq!(files, ["ov02e10.toml"]);
+    assert_eq!(files, ["ov02e10.toml", "unmeasured.toml"]);
+}
+
+#[test]
+fn the_unmeasured_defaults_apply_only_when_no_sensor_file_exists() {
+    let data = folder("unmeasured-data");
+    let dir = data.join(SENSOR_DEFAULTS_DIR);
+    ok(std::fs::create_dir_all(&dir));
+    let generic = dir.join("unmeasured.toml");
+    assert_eq!(unmeasured_defaults_path(&data), generic);
+    // No generic file: no level for a sensor that is not measured.
+    assert!(is_unmeasured(Some(&data), "ov02e10"));
+    assert_eq!(sensor_level_path(&data, "ov02e10"), Some(generic.clone()));
+    assert!(sensor_level(&data, "ov02e10").is_none());
+    ok(std::fs::write(&generic, "matrix = 1\n"));
+    // A sensor with no file, not measured: the generic file, as the sensor
+    // level, with no note.
+    let layer = sensor_level(&data, "ov02e10").unwrap_or_else(|| panic!("no level"));
+    assert_eq!(layer.source, Source::Sensor);
+    assert_eq!(layer.path, generic);
+    assert!(layer.notes.is_empty() && !layer.is_empty());
+    let one = read(Source::Sensor, "matrix = 1").get(Key::Matrix);
+    assert_eq!(layer.get(Key::Matrix), one);
+    assert!(is_unmeasured_level(&layer));
+    // `read_sensor_defaults` keeps its sense: the sensor's own file only.
+    assert!(read_sensor_defaults(&data, "ov02e10").is_none());
+    // A file of its own, even one with no key: the generic file does not
+    // apply.
+    ok(std::fs::write(dir.join("ov02e10.toml"), "# nothing yet\n"));
+    assert_eq!(
+        sensor_level_path(&data, "ov02e10"),
+        Some(dir.join("ov02e10.toml"))
+    );
+    assert!(sensor_level(&data, "ov02e10").is_none());
+    ok(std::fs::write(dir.join("ov02e10.toml"), "gamma = 2.5\n"));
+    let own = sensor_level(&data, "ov02e10").unwrap_or_else(|| panic!("no level"));
+    assert_eq!(own.get(Key::Matrix), None);
+    assert!(own.get(Key::Gamma).is_some() && !is_unmeasured_level(&own));
+    // A measured sensor never reads it: the list's own name, here the
+    // compiled-in list's.
+    assert!(!is_unmeasured(Some(&data), "ov08x40"));
+    assert!(!is_unmeasured(None, "ov08x40"));
+    assert_eq!(
+        sensor_level_path(&data, "ov08x40"),
+        Some(dir.join("ov08x40.toml"))
+    );
+    assert!(sensor_level(&data, "ov08x40").is_none());
+    // The list of the folder, when it holds one, replaces the built-in copy.
+    ok(std::fs::write(
+        data.join("measured-sensors.toml"),
+        "[xx2000]\nlibcamera-product = \"xx2000\"\ndate = \"2026-01-01\"\n\
+         evidence = \"a test\"\n",
+    ));
+    assert!(sensor_level(&data, "xx2000").is_none());
+    assert!(sensor_level(&data, "ov08x40").is_some());
+    // A list with a fault, or over its bound, takes no sensor for one the
+    // generic file is for.
+    ok(std::fs::write(
+        data.join("measured-sensors.toml"),
+        "[xx2000\n",
+    ));
+    assert!(!is_unmeasured(Some(&data), "ov08x40"));
+    assert!(sensor_level(&data, "ov08x40").is_none());
+    let big = format!("# {}\n", "x".repeat(70 * 1024));
+    ok(std::fs::write(data.join("measured-sensors.toml"), big));
+    assert!(!is_unmeasured(Some(&data), "ov08x40"));
+    // A name that is no sensor name gets no file at all.
+    assert_eq!(sensor_level_path(&data, "../ov02e10"), None);
+    assert!(sensor_level(&data, "a/b").is_none());
+    // No folder: the compiled-in copy, for a sensor that is not measured.
+    let built_in = built_in_sensor_level("ov02e10").unwrap_or_else(|| panic!("no copy"));
+    assert_eq!(built_in.source, Source::Sensor);
+    assert_eq!(built_in.get(Key::Matrix), layer.get(Key::Matrix));
+    assert!(built_in.notes.is_empty() && is_unmeasured_level(&built_in));
+    assert!(built_in_sensor_level("ov08x40").is_none());
+    assert!(built_in_sensor_level("../ov02e10").is_none());
+    // The package's copy of the file is the one the compiled-in copy holds,
+    // and it reads clean.
+    let shipped_file = unmeasured_defaults_path(&data_dir());
+    let shipped = ok(std::fs::read_to_string(shipped_file));
+    assert!(shipped.starts_with("# "), "{shipped}");
+    let shipped = read(Source::Sensor, &shipped);
+    assert_eq!(shipped.notes, Vec::new());
+    assert_eq!(
+        Key::ALL.map(|key| shipped.get(key)),
+        Key::ALL.map(|key| built_in.get(key))
+    );
+    assert_eq!(shipped.get(Key::Matrix), one);
 }
 
 #[test]

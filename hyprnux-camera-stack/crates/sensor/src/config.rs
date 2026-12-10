@@ -12,7 +12,9 @@
 //!
 //! The sensor level holds the defaults of one sensor, read with the same
 //! reader as the others ([`read_file`]) by [`read_sensor_defaults`]; a sensor
-//! with no file has no such level. It refuses what is not a default
+//! with no file has no such level, unless the stack has not been measured on
+//! it: then it reads the generic file `sensor-defaults/unmeasured.toml` as its
+//! sensor level ([`sensor_level`]). It refuses what is not a default
 //! ([`Note::SensorLevel`]): `min-size`, which only the relay reads, the manual
 //! exposure and white balance keys, which are a pose and not a look, and a
 //! `preset` other than `"none"`, which the relay could not see. The relay
@@ -62,6 +64,7 @@ use toml::de::{DeTable, DeValue};
 use toml::Spanned;
 
 use crate::description::{Mode, SensorDescription};
+use crate::measured;
 use crate::settings::{
     BlueGain, CameraSettings, ClipShare, Contrast, Denoise, Detail, DigitalGain, EvComp, EvenLight,
     ExposureMode, ExposureUs, FlickerMode, GainX, Gamma, Highlights, Hue, Kelvin, MinSize, MixBg,
@@ -95,6 +98,25 @@ pub const SENSOR_DEFAULTS_DIR: &str = "sensor-defaults";
 
 /// The extension of a sensor's defaults file.
 pub const SENSOR_DEFAULTS_EXTENSION: &str = "toml";
+
+/// The name of the generic defaults file, `sensor-defaults/unmeasured.toml`:
+/// the sensor level of a sensor that has no file of its own and that the
+/// stack has not been measured on ([`sensor_level`]).
+pub const UNMEASURED_DEFAULTS: &str = "unmeasured";
+
+/// The list of the sensors the stack has been measured on, in the shipped
+/// folder.
+const MEASURED_FILE: &str = "measured-sensors.toml";
+
+/// The compiled-in copy of that list, for a folder that holds no such file.
+const MEASURED_BUILT_IN: &str = include_str!("../../../data/measured-sensors.toml");
+
+/// The compiled-in copy of the generic defaults, for a run with no shipped
+/// folder ([`built_in_sensor_level`]).
+const UNMEASURED_BUILT_IN: &str = include_str!("../../../data/sensor-defaults/unmeasured.toml");
+
+/// What stands for the compiled-in copy's path in notes.
+const UNMEASURED_BUILT_IN_PATH: &str = "(built in) sensor-defaults/unmeasured.toml";
 
 /// The keys only the other camera stack (libcamera's) reads
 /// (TREATMENT.md 4.11): ignored here without a warning, so that one file
@@ -1366,6 +1388,80 @@ pub fn read_sensor_defaults(data: &Path, sensor: &str) -> Option<Layer> {
     (!layer.is_empty() || !layer.notes.is_empty()).then_some(layer)
 }
 
+/// The file of the generic defaults under the shipped folder `data`:
+/// `<data>/sensor-defaults/unmeasured.toml`.
+pub fn unmeasured_defaults_path(data: &Path) -> PathBuf {
+    data.join(SENSOR_DEFAULTS_DIR)
+        .join(format!("{UNMEASURED_DEFAULTS}.{SENSOR_DEFAULTS_EXTENSION}"))
+}
+
+/// Whether the stack has not been measured on `sensor`: it is not in
+/// `<data>/measured-sensors.toml`, or in the compiled-in copy of that list
+/// when the folder holds no such file or there is no folder (`data` is
+/// `None`). A list that cannot be read, is over its bound or holds a fault
+/// says false: with no list to trust, no sensor is taken for one the
+/// generic defaults are for. The name is not checked here.
+pub fn is_unmeasured(data: Option<&Path>, sensor: &str) -> bool {
+    let built_in = || Some(MEASURED_BUILT_IN.as_bytes().to_vec());
+    let bytes = match data {
+        Some(dir) => match load(&dir.join(MEASURED_FILE)) {
+            Ok(Some(bytes)) => Some(bytes),
+            Ok(None) => built_in(),
+            Err(_) => None,
+        },
+        None => built_in(),
+    };
+    bytes
+        .and_then(|bytes| measured::parse(&bytes).ok())
+        .is_some_and(|list| !measured::is_measured(&list, sensor))
+}
+
+/// The file the sensor level of `sensor` is read from under the shipped
+/// folder `data`: the sensor's own file ([`sensor_defaults_path`]) when it
+/// exists or when the sensor has been measured, else the generic file
+/// ([`unmeasured_defaults_path`]). `None` unless `sensor` is a valid
+/// [`Name`]. The daemon and the tool both choose the file here, so that they
+/// never disagree.
+pub fn sensor_level_path(data: &Path, sensor: &str) -> Option<PathBuf> {
+    let own = sensor_defaults_path(data, sensor)?;
+    if own.exists() || !is_unmeasured(Some(data), sensor) {
+        return Some(own);
+    }
+    Some(unmeasured_defaults_path(data))
+}
+
+/// The sensor level for `sensor`: the file [`sensor_level_path`] names, read
+/// by [`read_file`] as [`Source::Sensor`]. `None`, no level and no note,
+/// when the name is not a valid [`Name`], when the file is missing, and when
+/// it holds no key and no note (an empty file or comments only).
+pub fn sensor_level(data: &Path, sensor: &str) -> Option<Layer> {
+    let path = sensor_level_path(data, sensor)?;
+    let layer = read_file(Source::Sensor, &path);
+    (!layer.is_empty() || !layer.notes.is_empty()).then_some(layer)
+}
+
+/// The generic defaults of the compiled-in copy, for `sensor` when it is not
+/// one the stack has been measured on and a run has no shipped folder at all
+/// (the daemon started from the build tree). `None` for a name that is not
+/// a valid [`Name`] and for a measured sensor.
+pub fn built_in_sensor_level(sensor: &str) -> Option<Layer> {
+    Name::new(sensor).ok()?;
+    is_unmeasured(None, sensor).then(|| {
+        read_layer(
+            Source::Sensor,
+            Path::new(UNMEASURED_BUILT_IN_PATH),
+            UNMEASURED_BUILT_IN.as_bytes(),
+        )
+    })
+}
+
+/// Whether `layer` is the generic defaults read as a sensor level, from the
+/// shipped folder or from the compiled-in copy.
+pub fn is_unmeasured_level(layer: &Layer) -> bool {
+    let file = layer.path.file_name().and_then(|name| name.to_str());
+    layer.source == Source::Sensor && file == Some("unmeasured.toml")
+}
+
 /// The folders of the three levels, each holding [`FILE_NAME`] and the
 /// presets' folder [`preset::DIR_NAME`]; the sensor level lives in the
 /// shipped level's folder.
@@ -1395,16 +1491,17 @@ impl Folders {
     }
 
     /// [`Folders::read`] for a camera whose sensor is `sensor`: the sensor
-    /// level, the sensor's defaults file under the shipped folder, comes
-    /// between the shipped and the machine levels (none without a shipped
-    /// folder, for a name that is not a [`Name`], or without the file), and a
-    /// preset made for another sensor is not applied. `read_for(None)` is
-    /// [`Folders::read`].
+    /// level, the sensor's defaults file under the shipped folder (the
+    /// generic file for a sensor the stack has not been measured on and that
+    /// has none, [`sensor_level`]), comes between the shipped and the
+    /// machine levels (none without a shipped folder, for a name that is not
+    /// a [`Name`], or without the file), and a preset made for another
+    /// sensor is not applied. `read_for(None)` is [`Folders::read`].
     pub fn read_for(&self, sensor: Option<&str>) -> Vec<Layer> {
         let mut layers = Vec::with_capacity(5);
         if let Some(dir) = &self.shipped {
             layers.push(read_file(Source::Shipped, &dir.join(FILE_NAME)));
-            layers.extend(sensor.and_then(|sensor| read_sensor_defaults(dir, sensor)));
+            layers.extend(sensor.and_then(|sensor| sensor_level(dir, sensor)));
         }
         layers.push(read_file(Source::Machine, &self.machine.join(FILE_NAME)));
         if let Some(dir) = &self.user {

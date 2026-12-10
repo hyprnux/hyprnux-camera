@@ -29,12 +29,15 @@
       }
     },
     "status": {
-      "notHandled": "Cette caméra n’est pas gérée par Hyprnux ici.",
-      "noDaemon": "Le service caméra n’est pas lancé.",
-      "unavailable": "Réglages indisponibles pour cette caméra.",
-      "busy": "Une autre appli utilise déjà la caméra.",
+      "noCamera": "Aucune caméra n’a été trouvée.",
+      "linkOff": "La caméra est là, mais elle reste éteinte.",
+      "unread": "Le système n’arrive pas à lire la caméra.",
+      "unknownPart": "Ce modèle de caméra n’est pas encore géré.",
       "stockDriver": "Caméra bloquée : son voyant ne s’allumerait pas.",
       "adviceUpdate": "Mettez le système à jour, puis redémarrez.",
+      "adviceRestart": "Redémarrez l’ordinateur pour réessayer.",
+      "noDaemon": "Le service caméra n’est pas lancé.",
+      "busy": "Une autre appli utilise déjà la caméra.",
       "sensorDefaults": "Valeurs de départ propres à ce capteur.",
       "colourFree": "Couleurs non calibrées, réglez à l’œil."
     },

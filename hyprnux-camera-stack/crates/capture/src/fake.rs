@@ -13,11 +13,13 @@
 pub mod bench;
 mod capture_io;
 pub mod paced;
+pub mod replay;
 pub mod rig;
 
 pub use bench::BenchSensor;
 pub use capture_io::{CaptureIo, IoCounters};
 pub use paced::{Paced, PacedConfig, PacedCounters, Scenario};
+pub use replay::{check_recording, Verdict};
 pub use rig::Rig;
 
 use std::cell::RefCell;

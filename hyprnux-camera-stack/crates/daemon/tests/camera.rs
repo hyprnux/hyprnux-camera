@@ -3582,6 +3582,65 @@ mod fake {
         assert!(pass);
     }
 
+    /// A colour sensor no file names whose only path to the CSI2 runs through
+    /// the Intel CVS bridge (the bench's `unknown-cvs`), a bridge whose file
+    /// does not list it: it is taken, the graph's note says the file does
+    /// not list it, the frames are an image, and the journal says once that
+    /// the generic starting values of an unmeasured sensor are in force.
+    #[test]
+    fn an_unknown_sensor_behind_the_intel_cvs_gives_an_image() {
+        let Some(_gpu) = intel_only() else {
+            return;
+        };
+        let device = udmabuf_device();
+        let args = ["--fake-sensor", "unknown-cvs", "--data-dir", SHIPPED_DATA];
+        let daemon = start("c200-l", &args);
+        let (id, means) = listed_stream(&daemon, &device, 60);
+        let lines = ended(daemon);
+        let noted: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("does not list"))
+            .collect();
+        let generic: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("not measured, generic starting values in force (matrix = 1)"))
+            .collect();
+        let pass = an_image(&means) && !noted.is_empty() && generic.len() == 1;
+        eprintln!(
+            "unknown behind the CVS {} {id}: {} frames, Y means of the last 10 {:?}; {noted:?}; {generic:?}",
+            if pass { "PASS" } else { "FAIL" },
+            means.len(),
+            &means[means.len().saturating_sub(10)..]
+        );
+        assert!(pass, "{lines:?}");
+    }
+
+    /// A colour sensor no file names whose driver offers 12-bit Bayer codes
+    /// only (the bench's `unknown12`): the capture has no 12-bit packed
+    /// lines, so the daemon says the packed lines were refused, goes on with
+    /// 16-bit containers, and the frames are an image.
+    #[test]
+    fn a_12_bit_sensor_gives_an_image_after_packed_lines_are_refused() {
+        let Some(_gpu) = intel_only() else {
+            return;
+        };
+        let device = udmabuf_device();
+        let daemon = start("c200-m", &["--fake-sensor", "unknown12"]);
+        let (id, means) = listed_stream(&daemon, &device, 60);
+        let lines = ended(daemon);
+        let refused = lines
+            .iter()
+            .find(|l| l.contains("packed lines refused") && l.contains("trying 16-bit"));
+        let pass = an_image(&means) && refused.is_some();
+        eprintln!(
+            "12 bits {} {id}: {} frames, Y means of the last 10 {:?}; {refused:?}",
+            if pass { "PASS" } else { "FAIL" },
+            means.len(),
+            &means[means.len().saturating_sub(10)..]
+        );
+        assert!(pass, "{lines:?}");
+    }
+
     /// A readable graph with no colour sensor (the
     /// bench's mono sensor alone, beside gazed's hm1092): no camera is
     /// listed, no sensor named that is not in the graph, and one journal
@@ -4242,6 +4301,41 @@ mod fake {
         assert!(state.serves, "{state:?}");
         assert_eq!(state.reason, Reason::Ok);
         assert_eq!(sensor_of(&state), Some("ov08x40"));
+    }
+
+    /// A colour sensor no file names behind the CVS (the `unknown-cvs`
+    /// bench: the bridge file does not list it, the graph passes it with its
+    /// own modes) while the drivers are the kernel's own
+    /// (`--fake-stock-drivers`): the guard holds it as any sensor behind that
+    /// bridge, so no camera is listed, no stream opens, the file says
+    /// `stock-driver` and the journal names the sensor and the bridge.
+    #[test]
+    fn an_unknown_sensor_behind_the_cvs_with_the_kernel_s_own_drivers_is_refused() {
+        let args = [
+            "--fake-stock-drivers",
+            "--fake-sensor",
+            "unknown-cvs",
+            "--data-dir",
+            SHIPPED_DATA,
+        ];
+        let daemon = start("c200-n", &args);
+        let mut relay = connect(&daemon);
+        let cameras = relay.list_cameras().unwrap();
+        let state = served_state(&daemon);
+        let line = daemon.expect_line(&[
+            "xx2100 behind Intel CVS: refused, intel_cvs is not the DKMS build",
+            "the camera light would not turn on. Update the system, then restart.",
+        ]);
+        assert!(cameras.as_slice().is_empty(), "{line}");
+        assert!(!state.serves, "{state:?}");
+        assert_eq!(state.reason, Reason::StockDriver);
+        assert_eq!(sensor_of(&state), None);
+        assert!(state.colour.is_none(), "{state:?}");
+        let opened = relay.open_stream(open(1280, 720));
+        assert!(
+            matches!(opened, Err(FakeError::Refused(RefuseReason::UnknownCamera))),
+            "a stream opened on a camera the guard refused"
+        );
     }
 
     /// The phantom OV08X40 (the graph unread, the driver bound) is not

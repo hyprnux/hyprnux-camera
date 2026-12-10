@@ -1,0 +1,5 @@
+# The verdict of the stack for each recorded graph in this folder
+# (`media-ctl-*.txt`), one line `<file name>: <verdict>` per file. The test
+# `p21_the_recorded_graphs_are_served_or_refused_as_expected` compares
+# them; a file with no line here fails it and prints its verdict.
+media-ctl-2026-11-19.txt: served ov08x40 3856x2176 ov08x40 18-0036 > Intel CVS > Intel IPU6 CSI2 4 > Intel IPU6 ISYS Capture 32

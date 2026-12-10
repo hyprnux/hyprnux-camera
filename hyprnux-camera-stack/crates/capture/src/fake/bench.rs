@@ -7,8 +7,9 @@
 //! [`FakeGraph::ipu6_bench`] builds the IPU6 receivers and capture nodes,
 //! the infrared hm1092 (gazed's, never opened) and the bench's sensors,
 //! without the CVS and the OV08X40 (but for the `ov08x40-direct` sensor,
-//! the OV08X40 with no CVS). [`BenchSensor::preset`] names the
-//! sensors the daemon's `--fake-sensor` flag takes.
+//! the OV08X40 with no CVS, and the `unknown-cvs` sensor, behind a CVS
+//! entity). [`BenchSensor::preset`] names the sensors the daemon's
+//! `--fake-sensor` flag takes.
 
 use hyprnux_camera_stack_sensor::description::{BusCode, Cfa};
 use hyprnux_camera_stack_sensor::probe::{self, DriverFacts, DriverMode, Probed, Range};
@@ -74,7 +75,7 @@ pub struct BenchSensor {
 
 impl BenchSensor {
     /// The sensors the daemon's `--fake-sensor` takes, by name.
-    pub const PRESETS: [&'static str; 7] = [
+    pub const PRESETS: [&'static str; 9] = [
         "unknown",
         "mono",
         "ov02e10",
@@ -82,6 +83,8 @@ impl BenchSensor {
         "bare",
         "ov02e10-busy",
         "ov08x40-direct",
+        "unknown-cvs",
+        "unknown12",
     ];
 
     /// `name`'s sensor:
@@ -100,6 +103,12 @@ impl BenchSensor {
     /// - `bare`: a colour sensor no file names (`xx3000`) whose driver has
     ///   no EXPOSURE and no VBLANK control, SRGGB10 at 1920x1080, upright,
     ///   orientation front, on CSI2 5;
+    /// - `unknown-cvs`: a colour sensor no file names (`xx2100`), SRGGB10 at
+    ///   2000x1500 and 1000x750, upright, behind the entity `Intel CVS` that
+    ///   the shipped bridge file names (whose allow list does not list it),
+    ///   on CSI2 4;
+    /// - `unknown12`: a colour sensor no file names (`xx1200`) with 12-bit
+    ///   codes only (SRGGB12), 2000x1500 and 1000x750, upright, on CSI2 0;
     /// - `ov02e10-busy`: the `ov02e10` whose driver answers EBUSY to every
     ///   query of EXPOSURE and EIO to every query of ANALOGUE_GAIN, and
     ///   takes their writes (N2: passing errors, not absent controls);
@@ -195,6 +204,50 @@ impl BenchSensor {
                 pixel_rate: 96_000_000,
                 line_length: 1800,
                 frame_length: (1400, 1340, 32767),
+                exposure: (2, 8),
+                analogue: (64, 1023, 1, 64),
+                digital: None,
+                orientation: Some(FRONT),
+                rotation: Some(0),
+                flips: (false, false),
+                missing: Vec::new(),
+                busy: Vec::new(),
+            }),
+            "unknown-cvs" => Some(BenchSensor {
+                entity: "xx2100 18-0036".into(),
+                csi2: 4,
+                // The entity the shipped bridge file names, in front of a
+                // sensor its allow list does not list.
+                through: Some("Intel CVS".into()),
+                codes: vec![BusCode::Srggb10],
+                order_follows_flips: false,
+                sizes: vec![(2000, 1500), (1000, 750)],
+                crop: Some((8, 8, 1984, 1484)),
+                // The lines and frames of `unknown`.
+                pixel_rate: 176_000_000,
+                line_length: 2200,
+                frame_length: (1760, 1560, 32767),
+                exposure: (2, 8),
+                analogue: (64, 1023, 1, 64),
+                digital: None,
+                orientation: Some(FRONT),
+                rotation: Some(0),
+                flips: (false, false),
+                missing: Vec::new(),
+                busy: Vec::new(),
+            }),
+            "unknown12" => Some(BenchSensor {
+                entity: "xx1200 8-0010".into(),
+                csi2: 0,
+                through: None,
+                codes: vec![BusCode::Srggb12],
+                order_follows_flips: false,
+                sizes: vec![(2000, 1500), (1000, 750)],
+                crop: Some((8, 8, 1984, 1484)),
+                // The lines and frames of `unknown`.
+                pixel_rate: 176_000_000,
+                line_length: 2200,
+                frame_length: (1760, 1560, 32767),
                 exposure: (2, 8),
                 analogue: (64, 1023, 1, 64),
                 digital: None,
