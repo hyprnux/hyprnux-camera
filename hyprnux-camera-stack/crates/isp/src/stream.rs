@@ -18,7 +18,7 @@
 //!   share no sample, more where the resampling's taps overlap), and the
 //!   same-colour samples one output averages, from which the per-frame
 //!   output noise model [`OutputNoise`] follows.
-//! - [`TemporalVariant`]: which motion test S6 runs, the design's or the
+//! - [`TemporalVariant`]: which motion test S6 runs, the default one or the
 //!   local 3x3 one.
 //! - The tone + OETF LUT: 1024 f32 entries over linear 0..=1, read with
 //!   linear interpolation, composing the 3A tone curve with the stream's
@@ -74,7 +74,7 @@ const BLOCK_FACTOR_RB: f32 = 1.865;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TemporalVariant {
-    /// The design's test (§8.2): the noise at the pixel's own
+    /// The default test: the noise at the pixel's own
     /// inverse-variance level `L = (v·X + S)/(1 + v)`, the white-noise
     /// ratio [`OutputNoise::luma_mean3`]; ages halved only after a gap.
     #[default]
@@ -303,7 +303,7 @@ pub struct StreamConfig {
 }
 
 /// The block factors the bench fits per mode and size on the correlated
-/// generator (design §8.1): each multiplies the variance the mode factors
+/// generator: each multiplies the variance the mode factors
 /// predict for luma, C1 and C2, so it carries what `Σw²` times the k = 2
 /// block factor misses (the correlation across colours and across a wider
 /// footprint, the demosaic's own noise gain). [`NoiseFit::NONE`] keeps the
@@ -330,7 +330,7 @@ impl Default for NoiseFit {
 }
 
 impl Default for StreamConfig {
-    /// NV12 at A = 64, the default colorimetry, temporal (the design's
+    /// NV12 at A = 64, the default colorimetry, temporal (the default
     /// test) and spatial on, a 35.0 ms period.
     fn default() -> StreamConfig {
         StreamConfig {

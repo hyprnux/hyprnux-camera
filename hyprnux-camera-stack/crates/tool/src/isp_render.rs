@@ -327,7 +327,7 @@ impl RenderSize {
         }
     }
 
-    /// The light path's reduction (design 1.5).
+    /// The light path's reduction.
     pub fn reduce(self) -> Reduce {
         match self {
             RenderSize::Full => Reduce::Bilinear,
@@ -354,7 +354,7 @@ impl RenderSize {
     }
 }
 
-/// The preset (design 1.2).
+/// The preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Treatment {
@@ -374,7 +374,7 @@ impl Treatment {
     }
 }
 
-/// The detail option (design 1.3).
+/// The detail option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Detail {

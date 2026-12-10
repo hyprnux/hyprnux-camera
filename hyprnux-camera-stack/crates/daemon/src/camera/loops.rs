@@ -793,7 +793,7 @@ impl CameraLoops {
     /// call to write now, if any. Judged at the write, not at the
     /// statistics: a batch past its window's deadline by then moves whole
     /// to the next start of frame, so nothing is written between D and the
-    /// next SOF (design §4, "One write per frame").
+    /// next SOF (one write per frame).
     pub fn request_ready(&mut self, now: Timestamp) -> Option<ControlBatch> {
         Self::issued(self.control.on_request_ready(now))
     }

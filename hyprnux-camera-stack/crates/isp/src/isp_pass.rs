@@ -2405,7 +2405,7 @@ mod tests {
 
     /// The plane lives in its own buffer at 720p and 1080p and in the back
     /// state copy at full size, with the state copy and plane words of the
-    /// gpu-memory spec (§4.1, §5.3).
+    /// memory layout.
     #[test]
     fn plane_home_by_size() {
         let layout = ov08x40(Packing::Csi2Raw10, 4864).unwrap();

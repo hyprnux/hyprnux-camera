@@ -1,5 +1,5 @@
-//! A sensor's image data that can differ from one camera to another (the
-//! parity plan, §G): `sensors/<sensor>.toml`, flat keys in levels over the
+//! A sensor's image data that can differ from one camera to another:
+//! `sensors/<sensor>.toml`, flat keys in levels over the
 //! sensor file's measured values and a module's calibration.
 //!
 //! | Level, lowest first | File | Read by |

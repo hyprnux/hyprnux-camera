@@ -546,7 +546,7 @@ mod fake {
         idle
     }
 
-    /// N5's "no wake" from `before` to `after` (design: idle, 0 wake-ups,
+    /// N5's "no wake" from `before` to `after` (idle, 0 wake-ups,
     /// 0 capture buffers): no thread appeared, and each thread asleep at
     /// `before` has the same run periods and voluntary switches at
     /// `after`. A thread not asleep in a wait at `before` (`R` or `D`) is
@@ -2453,9 +2453,9 @@ mod fake {
     /// manual exposure is the sensor's at the stream's start (2143 lines,
     /// 30.002 ms), so no control lands while the streams run. A control
     /// landing mid-stream would tie the bytes to its frame: that frame is
-    /// not fixed ("a batch ready after D moves whole to the next SOF",
-    /// design §4, one write per frame), and the temporal state after it
-    /// depends on the frames before it (the ages, design §3 temporal).
+    /// not fixed (a batch ready after D moves whole to the next SOF,
+    /// one write per frame), and the temporal state after it
+    /// depends on the frames before it (the ages of the temporal pass).
     #[test]
     fn light_path_on_padded_lines() {
         let Some(_gpu) = intel_only() else {

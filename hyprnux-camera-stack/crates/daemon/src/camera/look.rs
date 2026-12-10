@@ -1,4 +1,4 @@
-//! The look of one stream's frames (design §1.6): the 3A mid-tone
+//! The look of one stream's frames: the 3A mid-tone
 //! lift, contrast and gamma in the tone table, saturation in the CCM.
 //!
 //! - The look comes from the settings in force ([`look_of`]): contrast,

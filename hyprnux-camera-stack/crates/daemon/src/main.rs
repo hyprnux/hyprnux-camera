@@ -1,5 +1,5 @@
 //! `hyprnux-camera-stack`: the camera daemon, the one process that holds the
-//! camera (design section 5).
+//! camera.
 //!
 //! ```text
 //! hyprnux-camera-stack --pipeline virtual|ipu6|fake:<scenario> --socket PATH

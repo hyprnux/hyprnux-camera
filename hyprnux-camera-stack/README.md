@@ -526,13 +526,11 @@ tests: `bash tests/preview.sh`.
 
 The Camera page is a version 1 page of `org.hyprnux.camera`: Settings opens
 it, and runs its button and its provider, only when it is attested and
-signed. `package()` ends with `scripts/settings-pages-hook.sh`, which writes
-the attestation and puts the signature back; without a signing key the
-package fails. The build, from one commit:
-
-```
-HYPRNUX_SETTINGS_SIGN_GNUPGHOME=<signing home> scripts/build-package.sh --commit <commit> --sign-key <signing subkey fingerprint> --no-pages-check --settings-bin /usr/bin/hyprnux-settings hyprnux-camera-stack -- -d
-```
+signed. `package()` ends with Hyprnux's Settings pages hook (packaging
+tooling, not part of this repository), which writes the attestation and
+puts the signature back; without a signing key the package fails. The
+package is built by Hyprnux's packaging tooling from one commit, with the
+signing key.
 
 Settings is optional (`optdepends`): the camera works without it, the page
 is then read by no one, and `config.toml` is edited by hand (`config.md`).
