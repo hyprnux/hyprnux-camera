@@ -37,8 +37,7 @@ the CVS bridge shows in `lsusb` as `06cb:0701`):
 
 It depends on `dkms` and `linux-headers`. Up to pkgrel 2 it also
 depended on [`hyprnux-camera-tuning`](../hyprnux-camera-tuning/README.md),
-which brought [`hyprnux-camera`](../hyprnux-camera/README.md), the fixed
-libcamera. The drivers serve whichever camera service reads the sensor:
+which brought `hyprnux-camera`, a patched libcamera (since removed). The drivers serve whichever camera service reads the sensor:
 the Hyprnux camera stack (`hyprnux-camera-stack`), which the droplet
 `camera-ov08x40-cvs` installs for this camera, or libcamera on the IPU6
 machines that keep it. So no camera-side package is a dependency: the
@@ -53,8 +52,7 @@ nothing. These are the headers of Arch's `linux`; a machine that boots
 The camera parts first came as three packages (`hyprnux-ov08x40-dkms`,
 `hyprnux-intel-cvs-dkms`, `hyprnux-camera`), then as one package named after
 the sensor, `hyprnux-camera-ov08x40`. They are generic packages now, with
-no sensor in their names: `hyprnux-camera` (the fixed libcamera),
-`hyprnux-camera-tuning` (the defaults, one tuning file per sensor) and this
+no sensor in their names: `hyprnux-camera-tuning` (the defaults, one tuning file per sensor) and this
 one (the fixed drivers, one folder per driver).
 
 - A package named after one sensor means a new package for each camera. Here
@@ -360,10 +358,9 @@ The droplet `camera-ov08x40-cvs`, shipped by `hyprnux-droplet` in
 `/usr/share/hyprnux/droplets/camera-ov08x40-cvs/droplet.yaml` (source:
 `droplets/camera-ov08x40-cvs/droplet.yaml` in the hyprnux-droplet repository), asks for
 `hyprnux-camera-dkms` and `hyprnux-camera-stack` (v4; it requires
-`camera-ipu6` for the shared IPU6 settings, `hyprnux-camera-tuning`, and
-excludes `camera-ipu6-libcamera`, so no libcamera is installed there; this
-package brings neither `hyprnux-camera-tuning` nor `hyprnux-camera`
-itself) only when the machine has all three:
+`camera-ipu6` for the shared IPU6 settings, `hyprnux-camera-tuning`; no
+libcamera is installed there; this
+package does not bring `hyprnux-camera-tuning` itself) only when the machine has all three:
 
 | Selector | What it is |
 |---|---|
@@ -556,7 +553,7 @@ sudo pacman -U <the package it built>
 ```
 
 The drivers alone; the camera service comes with the droplet (the camera
-stack, or `hyprnux-camera` with `pipewire-libcamera` on a libcamera
+stack, or Arch's `libcamera` with `pipewire-libcamera` on a libcamera
 machine), built and installed on its own.
 
 If `hyprnux-camera-ov08x40`, `hyprnux-ov08x40-dkms` or

@@ -1,6 +1,6 @@
 ---
 title: Built-in camera (Intel IPU6)
-description: "What Hyprnux installs so that a laptop's Intel IPU6 camera works in browsers and video calls: the Hyprnux camera stack on the OV08X40, libcamera on the others, and why the light can stay off."
+description: "What Hyprnux installs so that a laptop's Intel IPU6 camera works in browsers and video calls: the Hyprnux camera stack, and why the light can stay off."
 audience: user
 ---
 
@@ -18,7 +18,7 @@ To change how the picture looks, pick a « Preset » in the « Image » section:
 
 The other sections of the page, such as « Light », « Exposure » and « White balance », hold finer settings.
 
-In your browser and in video calls, choose the camera named **Hyprnux Camera**; on the other laptops it keeps the name the laptop gives it, such as **Built-in Front Camera**. If your browser was open while the camera was being set up, restart it.
+In your browser and in video calls, choose the camera named **Hyprnux Camera**. If your browser was open while the camera was being set up, restart it.
 
 The small light next to the camera should come on while the camera films and go off after. A green camera dot also shows in the privacy indicator of the bar while an app uses the camera.
 
@@ -38,10 +38,9 @@ To remove a face, press the bin button next to it in the « Faces » list and co
 
 This part is for administrators, and for anyone who sets the camera up by hand: it holds every command.
 
-Many Intel laptops have a camera on an Intel IPU6 imaging unit. Linux sees the sensor but gives no usable picture by itself. Hyprnux installs what makes the camera work in your browser and your video calls, and what it installs depends on the sensor:
+Many Intel laptops have a camera on an Intel IPU6 imaging unit. Linux sees the sensor but gives no usable picture by itself. Hyprnux installs what makes the camera work in your browser and your video calls: the Hyprnux camera stack, a camera service of our own, which serves the IPU6 laptops. The droplet `camera-ipu6-stack` installs it. What comes with it depends on the sensor:
 
-- **An OmniVision OV08X40 sensor behind a small Intel bridge chip, the CVS:** the Hyprnux camera stack, a camera service of our own.
-- **Any other IPU6 camera:** libcamera, a camera library, in a copy with Hyprnux fixes.
+- **An OmniVision OV08X40 sensor behind a small Intel bridge chip, the CVS:** the stack comes with corrected drivers and a virtual camera.
 
 Your laptop has the OV08X40 behind the CVS if `lsusb` lists the bridge chip as `06cb:0701` and the driver `ov08x40` is loaded (`lsmod | grep ov08x40` prints a line). A plain USB webcam needs none of this page.
 
@@ -63,7 +62,7 @@ sudo pacman -Syu
 sudo pacman -S hyprnux-camera-stack hyprnux-camera-dkms hyprnux-camera-relay
 ```
 
-pacman adds `hyprnux-camera-tuning` and `linux-headers` with them. On a kernel other than Arch's `linux`, install that kernel's headers too, for example `linux-zen-headers`. If the laptop used libcamera before, remove it too: see [Remove libcamera](#remove-libcamera).
+pacman adds `hyprnux-camera-tuning` and `linux-headers` with them. On a kernel other than Arch's `linux`, install that kernel's headers too, for example `linux-zen-headers`.
 
 Then restart the computer. The restart is needed: the drivers load at boot, and so does the device of the virtual camera. The camera shows as **Hyprnux Camera** in every app that takes the camera from PipeWire, the service that carries sound and video between apps. Its settings, and how to change them in `~/.config/hyprnux/camera/config.toml`, are in `/usr/share/doc/hyprnux-camera-stack/config.md`. The **Camera** page of Settings changes the same settings.
 
@@ -73,19 +72,15 @@ With Secure Boot on, the kernel may refuse these DKMS drivers: they are signed w
 
 #### On the other IPU6 laptops
 
-| Package | What it does |
-|---------|--------------|
-| `hyprnux-camera` | The camera library, libcamera, with Hyprnux fixes to the picture processing on the Intel graphics: less noisy pictures at small sizes, taken from the centre of the sensor. See [Why Hyprnux ships its own libcamera](#why-hyprnux-ships-its-own-libcamera) |
-| `pipewire-libcamera` | Arch's PipeWire plugin that shows libcamera's cameras in PipeWire |
-| `hyprnux-camera-tuning` | The same shared settings as above |
-
-Install them with:
+The droplet `camera-ipu6-stack` installs `hyprnux-camera-stack` and `hyprnux-camera-relay` there. By hand, with the Hyprnux repository added and after `sudo pacman -Syu`:
 
 ```bash
-sudo pacman -S hyprnux-camera-tuning hyprnux-camera pipewire-libcamera
+sudo pacman -S hyprnux-camera-stack hyprnux-camera-relay
 ```
 
-pacman offers to remove Arch's camera library (`libcamera`, `libcamera-ipa`, `libcamera-tools`, and `gst-plugin-libcamera` if it is installed): answer yes to each. With `--noconfirm` the answer is no, and the install stops. Then restart the computer. The camera shows under the name libcamera gives it, such as **Built-in Front Camera**.
+Then restart the computer. The camera shows as **Hyprnux Camera**.
+
+A laptop that already has `hyprnux-camera` gets Arch's libcamera back with `sudo pacman -S libcamera`: answer yes when pacman offers to remove `hyprnux-camera`.
 
 ### The hardware droplets
 
@@ -95,7 +90,7 @@ A hardware droplet is a small file that tells Hyprnux which hardware needs which
 |---------|------------------|------------------|
 | `camera-ipu6` | Every IPU6 laptop | `hyprnux-camera-tuning` |
 | `camera-ov08x40-cvs` | The laptops that have the three parts below | `hyprnux-camera-dkms`, `hyprnux-camera-stack` and `hyprnux-camera-relay` |
-| `camera-ipu6-libcamera` | Every other IPU6 laptop | `hyprnux-camera` and `pipewire-libcamera` |
+| `camera-ipu6-stack` | Every IPU6 laptop | `hyprnux-camera-stack` and `hyprnux-camera-relay` |
 | `camera-hm1092-ir` | The IPU6 laptops with the HM1092 infrared sensor (ACPI `HIMX1092`), on a 7.3 kernel or newer | `hyprnux-camera-ir-dkms`, the infrared sensor driver |
 | `face-ipu6-hm1092` | The same laptops | `hyprnux-gaze` and `hyprnux-gaze-profile-ipu6-hm1092`, for face authentication |
 
@@ -105,7 +100,7 @@ A hardware droplet is a small file that tells Hyprnux which hardware needs which
 | The camera sensor | ACPI `OVTI08F4` |
 | The bridge chip in front of the sensor | ACPI `INTC10E0` (USB `06cb:0701`) |
 
-On a laptop with all three parts, `camera-ov08x40-cvs` leaves `camera-ipu6-libcamera` out, so libcamera is never installed there. A laptop with the same sensor but no bridge chip gets libcamera: there, the corrected sensor driver would remove a picture size that works, and the camera stack does not know that laptop.
+`camera-ov08x40-cvs` applies only on a laptop with all three parts: on a laptop with the same sensor but no bridge chip, the corrected sensor driver would remove a picture size that works.
 
 The droplets change nothing else. They install their packages; they write no settings file of their own and run no program. What each package changes is in [What Hyprnux installs](#what-hyprnux-installs).
 
@@ -154,18 +149,6 @@ Firefox, Zen and Chromium take the camera from PipeWire with these packages inst
 
 Google Chrome and other browsers built on Chromium do not read that file. An app that opens the camera device itself, without PipeWire, still sees no picture. Starting it with `pw-v4l2 <app>` (package `pipewire-v4l2`) may give it one; this is not tested with these cameras.
 
-### Why Hyprnux ships its own libcamera
-
-This part is for the laptops that keep libcamera. On the OV08X40 behind the CVS, the Hyprnux camera stack takes its place.
-
-libcamera is the library that turns the sensor's raw data into a picture, on the Intel graphics. With the OV08X40 sensor, the version Arch ships drew a pink grid over the picture. So Hyprnux ships its own copy of libcamera 0.7.2, `hyprnux-camera`, with fixes, in place of Arch's:
-
-- A small picture, such as a video call or a browser preview, now uses every pixel of the sensor, not one in several. It is less noisy, and a flat wall no longer shows a grid, bands or columns.
-- A picture of another shape than the sensor's is taken from the centre of the sensor, not from its left edge, and the exposure and colors are measured on that same area.
-- libcamera now knows the OV08X40, so a new brightness setting reaches the right frame.
-
-Apps made for Arch's libcamera, PipeWire's camera module first, work with this copy unchanged. Hyprnux keeps it until Arch's libcamera has the same fixes. When libcamera's next major version reaches Arch, Hyprnux moves the fixes to it.
-
 ### The camera light
 
 On the laptops with the CVS bridge chip, the small light next to the camera can stay off while the camera films. The Linux driver of the bridge chip, `intel_cvs`, tells the chip that the computer drives the light, and no part of Linux then drives it. Intel's own driver tells the chip to drive the light itself. `hyprnux-camera-dkms` makes the same change, so the light should come on while the camera films and go off after.
@@ -174,7 +157,7 @@ To see when an app uses the camera, look at the bar: a green camera dot appears 
 
 ### Check it
 
-On the OV08X40 behind the CVS:
+With the camera stack installed:
 
 ```bash
 systemctl --user is-active hyprnux-camera-stack-relay
@@ -183,14 +166,6 @@ wpctl status
 ```
 
 The first command prints `active`. The second shows the camera service's messages. `wpctl status` lists **Hyprnux Camera** under Video, Sources, and no libcamera device.
-
-On the other IPU6 laptops:
-
-```bash
-journalctl --user -b -o cat -u wireplumber | grep 'Using tuning file'
-```
-
-After the camera has been opened once, this prints the tuning file libcamera uses. `wpctl status` lists the camera under Video, Sources.
 
 ### Remove it
 
@@ -205,20 +180,7 @@ If pacman says another package needs one of them, add that package to the line. 
 On the other IPU6 laptops:
 
 ```bash
-sudo pacman -R hyprnux-camera-tuning
-sudo pacman -S libcamera libcamera-ipa libcamera-tools
+sudo pacman -R hyprnux-camera-stack hyprnux-camera-relay hyprnux-camera-tuning
 ```
 
-The second command puts Arch's camera library back in place of `hyprnux-camera`: answer yes when pacman offers to remove it.
-
-On both, an edited settings file is kept with the `.pacsave` extension.
-
-#### Remove libcamera
-
-A laptop with the OV08X40 behind the CVS that used libcamera before keeps it after the camera stack is installed: nothing removes it by itself. Remove it with:
-
-```bash
-sudo pacman -R hyprnux-camera pipewire-libcamera
-```
-
-Then restart the computer, or log out and back in.
+An edited settings file is kept with the `.pacsave` extension.

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: CC0-1.0
+# Kept for machines that still run Arch's libcamera.
 # Hyprnux: libcamera tuning (simple IPA, 0.7.2) for the OmniVision OV08X40 sensor.
 # No Ccm: without a measurement on a color chart, the matrix gives a pink tint.
 # Black level measured on raw 3856x2176 frames: 64 in 10 bits = 4096 in 16 bits.

@@ -1,6 +1,6 @@
 ---
 title: Caméra intégrée (Intel IPU6)
-description: "Ce que Hyprnux installe pour que la caméra Intel IPU6 d'un portable marche dans les navigateurs et les appels vidéo : la pile caméra Hyprnux sur l'OV08X40, libcamera sur les autres, et pourquoi le témoin peut rester éteint."
+description: "Ce que Hyprnux installe pour que la caméra Intel IPU6 d'un portable marche dans les navigateurs et les appels vidéo : la pile caméra Hyprnux, et pourquoi le témoin peut rester éteint."
 audience: user
 ---
 
@@ -18,7 +18,7 @@ Pour changer l'allure de l'image, choisissez un « Préréglage » dans la sec
 
 Les autres sections de la page, comme « Lumière », « Exposition » et « Balance des blancs », contiennent des réglages plus fins.
 
-Dans votre navigateur et dans les appels vidéo, choisissez la caméra nommée **Hyprnux Camera** ; sur les autres portables, elle garde le nom que lui donne le portable, comme **Built-in Front Camera**. Si votre navigateur était ouvert pendant la préparation de la caméra, redémarrez-le.
+Dans votre navigateur et dans les appels vidéo, choisissez la caméra nommée **Hyprnux Camera**. Si votre navigateur était ouvert pendant la préparation de la caméra, redémarrez-le.
 
 Le petit témoin à côté de la caméra devrait s'allumer pendant que la caméra filme et s'éteindre après. Un point vert de caméra apparaît aussi dans l'indicateur de confidentialité de la barre tant qu'une app utilise la caméra.
 
@@ -38,10 +38,9 @@ Pour retirer un visage, appuyez sur le bouton corbeille à côté de lui dans la
 
 Cette partie s'adresse aux administrateurs, et à celles et ceux qui préparent la caméra à la main : elle contient toutes les commandes.
 
-Beaucoup de portables Intel ont une caméra sur une unité d'image Intel IPU6. Linux voit le capteur mais ne donne seul aucune image utilisable. Hyprnux installe ce qui fait marcher la caméra dans votre navigateur et vos appels vidéo, et ce qu'il installe dépend du capteur :
+Beaucoup de portables Intel ont une caméra sur une unité d'image Intel IPU6. Linux voit le capteur mais ne donne seul aucune image utilisable. Hyprnux installe ce qui fait marcher la caméra dans votre navigateur et vos appels vidéo : la pile caméra Hyprnux, un service caméra à nous, qui sert les portables IPU6. Le droplet `camera-ipu6-stack` l'installe. Ce qui vient avec elle dépend du capteur :
 
-- **Un capteur OmniVision OV08X40 derrière une petite puce pont d'Intel, le CVS :** la pile caméra Hyprnux, un service caméra à nous.
-- **Toute autre caméra IPU6 :** libcamera, une bibliothèque de caméra, dans une copie avec les corrections de Hyprnux.
+- **Un capteur OmniVision OV08X40 derrière une petite puce pont d'Intel, le CVS :** la pile vient avec des pilotes corrigés et une caméra virtuelle.
 
 Votre portable a l'OV08X40 derrière le CVS si `lsusb` liste la puce pont sous `06cb:0701` et si le pilote `ov08x40` est chargé (`lsmod | grep ov08x40` affiche une ligne). Une simple webcam USB n'a besoin de rien de cette page.
 
@@ -63,7 +62,7 @@ sudo pacman -Syu
 sudo pacman -S hyprnux-camera-stack hyprnux-camera-dkms hyprnux-camera-relay
 ```
 
-pacman ajoute `hyprnux-camera-tuning` et `linux-headers` avec eux. Sur un autre noyau que le `linux` d'Arch, installez aussi les en-têtes de ce noyau, par exemple `linux-zen-headers`. Si le portable utilisait libcamera avant, retirez-la aussi : voir [Retirer libcamera](#retirer-libcamera).
+pacman ajoute `hyprnux-camera-tuning` et `linux-headers` avec eux. Sur un autre noyau que le `linux` d'Arch, installez aussi les en-têtes de ce noyau, par exemple `linux-zen-headers`.
 
 Puis redémarrez l'ordinateur. Le redémarrage est nécessaire : les pilotes se chargent au démarrage, et le périphérique de la caméra virtuelle aussi. La caméra apparaît sous le nom **Hyprnux Camera** dans toute app qui prend la caméra par PipeWire, le service qui transporte le son et la vidéo entre les apps. Ses réglages, et comment les changer dans `~/.config/hyprnux/camera/config.toml`, sont dans `/usr/share/doc/hyprnux-camera-stack/config.fr.md`. La page **Caméra** des Réglages change ces mêmes réglages.
 
@@ -73,19 +72,15 @@ Avec Secure Boot actif, le noyau peut refuser ces pilotes DKMS : ils sont sign�
 
 #### Sur les autres portables IPU6
 
-| Paquet | Ce qu'il fait |
-|--------|---------------|
-| `hyprnux-camera` | La bibliothèque de la caméra, libcamera, avec les corrections de Hyprnux pour le traitement de l'image sur la carte graphique Intel : des images moins bruitées aux petites tailles, prises au centre du capteur. Voir [Pourquoi Hyprnux fournit sa propre libcamera](#pourquoi-hyprnux-fournit-sa-propre-libcamera) |
-| `pipewire-libcamera` | Le module PipeWire d'Arch qui montre les caméras de libcamera dans PipeWire |
-| `hyprnux-camera-tuning` | Les mêmes réglages partagés que ci-dessus |
-
-Installez-les avec :
+Le droplet `camera-ipu6-stack` y installe `hyprnux-camera-stack` et `hyprnux-camera-relay`. À la main, le dépôt Hyprnux ajouté et après `sudo pacman -Syu` :
 
 ```bash
-sudo pacman -S hyprnux-camera-tuning hyprnux-camera pipewire-libcamera
+sudo pacman -S hyprnux-camera-stack hyprnux-camera-relay
 ```
 
-pacman propose de retirer la bibliothèque de la caméra d'Arch (`libcamera`, `libcamera-ipa`, `libcamera-tools`, et `gst-plugin-libcamera` s'il est installé) : répondez oui à chaque fois. Avec `--noconfirm`, la réponse est non et l'installation s'arrête. Puis redémarrez l'ordinateur. La caméra apparaît sous le nom que lui donne libcamera, comme **Built-in Front Camera**.
+Puis redémarrez l'ordinateur. La caméra apparaît sous le nom **Hyprnux Camera**.
+
+Un portable qui a déjà `hyprnux-camera` retrouve la libcamera d'Arch avec `sudo pacman -S libcamera` : répondez oui quand pacman propose de retirer `hyprnux-camera`.
 
 ### Les droplets matériels
 
@@ -95,7 +90,7 @@ Un droplet matériel est un petit fichier qui dit à Hyprnux quel matériel a be
 |---------|---------------------|------------------|
 | `camera-ipu6` | Tout portable IPU6 | `hyprnux-camera-tuning` |
 | `camera-ov08x40-cvs` | Les portables qui ont les trois pièces ci-dessous | `hyprnux-camera-dkms`, `hyprnux-camera-stack` et `hyprnux-camera-relay` |
-| `camera-ipu6-libcamera` | Tout autre portable IPU6 | `hyprnux-camera` et `pipewire-libcamera` |
+| `camera-ipu6-stack` | Tout portable IPU6 | `hyprnux-camera-stack` et `hyprnux-camera-relay` |
 | `camera-hm1092-ir` | Les portables IPU6 avec le capteur infrarouge HM1092 (ACPI `HIMX1092`), sur un noyau 7.3 ou plus récent | `hyprnux-camera-ir-dkms`, le pilote du capteur infrarouge |
 | `face-ipu6-hm1092` | Les mêmes portables | `hyprnux-gaze` et `hyprnux-gaze-profile-ipu6-hm1092`, pour l'authentification par le visage |
 
@@ -105,7 +100,7 @@ Un droplet matériel est un petit fichier qui dit à Hyprnux quel matériel a be
 | Le capteur de la caméra | ACPI `OVTI08F4` |
 | La puce pont devant le capteur | ACPI `INTC10E0` (USB `06cb:0701`) |
 
-Sur un portable qui a les trois pièces, `camera-ov08x40-cvs` laisse `camera-ipu6-libcamera` de côté : libcamera n'y est jamais installée. Un portable qui a le même capteur sans puce pont reçoit libcamera : là, le pilote corrigé du capteur retirerait une taille d'image qui marche, et la pile caméra ne connaît pas ce portable.
+`camera-ov08x40-cvs` ne s'applique que sur un portable qui a les trois pièces : sur un portable qui a le même capteur sans puce pont, le pilote corrigé du capteur retirerait une taille d'image qui marche.
 
 Les droplets ne changent rien d'autre. Ils installent leurs paquets ; ils n'écrivent aucun fichier de réglage à eux et ne lancent aucun programme. Ce que change chaque paquet est dans [Ce que Hyprnux installe](#ce-que-hyprnux-installe).
 
@@ -154,18 +149,6 @@ Avec ces paquets, Firefox, Zen et Chromium prennent la caméra par PipeWire et n
 
 Google Chrome et les autres navigateurs construits sur Chromium ne lisent pas ce fichier. Une app qui ouvre elle-même le périphérique de la caméra, sans PipeWire, ne voit toujours aucune image. La lancer avec `pw-v4l2 <app>` (paquet `pipewire-v4l2`) peut lui en donner une ; ce n'est pas essayé avec ces caméras.
 
-### Pourquoi Hyprnux fournit sa propre libcamera
-
-Cette partie concerne les portables qui gardent libcamera. Sur l'OV08X40 derrière le CVS, la pile caméra Hyprnux prend sa place.
-
-libcamera est la bibliothèque qui transforme les données brutes du capteur en image, sur la carte graphique Intel. Avec le capteur OV08X40, la version que fournit Arch dessinait une grille rose sur l'image. Hyprnux fournit donc sa propre copie de libcamera 0.7.2, `hyprnux-camera`, avec des corrections, à la place de celle d'Arch :
-
-- Une petite image, comme un appel vidéo ou l'aperçu d'un navigateur, utilise maintenant tous les pixels du capteur, et non un sur plusieurs. Elle est moins bruitée, et un mur uni ne montre plus de grille, de bandes ni de colonnes.
-- Une image d'une autre forme que celle du capteur est prise au centre du capteur, et non depuis son bord gauche, et l'exposition et les couleurs sont mesurées sur cette même zone.
-- libcamera connaît maintenant l'OV08X40 : un nouveau réglage de luminosité arrive sur la bonne image.
-
-Les apps faites pour la libcamera d'Arch, à commencer par le module caméra de PipeWire, marchent avec cette copie sans changement. Hyprnux la garde jusqu'à ce que la libcamera d'Arch ait les mêmes corrections. Quand la prochaine version majeure de libcamera arrivera dans Arch, Hyprnux y portera ces corrections.
-
 ### Le témoin de la caméra
 
 Sur les portables qui ont la puce pont CVS, le petit témoin à côté de la caméra peut rester éteint pendant que la caméra filme. Le pilote Linux de la puce pont, `intel_cvs`, dit à la puce que l'ordinateur pilote le témoin, et aucune partie de Linux ne le pilote ensuite. Le pilote d'Intel dit à la puce de piloter le témoin elle-même. `hyprnux-camera-dkms` fait le même changement : le témoin devrait donc s'allumer pendant que la caméra filme et s'éteindre après.
@@ -174,7 +157,7 @@ Pour savoir quand une app utilise la caméra, regardez la barre : un point vert
 
 ### Vérifier
 
-Sur l'OV08X40 derrière le CVS :
+Avec la pile caméra installée :
 
 ```bash
 systemctl --user is-active hyprnux-camera-stack-relay
@@ -183,14 +166,6 @@ wpctl status
 ```
 
 La première commande affiche `active`. La deuxième montre les messages du service caméra. `wpctl status` liste **Hyprnux Camera** sous Video, Sources, et aucun périphérique libcamera.
-
-Sur les autres portables IPU6 :
-
-```bash
-journalctl --user -b -o cat -u wireplumber | grep 'Using tuning file'
-```
-
-Une fois la caméra ouverte une première fois, cette commande affiche le fichier de réglage qu'utilise libcamera. `wpctl status` liste la caméra sous Video, Sources.
 
 ### La retirer
 
@@ -205,20 +180,7 @@ Si pacman dit qu'un autre paquet a besoin de l'un d'eux, ajoutez ce paquet à la
 Sur les autres portables IPU6 :
 
 ```bash
-sudo pacman -R hyprnux-camera-tuning
-sudo pacman -S libcamera libcamera-ipa libcamera-tools
+sudo pacman -R hyprnux-camera-stack hyprnux-camera-relay hyprnux-camera-tuning
 ```
 
-La seconde commande remet la bibliothèque de la caméra d'Arch à la place de `hyprnux-camera` : répondez oui quand pacman propose de le retirer.
-
-Dans les deux cas, un fichier de réglage modifié est gardé avec l'extension `.pacsave`.
-
-#### Retirer libcamera
-
-Un portable avec l'OV08X40 derrière le CVS qui utilisait libcamera avant la garde après l'installation de la pile caméra : rien ne la retire seul. Retirez-la avec :
-
-```bash
-sudo pacman -R hyprnux-camera pipewire-libcamera
-```
-
-Puis redémarrez l'ordinateur, ou fermez la session et rouvrez-la.
+Un fichier de réglage modifié est gardé avec l'extension `.pacsave`.

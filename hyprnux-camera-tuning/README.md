@@ -14,67 +14,62 @@ sensor behind the IPU, not a USB webcam), whatever drives it:
   « Browsers »);
 - the camera's I2C buses for root only (see « Camera I2C buses: root
   only »);
-- on the machines that keep libcamera, its tuning, the settings of its
-  software ISP, the GPU that ISP uses and two WirePlumber rules for its
-  camera (see « The libcamera route »).
+- on the machines that keep libcamera (Arch's, unpatched), its tuning, the
+  GPU its software ISP uses and two WirePlumber rules for its camera
+  (see « The libcamera route »).
 
 This package has no library, no driver and no camera service. From
-`20261120.1` it depends on neither libcamera (`hyprnux-camera`,
+`20261120.1` it depends on neither the libcamera packages (`libcamera`,
 `pipewire-libcamera`) nor the Hyprnux camera stack (`hyprnux-camera-stack`):
-the stack depends on it, and the libcamera route's droplet installs
-libcamera next to it. A sensor or bridge whose kernel driver needs a fix
+the stack depends on it. A sensor or bridge whose kernel driver needs a fix
 gets it from [`hyprnux-camera-dkms`](../hyprnux-camera-dkms/README.md).
 
 ## The libcamera route
 
-An IPU6 machine with a sensor the Hyprnux camera stack does not describe
-(the OV02E10 behind the IVSC bridge, the OV08X40 without the CVS bridge, or
-any IPU6 ID other than 8086:7d19) stays on libcamera. The droplet
-`camera-ipu6-libcamera` (v1) installs `hyprnux-camera` and
-`pipewire-libcamera` there, on top of `camera-ipu6` (v2), which installs
-this package on every IPU6 machine. These files of this package serve that
-route:
+The Hyprnux camera stack serves the IPU6 machines: the droplet
+`camera-ipu6-stack` installs `hyprnux-camera-stack` and
+`hyprnux-camera-relay`, on top of `camera-ipu6`, which installs this package
+on every IPU6 machine. The files below are kept for the machines that still
+run Arch's libcamera (unpatched, with `pipewire-libcamera`). These files of
+this package serve that route:
 
 | Installed as | What it does there | Without it |
 |---|---|---|
 | `/etc/libcamera/ipa/simple/ov08x40.yaml`, `/etc/libcamera/ipa/softisp/ov08x40.yaml` (`backup`) | libcamera tuning of the OV08X40 (black level), read by libcamera's simple IPA when that sensor is there | libcamera's generic `uncalibrated.yaml` |
-| `/usr/share/hyprnux/camera/software-isp.conf` | Settings of the software ISP on the GPU: reduction `even-ceil` (a 4x4 block in 1080p), spatial denoise off, temporal denoise `t3`, no processed size under 1280x720. `hyprnux-camera`'s libcamera reads it at each start of the camera (patch 0009, fixed path) | the 2x2 block in 1080p, and 640x480 again by default in browsers |
 | `/usr/lib/systemd/user/wireplumber.service.d/50-hyprnux-camera-isp.conf` | WirePlumber's software ISP gets the Mesa EGL only, so it debayers on the Intel GPU | on a hybrid NVIDIA laptop, glvnd tries NVIDIA's EGL first: `debayerGPU failed`, then WirePlumber aborts (SIGABRT), no camera |
 | `monitor.libcamera.rules` of `50-hyprnux-camera.conf` | the front libcamera camera at `priority.session` 1100; no libcamera device for the infrared sensor `hm1092` | a v4l2loopback device at 1000 outranks the camera at 800; the infrared sensor shows as a second camera that offers no format |
 
 **On the Hyprnux camera stack route they do nothing.** libcamera is not
-installed there (droplet `camera-ov08x40-cvs` excludes
-`camera-ipu6-libcamera`), so nothing reads the tuning files or
-`software-isp.conf`, no software ISP runs inside WirePlumber for the EGL
-drop-in to steer, and the stack's own
+installed there (droplet `camera-ipu6-stack`), so nothing reads the tuning
+files, no software ISP runs inside WirePlumber for the EGL drop-in to steer,
+and the stack's own
 `packaging/wireplumber/52-hyprnux-camera-stack.conf`
 turns WirePlumber's libcamera monitor off, so `monitor.libcamera.rules`
 matches nothing. The stack's node ranks itself (`priority.session` 2000).
 
-**Proof.** `check()` runs `tests/test-software-isp-conf.sh`, which refuses a
-line with an unknown key or value, requires exactly one `min-size` line
-with the shipped `1280x720`, and first runs its checker on built-in witness
-lines (7 good ones must pass, 19 broken ones must fail). It runs
-`tests/test-wireplumber-conf.sh` on both sections (see « WirePlumber
-rules »). The measurements behind each value (the noise of the 4x4 block
-and of `t3`, the 640x480 default, the NVIDIA abort, the 48 IPU6 devices and
-the v4l2loopback rank, all of 2026-11-14 to 2026-11-16) are in this README
-as it stood at main `5f9389f1d`, sections « Camera defaults » and
-« Sensors ».
+**Proof.** `check()` runs `tests/test-wireplumber-conf.sh` on both sections
+(see « WirePlumber rules »). The measurements behind each value (the NVIDIA
+abort, the 48 IPU6 devices and the v4l2loopback rank, all of 2026-11-14 to
+2026-11-16) are in this README as it stood at main `5f9389f1d`, sections
+« Camera defaults » and « Sensors ».
 
 **How a setting changes.** Through this package, never by a command to
 type: change the line, build and release the package; the update replaces
-the file. `software-isp.conf` and the EGL drop-in are under `/usr`, not in
-`backup`. The tuning files are under `/etc`, in `backup`: an edited one
-stays, and the package's version arrives next to it as `.pacnew`.
-`hyprnux-camera` `20261116-2` is the first libcamera that reads every key of
-`software-isp.conf`; an older one ignores the lines it does not know, with
-a warning, and keeps its defaults.
+the file. The EGL drop-in is under `/usr`, not in `backup`. The tuning files
+are under `/etc`, in `backup`: an edited one stays, and the package's version
+arrives next to it as `.pacnew`.
 
-**When each takes effect.** The tuning files and `software-isp.conf` at the
-next start of the camera (`min-size` at WirePlumber's next start); the EGL
-drop-in and the WirePlumber rules at WirePlumber's next start. The package
-restarts nothing.
+**When each takes effect.** The tuning files at the next start of the
+camera; the EGL drop-in and the WirePlumber rules at WirePlumber's next
+start. The package restarts nothing.
+
+**No patched libcamera.** Hyprnux does not maintain patches on top of
+libcamera: the libcamera route uses Arch's `libcamera` and
+`pipewire-libcamera`, unpatched. The package `hyprnux-camera` (libcamera with
+eleven patches), the software ISP settings file `software-isp.conf` that
+only its libcamera read, and the test of that file left this package and
+this repository. Without them, Arch's libcamera uses its own defaults for
+the software ISP, and a browser gets 640x480 by default again.
 
 ## What left in 20261120.1
 
@@ -102,7 +97,6 @@ On the update, pacman removes those files. Their sources are in git at
 |---|---|
 | `/usr/share/wireplumber/wireplumber.conf.d/50-hyprnux-camera.conf` | WirePlumber rules: no device for the raw IPU6 nodes (both routes); the front libcamera camera first and no infrared libcamera device (libcamera route) |
 | `/etc/libcamera/ipa/simple/<sensor>.yaml`, `/etc/libcamera/ipa/softisp/<sensor>.yaml` | libcamera tuning for each sensor of `sensors/` (`backup`; libcamera route) |
-| `/usr/share/hyprnux/camera/software-isp.conf` | Settings of libcamera's software ISP (libcamera route) |
 | `/usr/lib/systemd/user/wireplumber.service.d/50-hyprnux-camera-isp.conf` | WirePlumber's software ISP gets the Mesa EGL only (libcamera route) |
 | `/usr/lib/firefox/browser/defaults/preferences/hyprnux-camera.js` | Firefox: camera through PipeWire |
 | `/etc/zen/defaults/pref/hyprnux-camera.js` | Zen: the same (`backup`) |
@@ -374,7 +368,7 @@ Every file acts on every machine this package is installed on:
   WirePlumber's devices; a machine without them is not matched;
 - the libcamera route's files act only where libcamera runs: a tuning file
   only when a sensor of its model is there, the rest only with
-  `hyprnux-camera` and WirePlumber's libcamera monitor;
+  libcamera and WirePlumber's libcamera monitor;
 - the browser files make Firefox, Zen and Chromium take every camera through
   PipeWire and the camera portal, a USB webcam too;
 - the I2C rule closes only the buses that carry a camera; every other bus
@@ -398,12 +392,10 @@ Every file is Hyprnux's (CC0-1.0); nothing is downloaded.
 | `70-hyprnux-camera-i2c.rules` | udev rule: camera I2C buses root only | `c0731fb1c039eefd26fdfb2e7a6ca50bc67b4f5a16ddeb424181cc2783471023` |
 | `i2c-camera-bus` | The rule's helper | `33b1bcd3f3ceb4dd40923c3ee987596e5bea068d8fcef5939ae5278b4f4ca9d0` |
 | `check-i2c-rights.sh` | Check of the rights of every bus | `476de01506486ebbd9011565117281a04ef616871a569e6a57eab2e41689957b` |
-| `50-hyprnux-camera.conf` | WirePlumber rules | `2fb148e7dcd4fafc43e3c79f92c46a77ecbde91a6ba05033931aba2de6bddc5c` |
-| `50-hyprnux-camera-isp.conf` | WirePlumber drop-in: Mesa EGL for the software ISP | `5ddea67b5763023694625490ee1f78b3e1be12a298e5c38b89ce8131e8efc332` |
-| `software-isp.conf` | Settings of libcamera's software ISP | `a2e49cfd6a1f1443a330e1a22b428f1983b674e0788733d96427fae508b8c0eb` |
-| `sensors/ov08x40/ov08x40.yaml` | libcamera tuning of the OV08X40 | `d9172356bffb1ced0f16f40f5bf6070b3b7e9899aba491da79cfbaba41ee0c9b` |
+| `50-hyprnux-camera.conf` | WirePlumber rules | `b7270784c77938072f2a33e8b8138a98f2fa2b277766bb1e330486063f736b1b` |
+| `50-hyprnux-camera-isp.conf` | WirePlumber drop-in: Mesa EGL for the software ISP | `ce377d0da66676ebe125642b94e2eadad4f1b0bc3ba3b13ebc71c2b77689678e` |
+| `sensors/ov08x40/ov08x40.yaml` | libcamera tuning of the OV08X40 | `58affe05226c5f8e702f0f84097e0ae6dcf1637d120ad49b108ba61d6910d5d3` |
 | `tests/test-i2c-camera-bus.sh` | Build test of the helper | `0bcdeb995c1092c4b66a22976877e14dc716c8ce8992e69228aef5bf40347715` |
-| `tests/test-software-isp-conf.sh` | Build test of `software-isp.conf` | `d37475167ccd76cd7d2a12ae2ebc45fed312546ced54b8b45b7ceb7e7a683a08` |
 | `tests/test-wireplumber-conf.sh` | Build test of `50-hyprnux-camera.conf` | `cdcd4cdf7bbed47b7b46fd94dd605cd1f0dc3669c4b8610383729349b34e5023` |
 
 All but the files under `sensors/` and `tests/` are in the PKGBUILD's
@@ -445,9 +437,8 @@ release: its file and its lines in the PKGBUILD. When no part is left,
 or tuning file is kept as `.pacsave`.
 
 - The WirePlumber rules: see « WirePlumber rules », « When to remove it ».
-- The libcamera tuning files, `software-isp.conf` and the EGL drop-in: when
-  no IPU6 machine stays on libcamera (droplet `camera-ipu6-libcamera`
-  gone), or each one on its own once libcamera does the same by default.
+- The libcamera tuning files and the EGL drop-in: when
+  no IPU6 machine runs Arch's libcamera any more, or each one on its own once libcamera does the same by default.
 - The browser files: when Firefox and Zen turn
   `media.webrtc.camera.allow-pipewire` on by default and Chromium turns
   `WebRtcPipeWireCamera` on.

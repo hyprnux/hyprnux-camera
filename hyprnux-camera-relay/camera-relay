@@ -48,8 +48,7 @@
 # applications list next to Hyprnux Camera. Through PipeWire, the camera
 # stays shared with browsers and other PipeWire applications.
 # Output: YUY2 (YUYV), which Chromium's and WebRTC's V4L2 code both read,
-# 1280x720 (the camera's size floor: the stack's first format, or the
-# floor of libcamera's software ISP settings), 30/1, square
+# 1280x720 (the camera's size floor: the stack's first format), 30/1, square
 # pixels (a picture of another shape gets side bands, it is not stretched).
 #
 # Cadence: 30 frames a second at most, and never a backlog.

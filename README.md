@@ -1,17 +1,16 @@
 # hyprnux-camera
 
-The camera of Hyprnux: the camera daemon with GPU image processing and its PipeWire relay, the patched libcamera, the DKMS drivers for the Intel IPU6 sensors, the camera defaults, and Gaze, the face authentication. This repository holds code and documentation only. The recipes that build its packages live in https://github.com/hyprnux/hyprnux-packages.
+The camera of Hyprnux: the camera daemon with GPU image processing and its PipeWire relay, the DKMS drivers for the Intel IPU6 sensors, the camera defaults, and Gaze, the face authentication. This repository holds code and documentation only. The recipes that build its packages live in https://github.com/hyprnux/hyprnux-packages.
 
 ## What it holds
 
 | Folder | What is in it |
 |---|---|
 | `hyprnux-camera-stack/` | The camera daemon with GPU image processing, the tools and the PipeWire relay, as one Cargo workspace. |
-| `hyprnux-camera/` | The `hyprnux-camera` package: libcamera with the Hyprnux GPU software ISP fixes and its signed IPA modules. |
 | `hyprnux-camera-dkms/` | The camera drivers fixed for Linux 7.3 (DKMS), one folder per driver. |
 | `hyprnux-camera-ir-dkms/` | The infrared camera driver (DKMS), one folder per driver. |
 | `hyprnux-camera-relay/` | The virtual camera fed from PipeWire on demand, for Discord and Electron apps. |
-| `hyprnux-camera-tuning/` | The camera defaults for the Intel IPU6: WirePlumber rules, libcamera tuning and software ISP settings. |
+| `hyprnux-camera-tuning/` | The camera defaults for the Intel IPU6: WirePlumber rules, libcamera tuning and the GPU choice for libcamera's software ISP. |
 | `hyprnux-gaze/` | Gaze: the face authentication daemon, command and PAM module, infrared only. |
 | `hyprnux-gaze-profile-ipu6-hm1092/` | The Gaze settings for the Intel IPU6 with the hm1092 infrared camera. |
 | `docs/` | The camera documentation: `camera.md` and `camera.fr.md`. |
@@ -27,7 +26,6 @@ The camera of Hyprnux: the camera daemon with GPU image processing and its PipeW
 | The library crates | Apache-2.0 | `LICENSE-APACHE` |
 | The preview launcher | BSD-2-Clause | `LICENSE-BSD-2-Clause` |
 | The documentation in `docs/` | CC-BY-SA-4.0 | `LICENSE-CC-BY-SA-4.0` |
-| The libcamera patches | The licenses of libcamera, listed in the recipe of `hyprnux-camera` | Those of libcamera, not in this repository |
 
 `hyprnux-gaze/` also declares `LicenseRef-InsightFace-commercial` for the face models it uses; they are not in this repository. The package `hyprnux-camera-relay` also ships v4l2-relayd (GPL-2.0-only), which its recipe downloads; it is not in this repository either. Each folder names its own license in the recipe of its package. Some folders keep their own license files with their crates.
 

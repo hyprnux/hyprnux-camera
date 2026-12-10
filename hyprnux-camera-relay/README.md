@@ -23,7 +23,7 @@ relay waits, asleep.
 The built-in camera of IPU6 laptops is not a webcam. The kernel gives 48 raw
 capture nodes named `ipu6` (Bayer data, no picture an app can show); the
 picture only exists after a camera service turns the raw frames into a
-picture (the Hyprnux camera stack, or libcamera's software ISP), and
+picture (the Hyprnux camera stack), and
 PipeWire carries it.
 
 - Browsers ask PipeWire (Firefox, Zen and Chromium are set up by
