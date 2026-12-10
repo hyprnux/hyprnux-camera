@@ -94,7 +94,9 @@ Some image data differs from one camera module to another: the color matrices, t
 | `/etc/hyprnux/camera/sensors/ov08x40.toml` | every user of this computer (edit it as root) |
 | `/usr/share/hyprnux/camera/sensors/ov08x40.toml` | the values the package ships, each with a comment that explains it. Do not edit it: an update replaces it. Copy lines from it. |
 
-Each setting wins alone: your file, then the computer's, then the shipped file. The shipped file lists every setting, those not measured yet as comments. Its color matrices are used at the strength of `matrix` (see "Image" below): with the default `0`, they change nothing. `ccm-2700 = []` removes one matrix. Your own file must stay under 1 KiB; a longer one is ignored.
+Each setting wins alone: your file, then the computer's, then the shipped file. The shipped file lists every setting, those not measured yet as comments. Its color matrices are used at the strength of `matrix` (see "Image" below): with the default `0`, they change nothing. `ccm-2700 = []` removes one matrix. Your own file must stay under 4 KiB; a longer one is ignored.
+
+For the OV08X40, Settings has a page for this: "Sensor calibration", an advanced page that shows while the camera in use has this sensor. It lists the values the camera uses (the color matrices and white locus by temperature, the lens shading, the black level and the sensor noise) and says, for each, whether the package supplies it, this computer's file sets it, or you set it. You change one value at a time, and each section's reset button takes its lines out of your file, so the camera goes back to the supplied values. The page writes your own file and keeps its other lines and comments. A list of numbers is typed on one line, separated by a comma and a space (`1, 0, 0, 0, 1, 0, 0, 0, 1`); a value the camera would ignore, or a file over the limit, is not saved.
 
 ## Defaults for one sensor
 

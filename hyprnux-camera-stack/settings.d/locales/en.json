@@ -290,6 +290,33 @@
       "description": "No effect at 720p and 1080p on automatic.",
       "info": "Removes the sensor's fine grid of dots.",
       "disabledReason": "This sensor has no pattern to correct."
+    },
+    "sensor": {
+      "name": "Sensor calibration",
+      "intro": "Values your camera uses",
+      "sections": {
+        "colour": "Colour correction at this temperature",
+        "white": "White balance at this temperature",
+        "shading": "Corner darkening",
+        "black": "Black level",
+        "noise": "Sensor noise"
+      },
+      "source": {
+        "package": "Supplied by the package",
+        "computer": "Set for this computer",
+        "user": "Set by you"
+      },
+      "shading": {
+        "red": "Red",
+        "green": "Green",
+        "blue": "Blue",
+        "centre": "Centre",
+        "strength": "Strength"
+      },
+      "noise": {
+        "byLight": "Noise by light level",
+        "inDark": "Noise in the dark"
+      }
     }
   }
 }

@@ -1,0 +1,317 @@
+{
+  "$schema": "https://docs.hyprnux.org/standard/schema/manifest-v1.schema.json",
+  "schemaVersion": 1,
+  "requires": ["providers@1"],
+  "app": "org.hyprnux.camera",
+  "id": "camera-sensor",
+  "name": "$camera.sensor.name",
+  "icon": "sliders-horizontal",
+  "category": "Hardware",
+  "order": 136,
+  "configFile": "~/.config/hyprnux/camera/sensors/ov08x40.toml",
+  "configFormat": "hyprnux-camera-sensor-toml",
+  "condition": { "key": "state-sensor", "eq": "ov08x40" },
+  "providers": {
+    "hyprnux-camera-sensor-toml": {
+      "exec": "/usr/lib/hyprnux-camera-stack/settings-provider",
+      "sha256": "3193b4c753bda6b13fb0013586060417a813d16a385556c5fc9abb603bb4ee7d",
+      "protocol": 1,
+      "interpreter": "/usr/bin/sh"
+    }
+  },
+  "sections": [
+    {
+      "id": "colour",
+      "title": "$camera.sensor.sections.colour",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        { "type": "info", "label": "", "value": "$camera.sensor.intro" },
+        { "type": "text", "key": "ccm-2700", "label": "2700 K" },
+        {
+          "type": "info",
+          "key": "source-ccm-2700",
+          "label": "",
+          "condition": { "key": "source-ccm-2700", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "ccm-2900", "label": "2900 K" },
+        {
+          "type": "info",
+          "key": "source-ccm-2900",
+          "label": "",
+          "condition": { "key": "source-ccm-2900", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "ccm-3700", "label": "3700 K" },
+        {
+          "type": "info",
+          "key": "source-ccm-3700",
+          "label": "",
+          "condition": { "key": "source-ccm-3700", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "ccm-4600", "label": "4600 K" },
+        {
+          "type": "info",
+          "key": "source-ccm-4600",
+          "label": "",
+          "condition": { "key": "source-ccm-4600", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "ccm-4800", "label": "4800 K" },
+        {
+          "type": "info",
+          "key": "source-ccm-4800",
+          "label": "",
+          "condition": { "key": "source-ccm-4800", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "ccm-5900", "label": "5900 K" },
+        {
+          "type": "info",
+          "key": "source-ccm-5900",
+          "label": "",
+          "condition": { "key": "source-ccm-5900", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "ccm-6500", "label": "6500 K" },
+        {
+          "type": "info",
+          "key": "source-ccm-6500",
+          "label": "",
+          "condition": { "key": "source-ccm-6500", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "ccm-6900", "label": "6900 K" },
+        {
+          "type": "info",
+          "key": "source-ccm-6900",
+          "label": "",
+          "condition": { "key": "source-ccm-6900", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "ccm-7100", "label": "7100 K" },
+        {
+          "type": "info",
+          "key": "source-ccm-7100",
+          "label": "",
+          "condition": { "key": "source-ccm-7100", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "ccm-7200", "label": "7200 K" },
+        {
+          "type": "info",
+          "key": "source-ccm-7200",
+          "label": "",
+          "condition": { "key": "source-ccm-7200", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "white",
+      "title": "$camera.sensor.sections.white",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        { "type": "text", "key": "locus-2850", "label": "2850 K" },
+        {
+          "type": "info",
+          "key": "source-locus-2850",
+          "label": "",
+          "condition": { "key": "source-locus-2850", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "locus-4000", "label": "4000 K" },
+        {
+          "type": "info",
+          "key": "source-locus-4000",
+          "label": "",
+          "condition": { "key": "source-locus-4000", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "locus-6500", "label": "6500 K" },
+        {
+          "type": "info",
+          "key": "source-locus-6500",
+          "label": "",
+          "condition": { "key": "source-locus-6500", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "shading",
+      "title": "$camera.sensor.sections.shading",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        { "type": "text", "key": "shading-red", "label": "$camera.sensor.shading.red" },
+        {
+          "type": "info",
+          "key": "source-shading-red",
+          "label": "",
+          "condition": { "key": "source-shading-red", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "shading-green", "label": "$camera.sensor.shading.green" },
+        {
+          "type": "info",
+          "key": "source-shading-green",
+          "label": "",
+          "condition": { "key": "source-shading-green", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "shading-blue", "label": "$camera.sensor.shading.blue" },
+        {
+          "type": "info",
+          "key": "source-shading-blue",
+          "label": "",
+          "condition": { "key": "source-shading-blue", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "shading-centre", "label": "$camera.sensor.shading.centre" },
+        {
+          "type": "info",
+          "key": "source-shading-centre",
+          "label": "",
+          "condition": { "key": "source-shading-centre", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "shading-strength", "label": "$camera.sensor.shading.strength" },
+        {
+          "type": "info",
+          "key": "source-shading-strength",
+          "label": "",
+          "condition": { "key": "source-shading-strength", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "black",
+      "title": "$camera.sensor.sections.black",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        { "type": "text", "key": "black-level", "label": "$camera.sensor.sections.black" },
+        {
+          "type": "info",
+          "key": "source-black-level",
+          "label": "",
+          "condition": { "key": "source-black-level", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "noise",
+      "title": "$camera.sensor.sections.noise",
+      "advanced": true,
+      "reset": true,
+      "controls": [
+        { "type": "text", "key": "noise-k", "label": "$camera.sensor.noise.byLight" },
+        {
+          "type": "info",
+          "key": "source-noise-k",
+          "label": "",
+          "condition": { "key": "source-noise-k", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        },
+        { "type": "text", "key": "noise-read", "label": "$camera.sensor.noise.inDark" },
+        {
+          "type": "info",
+          "key": "source-noise-read",
+          "label": "",
+          "condition": { "key": "source-noise-read", "in": ["package", "computer", "user"] },
+          "options": [
+            { "value": "package", "label": "$camera.sensor.source.package" },
+            { "value": "computer", "label": "$camera.sensor.source.computer" },
+            { "value": "user", "label": "$camera.sensor.source.user" }
+          ]
+        }
+      ]
+    }
+  ]
+}

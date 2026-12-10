@@ -356,7 +356,7 @@ fn every_field_is_refused_one_past_its_bound() -> Result {
         (K::OpenStream, vec![at(2143, [49])], "preset name"),
         (K::OpenStream, vec![at(2144, b"-")], "preset name"),
         (K::OpenStream, vec![at(2192, u16le(1025))], "preset text"),
-        (K::OpenStream, vec![at(3218, u16le(1025))], "sensor text"),
+        (K::OpenStream, vec![at(3218, u16le(4097))], "sensor text"),
         (K::OpenStream, vec![at(3220, [0xFF])], "sensor text"),
         (K::Cameras, vec![at(1193, [33])], "sensor name"),
         (K::Cameras, vec![at(1194, b"S")], "sensor name"),
@@ -423,8 +423,8 @@ fn the_1_1_texts_are_optional_and_checked() -> Result {
         assert!(UserPreset::new(name, String::new()).is_err(), "{name}");
     }
     assert!(UserPreset::new("night", "#".repeat(1025)).is_err());
-    assert!(SensorText::new("#".repeat(1024)).is_ok());
-    assert!(SensorText::new("#".repeat(1025)).is_err());
+    assert!(SensorText::new("#".repeat(4096)).is_ok());
+    assert!(SensorText::new("#".repeat(4097)).is_err());
     assert!(SensorName::new("ov08x40").is_ok());
     for name in ["", "OV08X40", "ov08x40/", &"s".repeat(33)] {
         assert!(SensorName::new(name).is_err(), "{name}");
@@ -492,13 +492,42 @@ fn the_1_1_texts_are_optional_and_checked() -> Result {
     Ok(())
 }
 
+/// The longest bodies are the ones with every 1.1 text at its longest, added
+/// up here from the field widths: the options (2-byte length), the flags
+/// byte, the preset (name with a 1-byte length, text with a 2-byte length)
+/// and the sensor text (2-byte length). OpenStream carries 92 bytes before
+/// the options, SetOptions 65.
+#[test]
+fn the_longest_bodies_fit_with_every_text_at_its_maximum() -> Result {
+    assert!(
+        SensorText::MAX_BYTES <= usize::from(u16::MAX),
+        "2-byte length"
+    );
+    let texts = (2 + StreamOptions::MAX_BYTES)
+        + 1
+        + (1 + UserPreset::NAME_MAX_BYTES)
+        + (2 + UserPreset::MAX_BYTES)
+        + (2 + SensorText::MAX_BYTES);
+    assert_eq!(texts, 7224);
+    assert_eq!(92 + texts, 7316);
+    assert!(92 + texts <= MAX_BODY_BYTES, "{} bytes", 92 + texts);
+    let samples = samples()?;
+    for (kind, before) in [(MessageKind::OpenStream, 92), (MessageKind::SetOptions, 65)] {
+        // The samples sit at every bound, so the encoded body is the sum.
+        let body = encoded(sample(&samples, kind)?).len() - HEADER_BYTES;
+        assert_eq!(body, before + texts, "{kind:?}");
+        assert!(body <= MAX_BODY_BYTES, "{kind:?}: {body} bytes");
+    }
+    Ok(())
+}
+
 #[test]
 fn the_bounds_themselves_are_accepted() -> Result {
     let samples = samples()?;
     // The samples sit at every bound: 64-byte names and ids, 8 cameras of 16
     // sizes with 32-byte sensor names, 2048 bytes of options with a 48-byte
-    // preset name and two 1024-byte texts, 8 slots with 16 descriptors, slot
-    // 7.
+    // preset name, a 1024-byte preset text and a 4096-byte sensor text, 8
+    // slots with 16 descriptors, slot 7.
     for envelope in &samples {
         let kind = envelope.message().kind();
         decode(&encoded(envelope), dup_fds(envelope)?, kind.sender())?;

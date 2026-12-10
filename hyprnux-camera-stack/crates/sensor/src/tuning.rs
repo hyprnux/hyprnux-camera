@@ -79,8 +79,10 @@ pub const DIR: &str = "sensors";
 /// A larger file is not read.
 pub const MAX_BYTES: u64 = 64 * 1024;
 
-/// The most the relay sends of the user's file.
-pub const USER_MAX_BYTES: usize = 1024;
+/// The most the relay sends of the user's file (the protocol's
+/// `SensorText::MAX_BYTES`: the two crates do not depend on each other, so
+/// a test in the relay holds them equal).
+pub const USER_MAX_BYTES: usize = 4096;
 
 /// The matrices' temperature while no white locus gives one, when no level
 /// names `ccm-fallback-kelvin`.
@@ -134,6 +136,66 @@ impl fmt::Display for Note {
             write!(f, "{}:{}: {}", self.path.display(), self.line, self.message)
         } else {
             write!(f, "{}: {}", self.path.display(), self.message)
+        }
+    }
+}
+
+/// A level of the sensor's values, lowest first: the order the loader
+/// merges them in ([`Levels::winner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// The sensor file (`sensors/<sensor>.yaml`).
+    Base,
+    /// The package's `sensors/<sensor>.toml`.
+    General,
+    /// The module's calibration file.
+    Module,
+    /// The computer's `sensors/<sensor>.toml`.
+    Computer,
+    /// The user's text.
+    User,
+}
+
+/// What a key of these files stands for, as far as the levels' order goes.
+enum Group {
+    /// `ccm-<kelvin>`.
+    Matrix(u32),
+    /// `locus-<kelvin>`.
+    Locus(u32),
+    /// `ccm-fallback-kelvin`.
+    Fallback,
+    /// A `shading-*` key.
+    Shading,
+    /// A value of the sensor file the levels replace.
+    Image,
+    /// Not a key of these files.
+    Unknown,
+}
+
+impl Group {
+    fn of(key: &str) -> Group {
+        match key {
+            "ccm-fallback-kelvin" => Group::Fallback,
+            "shading-red" | "shading-green" | "shading-blue" | "shading-centre"
+            | "shading-strength" => Group::Shading,
+            "black-level"
+            | "noise-k"
+            | "noise-read"
+            | "noise-at-analogue"
+            | "noise-at-digital"
+            | "quad-min-level"
+            | "quad-warm-up"
+            | "quad-ema"
+            | "quad-cap"
+            | "quad-bound"
+            | "gain-unity-code"
+            | "delay-exposure"
+            | "delay-analogue-gain" => Group::Image,
+            _ => match (suffix_kelvin(key, "ccm-"), suffix_kelvin(key, "locus-")) {
+                (Some(Ok(kelvin)), _) => Group::Matrix(kelvin),
+                (_, Some(Ok(kelvin))) => Group::Locus(kelvin),
+                _ => Group::Unknown,
+            },
         }
     }
 }
@@ -248,6 +310,83 @@ impl TuningLayer {
     /// The whole file was ignored ([`Note::is_whole_file`]).
     pub fn ignored_whole(&self) -> bool {
         self.notes.iter().any(Note::is_whole_file)
+    }
+
+    /// This level holds a good value for `key`, spelled as in the file. A
+    /// removal (`ccm-2700 = []`) counts: it says something to the levels
+    /// below. A value the reader ignored, and a key it does not know, do not.
+    pub fn names(&self, key: &str) -> bool {
+        let image = &self.image;
+        match key {
+            "shading-red" => self.shading.red.is_some(),
+            "shading-green" => self.shading.green.is_some(),
+            "shading-blue" => self.shading.blue.is_some(),
+            "shading-centre" => self.shading.centre.is_some(),
+            "shading-strength" => self.shading.strength.is_some(),
+            "black-level" => image.black.is_some(),
+            "noise-k" => image.noise_k.is_some(),
+            "noise-read" => image.noise_read.is_some(),
+            "noise-at-analogue" => image.noise_analogue.is_some(),
+            "noise-at-digital" => image.noise_digital.is_some(),
+            "quad-min-level" => image.quad_min_level.is_some(),
+            "quad-warm-up" => image.quad_warm_up.is_some(),
+            "quad-ema" => image.quad_ema.is_some(),
+            "quad-cap" => image.quad_cap.is_some(),
+            "quad-bound" => image.quad_bound.is_some(),
+            "gain-unity-code" => image.gain_unity.is_some(),
+            "delay-exposure" => image.delay_exposure.is_some(),
+            "delay-analogue-gain" => image.delay_analogue.is_some(),
+            _ => match Group::of(key) {
+                Group::Matrix(kelvin) => self.ccm.contains_key(&kelvin),
+                Group::Locus(kelvin) => self.locus.contains_key(&kelvin),
+                Group::Fallback => self.fallback.is_some(),
+                Group::Shading | Group::Image | Group::Unknown => false,
+            },
+        }
+    }
+
+    /// The value this level holds for `key`, as numbers separated by `, `
+    /// (`1.5, -0.2, 0`), the form a page edits it in; `None` when the level
+    /// holds no value for it, a removal (`[]`) included.
+    pub fn show(&self, key: &str) -> Option<String> {
+        let image = &self.image;
+        let whole = |values: [u32; 4]| join_numbers(values.map(f64::from));
+        match key {
+            "shading-red" => self.shading.red.map(join_numbers),
+            "shading-green" => self.shading.green.map(join_numbers),
+            "shading-blue" => self.shading.blue.map(join_numbers),
+            "shading-centre" => self.shading.centre.map(join_numbers),
+            "shading-strength" => self.shading.strength.map(|v| join_numbers([v])),
+            "black-level" => image.black.map(whole),
+            "noise-k" => image.noise_k.map(|v| join_numbers([v])),
+            "noise-read" => image.noise_read.map(|v| join_numbers([v])),
+            "noise-at-analogue" => image.noise_analogue.map(|v| join_numbers([f64::from(v)])),
+            "noise-at-digital" => image.noise_digital.map(|v| join_numbers([f64::from(v)])),
+            "quad-min-level" => image.quad_min_level.map(|v| join_numbers([v])),
+            "quad-warm-up" => image.quad_warm_up.map(|v| join_numbers([f64::from(v)])),
+            "quad-ema" => image.quad_ema.map(|v| join_numbers([v])),
+            "quad-cap" => image.quad_cap.map(|v| join_numbers([v])),
+            "quad-bound" => image.quad_bound.map(|v| join_numbers([v])),
+            "gain-unity-code" => image.gain_unity.map(|v| join_numbers([f64::from(v)])),
+            "delay-exposure" => image.delay_exposure.map(|v| join_numbers([f64::from(v)])),
+            "delay-analogue-gain" => image.delay_analogue.map(|v| join_numbers([f64::from(v)])),
+            _ => match Group::of(key) {
+                Group::Matrix(kelvin) => self
+                    .ccm
+                    .get(&kelvin)
+                    .copied()
+                    .flatten()
+                    .map(|m| join_numbers(m.rows().into_iter().flatten())),
+                Group::Locus(kelvin) => self
+                    .locus
+                    .get(&kelvin)
+                    .copied()
+                    .flatten()
+                    .map(|[r, b]| join_numbers([r.get(), b.get()])),
+                Group::Fallback => self.fallback.map(|k| join_numbers([f64::from(k)])),
+                Group::Shading | Group::Image | Group::Unknown => None,
+            },
+        }
     }
 
     /// This read, or when the whole file was ignored, `last`'s keys (the
@@ -692,6 +831,59 @@ fn edit<T: Copy>(table: &mut Vec<(f64, T)>, keys: &BTreeMap<u32, Option<T>>) {
     }
 }
 
+/// Whether one of `mireds` is the temperature `kelvin` (as [`edit`] matches).
+fn at_kelvin(kelvin: u32, mut mireds: impl Iterator<Item = f64>) -> bool {
+    let at = mired_of(kelvin);
+    mireds.any(|m| (m - at).abs() <= 1e-9)
+}
+
+/// Whether `key` is a key of these files (its value may still be refused):
+/// a colour matrix or white at a temperature the files take, or one of the
+/// fixed names.
+pub fn knows(key: &str) -> bool {
+    !matches!(Group::of(key), Group::Unknown)
+}
+
+/// `values` as text, each in its shortest exact decimal form, separated by
+/// `, ` (a whole number shows no fraction).
+fn join_numbers(values: impl IntoIterator<Item = f64>) -> String {
+    values
+        .into_iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The value of `key` in a module's calibration, as [`TuningLayer::show`]
+/// writes it: its matrix or white at that temperature.
+fn module_text(module: &Calibration, key: &str) -> Option<String> {
+    match Group::of(key) {
+        Group::Matrix(kelvin) => module
+            .ccm()
+            .iter()
+            .find(|entry| at_kelvin(kelvin, std::iter::once(entry.mired.get())))
+            .map(|entry| join_numbers(entry.m.rows().into_iter().flatten())),
+        Group::Locus(kelvin) => module
+            .locus()
+            .points()
+            .iter()
+            .find(|point| at_kelvin(kelvin, std::iter::once(point.mired.get())))
+            .map(|point| join_numbers([point.r.get(), point.b.get()])),
+        _ => None,
+    }
+}
+
+/// The value of `key` in the sensor file, for the keys a page shows; `None`
+/// for the others.
+fn base_text(base: &SensorDescription, key: &str) -> Option<String> {
+    match key {
+        "black-level" => Some(join_numbers(base.black_level().levels().map(f64::from))),
+        "noise-k" => Some(join_numbers([base.noise().k_dn_per_e()])),
+        "noise-read" => Some(join_numbers([base.noise().read_dn2()])),
+        _ => None,
+    }
+}
+
 /// The levels of one sensor, each optional, lowest first.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Levels<'a> {
@@ -712,6 +904,66 @@ impl Levels<'_> {
     /// The TOML levels above the module's.
     fn above_module(&self) -> impl Iterator<Item = &TuningLayer> {
         [self.computer, self.user].into_iter().flatten()
+    }
+
+    /// The level whose value of `key` (spelled as in the files) is the one
+    /// in force, by the rules [`Levels::colour`] and [`Levels::description`]
+    /// merge with, so that a page showing the values says the loader's own
+    /// answer: each key wins alone, highest level first. The module's
+    /// matrices and whites replace the general file's whole, and a module
+    /// holds the shading unless a level above it names a shading key. `None`
+    /// when no level gives the key a value (the colour keys, then, take the
+    /// built-in behaviour) or when it is not a key of these files; a value
+    /// of the sensor file no TOML level replaces is the [`Level::Base`]'s.
+    pub fn winner(&self, key: &str) -> Option<Level> {
+        let named = |layer: Option<&TuningLayer>| layer.is_some_and(|l| l.names(key));
+        if named(self.user) {
+            return Some(Level::User);
+        }
+        if named(self.computer) {
+            return Some(Level::Computer);
+        }
+        match (Group::of(key), self.module) {
+            (Group::Matrix(kelvin), Some(module)) => {
+                at_kelvin(kelvin, module.ccm().iter().map(|entry| entry.mired.get()))
+                    .then_some(Level::Module)
+            }
+            (Group::Locus(kelvin), Some(module)) => at_kelvin(
+                kelvin,
+                module
+                    .locus()
+                    .points()
+                    .iter()
+                    .map(|point| point.mired.get()),
+            )
+            .then_some(Level::Module),
+            (Group::Shading, Some(_)) if !self.above_module().any(|l| l.shading.any()) => None,
+            (Group::Matrix(_) | Group::Locus(_) | Group::Fallback | Group::Shading, _) => {
+                named(self.general).then_some(Level::General)
+            }
+            (Group::Image, _) => Some(if named(self.general) {
+                Level::General
+            } else {
+                Level::Base
+            }),
+            (Group::Unknown, _) => None,
+        }
+    }
+
+    /// The value in force for `key` as numbers separated by `, `
+    /// ([`TuningLayer::show`]): the winner's own ([`Levels::winner`]); for a
+    /// value of the sensor file, `base`'s, for the keys a page shows
+    /// (`black-level`, `noise-k`, `noise-read`). `None` when no level gives
+    /// the key a value, when the winner removed it, or for another value of
+    /// the sensor file.
+    pub fn in_force(&self, key: &str, base: &SensorDescription) -> Option<String> {
+        match self.winner(key)? {
+            Level::User => self.user.and_then(|layer| layer.show(key)),
+            Level::Computer => self.computer.and_then(|layer| layer.show(key)),
+            Level::General => self.general.and_then(|layer| layer.show(key)),
+            Level::Module => self.module.and_then(|module| module_text(module, key)),
+            Level::Base => base_text(base, key),
+        }
     }
 
     /// The colour data of `sensor`, and what the merge refused (one line
@@ -1091,8 +1343,309 @@ mod tests {
         let kept = broken.clone().or_last_good(Some(&l));
         assert_eq!(kept.ccm, l.ccm);
         assert_eq!(kept.notes, broken.notes);
-        let long = "# x\n".repeat(300);
+        let long = "# x\n".repeat(USER_MAX_BYTES / 4 + 1);
         assert!(read_user(Path::new("user"), &long).ignored_whole());
+    }
+
+    /// The user's text is read up to 4096 bytes, as the protocol carries it:
+    /// one byte more and the whole text is ignored, with one note.
+    #[test]
+    fn the_user_text_is_read_up_to_4096_bytes() {
+        assert_eq!(USER_MAX_BYTES, 4096);
+        let comment = |bytes: usize| format!("{}\n", "#".repeat(bytes - 1));
+        let at_limit = comment(4096);
+        assert_eq!(at_limit.len(), 4096);
+        let read = read_user(Path::new("user"), &at_limit);
+        assert!(read.notes.is_empty() && !read.ignored_whole(), "{read:?}");
+        // A key near the end of a file of exactly that size still counts.
+        let with_key = format!("{}ccm-5000 = []\n", comment(4096 - "ccm-5000 = []\n".len()));
+        assert_eq!(with_key.len(), 4096);
+        assert!(read_user(Path::new("user"), &with_key).names("ccm-5000"));
+        let over = comment(4097);
+        assert_eq!(over.len(), 4097);
+        let refused = read_user(Path::new("user"), &over);
+        assert!(refused.ignored_whole() && refused.is_empty());
+        assert_eq!(refused.notes.len(), 1, "{:?}", refused.notes);
+    }
+
+    #[test]
+    fn a_level_names_the_keys_it_reads_and_only_those() {
+        let l = layer(
+            "ccm-5000 = []\nlocus-3000 = [0.5, 0.6]\nshading-centre = [2, 0]\n\
+             black-level = [64, 64, 64, 64]\nnoise-k = 0\nnoise-read = 13.81\nbogus = 1\n\
+             ccm-fallback-kelvin = 4000\nshading-strength = 0.5\n",
+        );
+        for named in [
+            "ccm-5000",
+            "locus-3000",
+            "black-level",
+            "noise-read",
+            "ccm-fallback-kelvin",
+            "shading-strength",
+        ] {
+            assert!(l.names(named), "{named}");
+        }
+        // Out of range (ignored), not set, unknown, or not a key at all.
+        for unnamed in [
+            "shading-centre",
+            "noise-k",
+            "ccm-6500",
+            "locus-5000",
+            "bogus",
+            "ccm-90",
+            "",
+        ] {
+            assert!(!l.names(unnamed), "{unnamed}");
+        }
+    }
+
+    /// Which level wins each key, with the general file alone: the package's
+    /// matrices and fallback, the sensor file's own values for the keys the
+    /// levels may replace, nothing for the white locus and the shading.
+    #[test]
+    fn the_general_file_alone_wins_what_it_names_and_the_sensor_file_the_rest() {
+        let shipped = layer(SHIPPED);
+        let levels = Levels {
+            general: Some(&shipped),
+            ..Levels::default()
+        };
+        assert_eq!(levels.winner("ccm-2700"), Some(Level::General));
+        assert_eq!(levels.winner("ccm-7200"), Some(Level::General));
+        assert_eq!(levels.winner("ccm-fallback-kelvin"), Some(Level::General));
+        assert_eq!(levels.winner("ccm-3000"), None);
+        assert_eq!(levels.winner("locus-2850"), None);
+        assert_eq!(levels.winner("shading-red"), None);
+        for key in [
+            "black-level",
+            "noise-k",
+            "noise-read",
+            "quad-ema",
+            "delay-exposure",
+        ] {
+            assert_eq!(levels.winner(key), Some(Level::Base), "{key}");
+        }
+        assert_eq!(levels.winner("bogus"), None);
+        assert_eq!(levels.winner("ccm-90"), None);
+        // No level at all: only the sensor file's own values.
+        assert_eq!(Levels::default().winner("ccm-2700"), None);
+        assert_eq!(Levels::default().winner("noise-k"), Some(Level::Base));
+    }
+
+    /// The computer's file over the general one, the user's over both, and
+    /// a value the reader ignores gives its level up to the one below.
+    #[test]
+    fn the_user_wins_over_the_computer_and_the_computer_over_the_package() {
+        let general =
+            layer("noise-k = 3.0\nquad-ema = 0.5\nccm-2700 = [1, 0, 0, 0, 1, 0, 0, 0, 1]\n");
+        let computer = layer("noise-k = 4.0\nblack-level = [60, 61, 62, 63]\nccm-2700 = []\n");
+        let user = read_user(
+            Path::new("user"),
+            "quad-ema = 7\nnoise-k = 5.0\nlocus-2850 = [0.7, 0.4]\n",
+        );
+        assert_eq!(user.notes.len(), 1, "quad-ema = 7 is out of range");
+        let levels = Levels {
+            general: Some(&general),
+            computer: Some(&computer),
+            user: Some(&user),
+            ..Levels::default()
+        };
+        assert_eq!(levels.winner("noise-k"), Some(Level::User));
+        assert_eq!(levels.winner("locus-2850"), Some(Level::User));
+        // The user's quad-ema was ignored: the package's holds.
+        assert_eq!(levels.winner("quad-ema"), Some(Level::General));
+        assert_eq!(levels.winner("black-level"), Some(Level::Computer));
+        // A removal is a value that wins: the computer takes the matrix out.
+        assert_eq!(levels.winner("ccm-2700"), Some(Level::Computer));
+        assert_eq!(levels.winner("noise-read"), Some(Level::Base));
+        // The same answer the loader gives: its description has the user's
+        // noise-k, the computer's black level, the package's quad-ema.
+        let d = levels.description(yaml_path(), YAML).unwrap();
+        assert_eq!(d.noise().k_dn_per_e(), 5.0);
+        assert_eq!(d.black_level().levels(), [60, 61, 62, 63]);
+        assert_eq!(d.quad_field().map(|q| q.ema()), Some(0.5));
+        let (colour, _) = levels.colour(&name());
+        assert!(colour.ccm().is_empty(), "the removal is in force");
+        // Without the user's text, the computer's value is in force.
+        let without = Levels {
+            user: None,
+            ..levels
+        };
+        assert_eq!(without.winner("noise-k"), Some(Level::Computer));
+        assert_eq!(without.winner("locus-2850"), None);
+    }
+
+    /// The module's matrices, whites and shading, and the levels above them.
+    #[test]
+    fn the_module_wins_its_groups_unless_a_level_above_names_the_key() {
+        let calib = Calibration::from_yaml(
+            Path::new("ov08x40.test.calib.yaml"),
+            calibration_yaml().as_bytes(),
+        )
+        .unwrap();
+        let general = layer(
+            "ccm-2700 = [1.2, -0.1, -0.1, 0, 1, 0, 0, 0, 1]\nlocus-2850 = [0.7, 0.4]\n\
+             shading-red = [0.5, 0, 0]\nccm-fallback-kelvin = 4000\n",
+        );
+        let computer = layer("ccm-6500 = []\nlocus-6500 = [0.45, 0.75]\n");
+        let levels = Levels {
+            general: Some(&general),
+            module: Some(&calib),
+            computer: Some(&computer),
+            ..Levels::default()
+        };
+        // The module replaced the general file's matrices whole: 2700 is
+        // gone, 2850 is the module's, 6500 is removed by the computer.
+        assert_eq!(levels.winner("ccm-2700"), None);
+        assert_eq!(levels.winner("ccm-2850"), Some(Level::Module));
+        assert_eq!(levels.winner("ccm-6500"), Some(Level::Computer));
+        // The same for the whites: the computer replaces 6500.
+        assert_eq!(levels.winner("locus-2850"), Some(Level::Module));
+        assert_eq!(levels.winner("locus-6500"), Some(Level::Computer));
+        // The fallback is not the module's.
+        assert_eq!(levels.winner("ccm-fallback-kelvin"), Some(Level::General));
+        // The module holds the shading while no level above it names a key.
+        assert_eq!(levels.winner("shading-red"), None);
+        let (colour, notes) = levels.colour(&name());
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(colour.lsc(), calib.lsc());
+        assert_eq!(colour.ccm().len(), 1);
+        // A shading key above it brings the radial keys back, each from its
+        // highest level.
+        let user = layer("shading-strength = 0.5\n");
+        let levels = Levels {
+            user: Some(&user),
+            ..levels
+        };
+        assert_eq!(levels.winner("shading-strength"), Some(Level::User));
+        assert_eq!(levels.winner("shading-red"), Some(Level::General));
+        assert_eq!(levels.winner("shading-blue"), None);
+        let (colour, _) = levels.colour(&name());
+        assert_ne!(colour.lsc(), calib.lsc());
+    }
+
+    #[test]
+    fn the_files_know_their_fixed_keys_and_the_temperatures_in_range() {
+        for key in [
+            "ccm-2700",
+            "locus-6500",
+            "ccm-fallback-kelvin",
+            "shading-red",
+            "black-level",
+            "noise-k",
+            "quad-ema",
+            "delay-exposure",
+        ] {
+            assert!(knows(key), "{key}");
+        }
+        for key in [
+            "",
+            "ccm-",
+            "ccm-90",
+            "ccm-10001",
+            "locus-abc",
+            "bogus",
+            "CCM-2700",
+        ] {
+            assert!(!knows(key), "{key}");
+        }
+    }
+
+    /// A level's values as numbers separated by `, `, the form a page edits.
+    #[test]
+    fn a_level_shows_its_values_as_numbers_a_page_edits() {
+        let l = layer(
+            "ccm-2700 = [1.2, -0.1, -0.1, 0, 1, 0, 0, 0, 1]\nlocus-2850 = [0.7, 0.4]\n\
+             shading-red = [0.5, 0, 0]\nshading-centre = [0.25, -0.5]\nshading-strength = 0.5\n\
+             black-level = [64, 65, 66, 67]\nnoise-k = 2.93\nnoise-read = 13.81\n\
+             ccm-fallback-kelvin = 4000\nccm-5000 = []\n",
+        );
+        assert!(l.notes.is_empty(), "{:?}", l.notes);
+        for (key, shown) in [
+            ("ccm-2700", "1.2, -0.1, -0.1, 0, 1, 0, 0, 0, 1"),
+            ("locus-2850", "0.7, 0.4"),
+            ("shading-red", "0.5, 0, 0"),
+            ("shading-centre", "0.25, -0.5"),
+            ("shading-strength", "0.5"),
+            ("black-level", "64, 65, 66, 67"),
+            ("noise-k", "2.93"),
+            ("noise-read", "13.81"),
+            ("ccm-fallback-kelvin", "4000"),
+        ] {
+            assert_eq!(l.show(key).as_deref(), Some(shown), "{key}");
+        }
+        // A removal, a key not set, a key not known: nothing to show.
+        for key in [
+            "ccm-5000",
+            "ccm-6500",
+            "locus-5000",
+            "shading-blue",
+            "bogus",
+            "",
+        ] {
+            assert_eq!(l.show(key), None, "{key}");
+        }
+        // What is shown, typed back, is the same value.
+        let again = layer(&format!(
+            "ccm-2700 = [{}]\nblack-level = [{}]\n",
+            l.show("ccm-2700").unwrap(),
+            l.show("black-level").unwrap()
+        ));
+        assert!(again.notes.is_empty(), "{:?}", again.notes);
+        assert_eq!(again.ccm.get(&2700), l.ccm.get(&2700));
+        assert_eq!(again.image.black, l.image.black);
+    }
+
+    /// The value in force is the winner's, the sensor file's own value for
+    /// the keys a page shows when no TOML level names one.
+    #[test]
+    fn the_value_in_force_is_the_winners_text() {
+        let base = SensorDescription::from_yaml(yaml_path(), YAML).unwrap();
+        let shipped = layer(SHIPPED);
+        let computer = layer("noise-k = 4.5\nccm-2900 = []\n");
+        let user = read_user(
+            Path::new("user"),
+            "black-level = [60, 61, 62, 63]\nccm-2700 = [1, 0, 0, 0, 1, 0, 0, 0, 1]\n",
+        );
+        let levels = Levels {
+            general: Some(&shipped),
+            computer: Some(&computer),
+            user: Some(&user),
+            ..Levels::default()
+        };
+        let in_force = |key: &str| levels.in_force(key, &base);
+        // The user's, the computer's, the package's, the sensor file's own.
+        assert_eq!(in_force("black-level").as_deref(), Some("60, 61, 62, 63"));
+        assert_eq!(
+            in_force("ccm-2700").as_deref(),
+            Some("1, 0, 0, 0, 1, 0, 0, 0, 1")
+        );
+        assert_eq!(in_force("noise-k").as_deref(), Some("4.5"));
+        assert_eq!(
+            in_force("ccm-3700").as_deref(),
+            Some("1.3584, -0.3024, -0.0561, -0.1525, 1.3518, -0.1993, -0.0366, -0.513, 1.5495")
+        );
+        assert_eq!(in_force("ccm-fallback-kelvin").as_deref(), Some("5000"));
+        assert_eq!(in_force("noise-read").as_deref(), Some("13.81"));
+        // A removal leaves nothing in force; so does a key no level sets,
+        // an unknown key, and a value of the sensor file no page shows.
+        assert_eq!(levels.winner("ccm-2900"), Some(Level::Computer));
+        assert_eq!(in_force("ccm-2900"), None);
+        assert_eq!(in_force("locus-2850"), None);
+        assert_eq!(in_force("bogus"), None);
+        assert_eq!(in_force("quad-ema"), None);
+        // Without the user's level: the level below speaks.
+        let below = Levels {
+            user: None,
+            ..levels
+        };
+        assert_eq!(
+            below.in_force("black-level", &base).as_deref(),
+            Some("64, 64, 64, 64")
+        );
+        assert_eq!(
+            below.in_force("ccm-2700", &base).as_deref(),
+            Some("1.3536, -0.2567, -0.0969, -0.1974, 1.3102, -0.1128, -0.1205, -0.6913, 1.8117")
+        );
     }
 
     #[test]

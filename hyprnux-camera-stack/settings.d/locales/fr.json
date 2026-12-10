@@ -290,6 +290,33 @@
       "description": "Sans effet à 720p et 1080p en automatique.",
       "info": "Retire la fine grille de points du capteur.",
       "disabledReason": "Ce capteur n’a pas de motif à corriger."
+    },
+    "sensor": {
+      "name": "Étalonnage du capteur",
+      "intro": "Valeurs utilisées par votre caméra",
+      "sections": {
+        "colour": "Correction des couleurs à cette température",
+        "white": "Balance des blancs à cette température",
+        "shading": "Assombrissement des coins",
+        "black": "Niveau de noir",
+        "noise": "Bruit du capteur"
+      },
+      "source": {
+        "package": "Fournie par le paquet",
+        "computer": "Réglée pour cet ordinateur",
+        "user": "Réglée par vous"
+      },
+      "shading": {
+        "red": "Rouge",
+        "green": "Vert",
+        "blue": "Bleu",
+        "centre": "Centre",
+        "strength": "Intensité"
+      },
+      "noise": {
+        "byLight": "Bruit selon la lumière",
+        "inDark": "Bruit dans le noir"
+      }
     }
   }
 }

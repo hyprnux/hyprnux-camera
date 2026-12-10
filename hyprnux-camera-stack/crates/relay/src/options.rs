@@ -11,7 +11,7 @@
 //!   `presets/` holds it (the daemon reads the shipped and machine ones
 //!   itself): its good keys and its `sensor` line, at most 1024 bytes;
 //! - the text of `sensors/<sensor>.toml` for the camera's sensor, checked
-//!   with the daemon's reader first, at most 1024 bytes.
+//!   with the daemon's reader first, at most 4096 bytes.
 //!
 //! The preset and the sensor text go on a 1.1 connection only (the flow
 //! drops them for a 1.0 daemon).
@@ -148,7 +148,7 @@ impl UserSettings {
     }
 
     /// The text of `<dir>/sensors/<sensor>.toml` when the daemon's reader
-    /// takes it; a file it ignores whole, or over 1024 bytes, keeps its
+    /// takes it; a file it ignores whole, or over 4096 bytes, keeps its
     /// last good text. A file that is gone sends nothing.
     fn sensor_text(&mut self, dir: &Path, sensor: &SensorName) -> Option<SensorText> {
         let path = dir
@@ -345,14 +345,26 @@ mod tests {
         let sent = user.options(Some(&sensor));
         assert_eq!(sent.sensor().unwrap().as_str(), good);
         assert!(user.options(None).sensor().is_none());
-        // Not TOML, then over 1024 bytes: the last good text.
+        // Not TOML, then over 4096 bytes: the last good text.
         std::fs::write(&path, "ccm-fallback-kelvin = [\n").unwrap();
         assert_eq!(user.options(Some(&sensor)).sensor().unwrap().as_str(), good);
-        std::fs::write(&path, "#\n".repeat(600)).unwrap();
+        std::fs::write(&path, "#\n".repeat(SensorText::MAX_BYTES / 2 + 1)).unwrap();
         assert_eq!(user.options(Some(&sensor)).sensor().unwrap().as_str(), good);
+        // Exactly 4096 bytes of comments is sent, as the page may write.
+        let full = "#\n".repeat(SensorText::MAX_BYTES / 2);
+        std::fs::write(&path, &full).unwrap();
+        assert_eq!(user.options(Some(&sensor)).sensor().unwrap().as_str(), full);
         // Gone: nothing.
         std::fs::remove_file(&path).unwrap();
         assert!(user.options(Some(&sensor)).sensor().is_none());
+    }
+
+    /// The sensor crate and the protocol each hold the size limit of the
+    /// user's sensor text (they do not depend on each other): this crate
+    /// depends on both, so it is where a drift is caught.
+    #[test]
+    fn the_sensor_text_limit_is_the_same_in_the_protocol_and_the_readers() {
+        assert_eq!(tuning::USER_MAX_BYTES, SensorText::MAX_BYTES);
     }
 
     #[test]

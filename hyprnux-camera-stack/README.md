@@ -50,7 +50,7 @@ cadence, and each image's timestamp carries it.
 | `/usr/bin/hyprnux-camera-stack-relay` | The relay that publishes the camera in PipeWire. |
 | `/usr/bin/hyprnux-camera-stack-tool` | Checks a settings file (`settings --check FILE`), answers the Camera page (`settings provider`), prints a sensor's starting file (`sensor-file SENSOR`), or the colour matrix a settings file gives for one light (`sensor-file --config FILE --kelvin K`), renders a test scene with a preset (`isp-render --preset NAME`), and runs the benches. |
 | `/usr/bin/hyprnux-camera-stack-preview` | The preview window of the Camera page's **Open preview** button: the colour camera and the infrared sensor. |
-| `/usr/share/hyprnux/settings.d/hyprnux-camera/` | The Camera page of Settings, its translations, and its attestation. |
+| `/usr/share/hyprnux/settings.d/hyprnux-camera/` | The Camera page and the Sensor calibration page of Settings, their translations, and their attestation. |
 | `/usr/lib/hyprnux-camera-stack/settings-provider` | Starts `hyprnux-camera-stack-tool settings provider` for Settings. |
 | `/usr/share/hyprnux/camera/config.toml` | The settings the package ships. Do not edit it: see `config.md`. |
 | `/usr/share/hyprnux/camera/presets/` | The presets the package ships: `natural`, `vivid`, `faithful`, `contrasted`, `relief` and `contrast-1.15`. |
@@ -434,10 +434,18 @@ A tester refines one sensor with one TOML file, `sensors/<sensor>.toml`:
    `locus-<kelvin>` and `shading-*` (`config.md`). Delete the lines you did
    not measure.
 4. Put it in `/etc/hyprnux/camera/sensors/` for every user, or in
-   `~/.config/hyprnux/camera/sensors/` for yourself (1024 bytes at most
+   `~/.config/hyprnux/camera/sensors/` for yourself (4096 bytes at most
    there), and check it: `hyprnux-camera-stack-tool settings --check
    ~/.config/hyprnux/camera/sensors/ov02e10.toml`. It applies at the next
    stream start.
+
+For the OV08X40 the Sensor calibration page of Settings (Hardware, with
+Advanced settings on, shown while the camera in use has this sensor) does
+steps 3 and 4 for your own file: it shows each value the camera uses and
+where it comes from (the package, this computer, or you), writes one value
+at a time and keeps the other lines and the comments, refuses a value the
+camera would ignore, and a reset button per section takes its lines out
+again. Any other sensor is still refined with a file written by hand.
 
 To send a refined file back, send it to the Hyprnux team (an issue under
 https://github.com/hyprnux, or the contact of https://www.hyprnux.org)
@@ -547,6 +555,19 @@ the Settings provider protocol (`hello`, `accepts`, `get`, `list`,
   `common` (the defaults). `state-reason` is `ok` whenever the daemon lists a
   camera. `list` does not name them and `apply` refuses them.
 - **It only transforms bytes.** Settings reads and writes the file, as you.
+
+The same program serves a second page, Sensor calibration, under the
+format `hyprnux-camera-sensor-toml`: your own `sensors/ov08x40.toml`. A key
+there is a key of the sensor files, a value is a number or numbers
+separated by a comma and a space, and the daemon's own reader of those
+files refuses what it would ignore (no second copy of its bounds), as it
+does a file over 4096 bytes, the most the relay sends the daemon. `get`
+answers the value the file holds (nothing when it holds none), the value in
+force without that line as its default, `source-<key>` (`package`,
+`computer`, `user` or `none`: which level gives the value now) and
+`state-sensor`, the sensor of the camera served (`none` with no camera):
+the page is shown only while it reads `ov08x40`. `list` names neither of
+the last two.
 
 The day Settings gets a built-in `toml` provider, the page moves to
 `configFormat` `toml` and this provider is retired.

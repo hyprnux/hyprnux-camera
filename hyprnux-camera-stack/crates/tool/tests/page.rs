@@ -23,9 +23,14 @@
 //!   keys: a control is greyed where its key has no effect and
 //!   says why, the notices of the state show where they apply, every state
 //!   word the page names is one the provider answers, and the preview's
-//!   results cover every code the launcher returns.
+//!   results cover every code the launcher returns;
+//! - the sensor calibration page, a second page over the same provider
+//!   (its own format): it asks for what it uses, shows only for the sensor
+//!   it is about, binds only keys of the sensor files, names the source of
+//!   each value in the provider's words, and has its texts in both
+//!   catalogs.
 //!
-//! The page, its catalogs and the preset files are read as the package
+//! The pages, their catalogs and the preset files are read as the package
 //! installs them; no Settings app, no camera and no daemon is involved.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -37,10 +42,18 @@ use hyprnux_camera_stack_sensor::config::preset::{self, Preset};
 use hyprnux_camera_stack_sensor::config::{self, Key, NoEffect, Source, Value};
 use hyprnux_camera_stack_sensor::served_state::Reason;
 use hyprnux_camera_stack_sensor::settings::{CameraSettings, ExposureMode, Treatment};
+use hyprnux_camera_stack_sensor::tuning;
 use hyprnux_camera_stack_tool::provider::{self, Provider};
 use serde_json::{json, Value as Json};
 
 const PAGE: &str = include_str!("../../../settings.d/page.json");
+/// The sensor calibration page, which shares the catalogs below.
+const SENSOR_PAGE: &str = include_str!("../../../settings.d/sensor.json");
+/// The package's own file of the OV08X40's values, which the sensor page
+/// shows where nobody changed them.
+const SENSOR_TOML: &str = include_str!("../../../data/sensors/ov08x40.toml");
+/// The package's data folder, the provider's shipped level.
+const SHIPPED_DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
 const LOCALE_EN: &str = include_str!("../../../settings.d/locales/en.json");
 const LOCALE_FR: &str = include_str!("../../../settings.d/locales/fr.json");
 /// The package's presets folder.
@@ -1916,5 +1929,379 @@ fn the_launcher_results_are_all_in_both_catalogs() {
             let shown = text(&catalog, key.as_str().unwrap());
             assert!(shown.is_some(), "{language}: code {code} has no text");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The sensor calibration page.
+
+fn sensor_page() -> Json {
+    serde_json::from_str(SENSOR_PAGE).unwrap()
+}
+
+/// The values the sensor page edits, in order: its text controls' keys.
+fn sensor_keys(page: &Json) -> Vec<&str> {
+    controls(page)
+        .into_iter()
+        .filter(|control| control["type"] == "text")
+        .map(|control| control["key"].as_str().expect("a text control's key"))
+        .collect()
+}
+
+/// A provider over the package's own files, with no computer file, no user
+/// folder and no daemon.
+fn sensor_provider() -> Provider {
+    Provider::with_folders(
+        Some(PathBuf::from(SHIPPED_DATA)),
+        PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/no-computer-folder"
+        )),
+    )
+}
+
+/// One request of the sensor format on a file (`None`: no file yet), with
+/// the one more parameter the op takes (`keys` or `edits`).
+fn sensor_request(op: &str, file: Option<&str>, more: (&str, Json)) -> String {
+    let mut params = json!({
+        "format": provider::SENSOR_FORMAT,
+        "options": {},
+        "bytes": file.map(|text| provider::base64_encode(text.as_bytes())),
+    });
+    params[more.0] = more.1;
+    json!({ "hyprnuxProvider": 1, "id": 1, "op": op, "params": params }).to_string()
+}
+
+/// The file an `apply` of the sensor format gives back.
+fn sensor_saved(file: Option<&str>, edits: Json) -> String {
+    let answer = sensor_provider().answer(&sensor_request("apply", file, ("edits", edits)));
+    let bytes = answer["result"]["bytes"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{answer}"));
+    String::from_utf8(provider::base64_decode(bytes).unwrap()).unwrap()
+}
+
+/// The sensor page is a page of its own (the camera's stays as it is): it
+/// asks for what it uses and nothing more, reads its file through the same
+/// program as the camera page under its own format, shows only while a
+/// camera with this sensor is served, and is an advanced-only page.
+#[test]
+fn the_sensor_page_is_a_page_of_its_own_over_the_same_provider() {
+    let camera = page();
+    let sensor = sensor_page();
+    assert_eq!(sensor["schemaVersion"], json!(1));
+    // A provider, no action and no choice taken from one.
+    assert_eq!(sensor["requires"], json!(["providers@1"]));
+    assert!(sensor.get("actions").is_none());
+    assert_eq!(sensor["app"], camera["app"]);
+    assert_eq!(sensor["id"], json!("camera-sensor"));
+    assert_ne!(sensor["id"], camera["id"]);
+    assert_eq!(sensor["category"], camera["category"]);
+    assert!(sensor["order"].as_u64() > camera["order"].as_u64());
+    // Its file is the user's file of the sensor, in the camera's folder.
+    assert_eq!(
+        sensor["configFile"],
+        json!(format!(
+            "~/.config/hyprnux/camera/{}/{}",
+            tuning::DIR,
+            tuning::file_name("ov08x40")
+        ))
+    );
+    assert_eq!(sensor["configFormat"], json!(provider::SENSOR_FORMAT));
+    // The one program, with its hash (the package checks it against the
+    // wrapper it installs): only the format's name differs.
+    let declared = sensor["providers"].as_object().expect("providers");
+    let names: Vec<&str> = declared.keys().map(String::as_str).collect();
+    assert_eq!(names, [provider::SENSOR_FORMAT]);
+    assert_eq!(
+        declared[provider::SENSOR_FORMAT],
+        camera["providers"][provider::FORMAT]
+    );
+    // Only while the camera served has this sensor.
+    assert_eq!(
+        sensor["condition"],
+        json!({ "key": provider::SENSOR_STATE_KEY, "eq": "ov08x40" })
+    );
+    // Advanced only, each section with its way back to the supplied values.
+    let sections = sensor["sections"].as_array().expect("sections");
+    assert_eq!(sections.len(), 5);
+    for section in sections {
+        assert_eq!(section["advanced"], json!(true), "{}", section["id"]);
+        assert_eq!(section["reset"], json!(true), "{}", section["id"]);
+    }
+}
+
+/// Every value the page edits is a key of the sensor files, once, labelled
+/// with its temperature where it has one; every matrix the package ships has
+/// its row; a section's reset (each of its keys taken out in one save) is
+/// accepted by the provider and leaves the other sections' lines alone.
+#[test]
+fn every_value_the_sensor_page_edits_is_a_key_of_the_sensor_files() {
+    let page = sensor_page();
+    let keys = sensor_keys(&page);
+    assert_eq!(keys.len(), 21, "{keys:?}");
+    let once: BTreeSet<&str> = keys.iter().copied().collect();
+    assert_eq!(once.len(), keys.len(), "a key twice: {keys:?}");
+    for key in &keys {
+        assert!(tuning::knows(key), "{key} is no key of the sensor files");
+        // Another file than the camera's: its reader has no such key.
+        assert!(Key::from_name(key).is_none(), "{key}");
+    }
+    for control in keyed_controls(&page) {
+        let key = control["key"].as_str().unwrap();
+        let kelvin = key
+            .strip_prefix("ccm-")
+            .or_else(|| key.strip_prefix("locus-"))
+            .filter(|rest| rest.bytes().all(|b| b.is_ascii_digit()));
+        if let Some(kelvin) = kelvin {
+            assert_eq!(control["label"], json!(format!("{kelvin} K")), "{key}");
+        }
+    }
+    // A matrix added to the package's file with no row here is one nobody
+    // could see or change.
+    for line in SENSOR_TOML.lines() {
+        let Some((key, _)) = line.split_once(" = ") else {
+            continue;
+        };
+        let at = key.strip_prefix("ccm-").unwrap_or("");
+        if !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit()) {
+            assert!(keys.contains(&key), "{key} has no row on the page");
+        }
+    }
+    // The reset of a section: every key of it out, in one save.
+    let file = "noise-k = 3.5\nblack-level = [60, 61, 62, 63]\nshading-strength = 0.5\n";
+    for section in page["sections"].as_array().unwrap() {
+        let own: Vec<&str> = section["controls"]
+            .as_array()
+            .expect("controls")
+            .iter()
+            .filter(|control| control["type"] == "text")
+            .map(|control| control["key"].as_str().expect("a text control's key"))
+            .collect();
+        assert!(!own.is_empty(), "{}", section["id"]);
+        let edits: Vec<Json> = own
+            .iter()
+            .map(|key| json!({ "key": key, "delete": true }))
+            .collect();
+        let kept: String = file
+            .lines()
+            .filter(|line| !own.contains(&line.split(" = ").next().unwrap()))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(
+            sensor_saved(Some(file), json!(edits)),
+            kept,
+            "{}",
+            section["id"]
+        );
+    }
+}
+
+/// Each value is followed by a line naming where it comes from, shown only
+/// for the words the provider answers a level with (`none`: nothing to say),
+/// each in its own text.
+#[test]
+fn each_value_of_the_sensor_page_names_its_source_in_the_providers_words() {
+    let page = sensor_page();
+    let all = controls(&page);
+    let shown: Vec<&str> = provider::SOURCE_WORDS
+        .into_iter()
+        .filter(|word| *word != "none")
+        .collect();
+    assert_eq!(shown, ["package", "computer", "user"]);
+    let mut lines = 0;
+    for (at, control) in all.iter().enumerate() {
+        if control["type"] != "text" {
+            continue;
+        }
+        let key = control["key"].as_str().unwrap();
+        let source = format!("{}{key}", provider::SOURCE_PREFIX);
+        let next = all.get(at + 1).unwrap_or_else(|| panic!("{key}: no line"));
+        assert_eq!(next["type"], json!("info"), "{key}");
+        assert_eq!(next["key"], json!(source), "{key}");
+        assert_eq!(
+            next["condition"],
+            json!({ "key": source, "in": shown }),
+            "{key}"
+        );
+        let options = next["options"].as_array().expect("options");
+        assert_eq!(options.len(), shown.len(), "{key}");
+        for (option, word) in options.iter().zip(&shown) {
+            assert_eq!(option["value"], json!(word), "{key}");
+            assert_eq!(
+                option["label"],
+                json!(format!("$camera.sensor.source.{word}")),
+                "{key}"
+            );
+        }
+        lines += 1;
+    }
+    assert_eq!(lines, 21);
+}
+
+/// Through its provider and with the package's files alone, the page reads
+/// what the camera uses: nothing of the user's in a field, a value in force
+/// for every value some level gives (and only those), each of them a source
+/// the page words, and no sensor served.
+#[test]
+fn the_sensor_page_reads_the_package_values_through_its_provider() {
+    let page = sensor_page();
+    let keys = sensor_keys(&page);
+    let mut asked: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+    asked.extend(
+        keys.iter()
+            .map(|key| format!("{}{key}", provider::SOURCE_PREFIX)),
+    );
+    asked.push(provider::SENSOR_STATE_KEY.to_owned());
+    let answer = sensor_provider().answer(&sensor_request("get", None, ("keys", json!(asked))));
+    let result = &answer["result"];
+    let (values, defaults) = (&result["values"], &result["defaults"]);
+    assert_eq!(values[provider::SENSOR_STATE_KEY], json!("none"));
+    let mut shown = 0;
+    for key in &keys {
+        assert_eq!(values[*key], Json::Null, "{key}");
+        let source = values[format!("{}{key}", provider::SOURCE_PREFIX)]
+            .as_str()
+            .unwrap_or_else(|| panic!("{key}: {answer}"));
+        assert!(provider::SOURCE_WORDS.contains(&source), "{key}: {source}");
+        // Nobody set a value here: the package's, or none at all.
+        assert!(source == "package" || source == "none", "{key}: {source}");
+        let default = defaults.get(*key).and_then(Json::as_str);
+        assert_eq!(default.is_some(), source == "package", "{key}");
+        let Some(default) = default else { continue };
+        shown += 1;
+        let numbers: Vec<&str> = default.split(", ").collect();
+        assert!(
+            numbers.iter().all(|number| number.parse::<f64>().is_ok()),
+            "{key}: {default}"
+        );
+        let count = if key.starts_with("ccm-") {
+            9
+        } else if *key == "black-level" {
+            4
+        } else {
+            1
+        };
+        assert_eq!(numbers.len(), count, "{key}: {default}");
+    }
+    // The ten matrices and the three measured values of the sensor file.
+    assert!(shown >= 13, "{shown} values in force");
+}
+
+/// Every text of the page is in both catalogs, short and free of file, key
+/// and protocol names; the ones the owner validated are exact.
+#[test]
+fn every_text_of_the_sensor_page_is_in_both_catalogs_and_the_validated_ones_are_exact() {
+    let page = sensor_page();
+    let mut names = BTreeSet::new();
+    page_texts(&page, &mut names);
+    assert_eq!(names.len(), 17, "{names:?}");
+    for (language, catalog) in catalogs() {
+        for name in &names {
+            let shown = text(&catalog, name).unwrap_or_else(|| panic!("{language} has no {name}"));
+            assert!(
+                shown.split_whitespace().count() <= SHORT_WORDS,
+                "{language} {name}: {} words",
+                shown.split_whitespace().count()
+            );
+            assert!(
+                shown.chars().count() <= SHORT_CHARS,
+                "{language} {name}: {} characters",
+                shown.chars().count()
+            );
+            let lower = shown.to_lowercase();
+            for word in [
+                "toml", "yaml", "json", "ccm", "locus", "ov08x40", "provider",
+            ] {
+                assert!(!lower.contains(word), "{language} {name} says {word}");
+            }
+        }
+    }
+    let validated = [
+        (
+            "$camera.sensor.name",
+            "Étalonnage du capteur",
+            "Sensor calibration",
+        ),
+        (
+            "$camera.sensor.intro",
+            "Valeurs utilisées par votre caméra",
+            "Values your camera uses",
+        ),
+        (
+            "$camera.sensor.source.package",
+            "Fournie par le paquet",
+            "Supplied by the package",
+        ),
+        (
+            "$camera.sensor.source.computer",
+            "Réglée pour cet ordinateur",
+            "Set for this computer",
+        ),
+        (
+            "$camera.sensor.source.user",
+            "Réglée par vous",
+            "Set by you",
+        ),
+        (
+            "$camera.sensor.sections.colour",
+            "Correction des couleurs à cette température",
+            "Colour correction at this temperature",
+        ),
+        (
+            "$camera.sensor.sections.white",
+            "Balance des blancs à cette température",
+            "White balance at this temperature",
+        ),
+        (
+            "$camera.sensor.sections.shading",
+            "Assombrissement des coins",
+            "Corner darkening",
+        ),
+        (
+            "$camera.sensor.sections.black",
+            "Niveau de noir",
+            "Black level",
+        ),
+        (
+            "$camera.sensor.sections.noise",
+            "Bruit du capteur",
+            "Sensor noise",
+        ),
+    ];
+    for (key, fr, en) in validated {
+        assert!(names.contains(key), "{key} is not on the page");
+        for (language, catalog) in catalogs() {
+            let want = if language == "fr" { fr } else { en };
+            assert_eq!(text(&catalog, key), Some(want), "{language} {key}");
+        }
+    }
+    // The black level is one value: its row carries its section's title.
+    let black = &page["sections"][3];
+    assert_eq!(black["title"], black["controls"][0]["label"]);
+}
+
+/// Settings reads the page's keys in one batch only if `list` announces them
+/// all: every value the sensor page edits is listed for a missing file, and
+/// the two kinds of key only `get` answers (the sources and the sensor
+/// served) are not, as with the camera page's state keys.
+#[test]
+fn the_sensor_provider_lists_every_value_the_sensor_page_edits() {
+    let page = sensor_page();
+    let answer = sensor_provider().answer(&sensor_request("list", None, ("options", json!({}))));
+    let listed: BTreeSet<String> = answer["result"]["keys"]
+        .as_array()
+        .expect("a list result")
+        .iter()
+        .map(|key| key.as_str().expect("a key name").to_owned())
+        .collect();
+    for key in sensor_keys(&page) {
+        assert!(listed.contains(key), "{key} is edited, not listed");
+    }
+    for key in &listed {
+        assert!(
+            !key.starts_with(provider::SOURCE_PREFIX) && key != provider::SENSOR_STATE_KEY,
+            "list names {key}"
+        );
     }
 }

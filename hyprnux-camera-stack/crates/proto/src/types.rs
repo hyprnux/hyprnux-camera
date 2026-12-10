@@ -610,13 +610,21 @@ impl UserPreset {
 
 /// The user's file of the camera's sensor (~/.config/hyprnux/camera/
 /// sensors/<sensor>.toml) as the relay sends it (1.1): TOML text of at most
-/// 1024 bytes. The daemon reads it with the sensor files' reader.
+/// 4096 bytes. The daemon reads it with the sensor files' reader.
+///
+/// The limit leaves room for the values a page of Settings writes (colour
+/// matrices, white locus, shading, black level, noise). A message holding
+/// the largest [`StreamOptions`], the largest [`UserPreset`] and this text
+/// still fits under [`crate::MAX_BODY_BYTES`]: the wire has no new field,
+/// the text was always sent with a 16-bit length.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SensorText(String);
 
 impl SensorText {
-    /// The longest text.
-    pub const MAX_BYTES: usize = 1024;
+    /// The longest text. The sensor crate's `tuning::USER_MAX_BYTES` is the
+    /// same number (the crates do not depend on each other: the relay, which
+    /// depends on both, asserts that they agree).
+    pub const MAX_BYTES: usize = 4096;
 
     /// The text, if it fits.
     pub fn new(text: String) -> Result<Self, InvalidValue> {

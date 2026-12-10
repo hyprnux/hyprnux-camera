@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(broken.colour.ccm().len(), 9);
 
         // Too long a user text, and values the sensor file refuses.
-        let long = "# x\n".repeat(300);
+        let long = "# x\n".repeat(tuning::USER_MAX_BYTES / 4 + 1);
         let refused = files.read(Some(&data), &config, &base, None, Some(&long));
         assert_eq!(refused.refused, 2);
         std::fs::write(

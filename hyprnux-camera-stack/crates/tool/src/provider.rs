@@ -65,18 +65,110 @@
 //!
 //! The day Settings has a built-in `toml` provider, the page moves
 //! to `configFormat: toml` and this provider is retired.
+//!
+//! # The sensor calibration format
+//!
+//! A second format, `hyprnux-camera-sensor-toml`, serves the page that shows
+//! and edits the OV08X40's calibration (the user's `sensors/ov08x40.toml`).
+//! Same protocol, same rules (bytes in, bytes out, comments and order kept),
+//! with these differences:
+//!
+//! - a page key is a key of the sensor files ([`tuning::knows`]); `apply`
+//!   gives it a number, or numbers written `a, b, c`, and the daemon's own
+//!   reader ([`tuning::read_user`]) judges the result, so no bound is
+//!   written twice. The file may not pass [`tuning::USER_MAX_BYTES`], the
+//!   most the relay sends the daemon;
+//! - `get` gives the text of the file's own value of a key (`null` when the
+//!   file has none), as one line: what was set reads back exactly. Its
+//!   `defaults` give the value in force once that line is out of the file,
+//!   as the loader merges the levels ([`Levels::in_force`]), so a key the
+//!   file lacks still shows what the camera uses, and the reset arrow goes
+//!   back to it;
+//! - `get` also answers `source-<key>`, which level gives that value now
+//!   ([`SOURCE_WORDS`]), and [`SENSOR_STATE_KEY`], the sensor of the camera
+//!   served. `list` names none of them.
+//!
+//! The module's calibration is not read here (no camera is open): the levels
+//! are the sensor file, the package's and the computer's files, and the
+//! user's. No `configDir` is learned from this format.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use hyprnux_camera_stack_sensor::config::{self, preset, Folders, Key, Layer, Source, Value};
+use hyprnux_camera_stack_sensor::description::SensorDescription;
 use hyprnux_camera_stack_sensor::served_state;
+use hyprnux_camera_stack_sensor::tuning::{self, Level, Levels, TuningLayer};
 use serde_json::{json, Map, Value as Json};
-use toml_edit::{DocumentMut, Item, Value as Toml};
+use toml_edit::{Decor, DocumentMut, Item, Value as Toml};
 
 /// The format id the page names in `configFormat`.
 pub const FORMAT: &str = "hyprnux-camera-toml";
+
+/// The format id of the sensor calibration page.
+pub const SENSOR_FORMAT: &str = "hyprnux-camera-sensor-toml";
+
+/// The sensor the calibration page is for.
+const SENSOR: &str = "ov08x40";
+
+/// The sensor file of [`SENSOR`], the lowest level of the values the page
+/// shows, as the package ships it.
+const SENSOR_YAML: &[u8] = include_bytes!("../../../data/sensors/ov08x40.yaml");
+
+/// The state key that answers the sensor of the camera served: its name, or
+/// `none` while no daemon serves a camera. No other op knows it.
+pub const SENSOR_STATE_KEY: &str = "state-sensor";
+
+/// `source-<key>` answers the level that gives the value of `<key>`.
+pub const SOURCE_PREFIX: &str = "source-";
+
+/// The words of a `source-<key>` answer: the package (its sensor file, its
+/// per-sensor file, its calibration), this computer's file, the user's file,
+/// or `none` when no level gives the key a value.
+pub const SOURCE_WORDS: [&str; 4] = ["package", "computer", "user", "none"];
+
+/// The keys `list` names after the file's own: the sensor files' keys of a
+/// fixed name, then the colour keys at the temperatures the page shows (a
+/// file may hold others, which it names itself). Settings reads the keys the
+/// page binds in one batch only if every one is announced.
+const SENSOR_KEYS: [&str; 32] = [
+    "ccm-2700",
+    "ccm-2900",
+    "ccm-3700",
+    "ccm-4600",
+    "ccm-4800",
+    "ccm-5900",
+    "ccm-6500",
+    "ccm-6900",
+    "ccm-7100",
+    "ccm-7200",
+    "locus-2850",
+    "locus-4000",
+    "locus-6500",
+    "ccm-fallback-kelvin",
+    "shading-red",
+    "shading-green",
+    "shading-blue",
+    "shading-centre",
+    "shading-strength",
+    "black-level",
+    "noise-k",
+    "noise-read",
+    "noise-at-analogue",
+    "noise-at-digital",
+    "quad-min-level",
+    "quad-warm-up",
+    "quad-ema",
+    "quad-cap",
+    "quad-bound",
+    "gain-unity-code",
+    "delay-exposure",
+    "delay-analogue-gain",
+];
+
+/// The most numbers one value holds: a colour matrix.
+const MAX_NUMBERS: usize = 9;
 
 /// The protocol version spoken.
 pub const PROTOCOL: u64 = 1;
@@ -292,13 +384,26 @@ impl Provider {
             "hello" => Ok(hello()),
             "accepts" | "get" | "list" | "apply" | "choices" => {
                 let format = params.get("format").and_then(Json::as_str).unwrap_or("");
-                if format != FORMAT {
+                if format != FORMAT && format != SENSOR_FORMAT {
                     return Err(Failure::new(
                         "format.unsupported",
-                        format!("this provider writes {FORMAT} only, not {format:?}"),
+                        format!(
+                            "this provider writes {FORMAT} and {SENSOR_FORMAT} only, not {format:?}"
+                        ),
                     ));
                 }
                 let bytes = content(params)?;
+                if format == SENSOR_FORMAT {
+                    // Its `configDir` is the sensors' folder, never the
+                    // camera's: it is not learned.
+                    return match op {
+                        "accepts" => Ok(accepts(bytes.as_deref())),
+                        "get" => self.get_sensor(bytes.as_deref(), params.get("keys")),
+                        "list" => list_sensor(bytes.as_deref()),
+                        "choices" => Ok(json!({ "choices": [] })),
+                        _ => apply_sensor(bytes.as_deref(), params.get("edits")),
+                    };
+                }
                 self.learn_config_dir(params);
                 match op {
                     "accepts" => Ok(accepts(bytes.as_deref())),
@@ -454,6 +559,59 @@ impl Provider {
         layers
     }
 
+    /// The sensor calibration page's `get`: for each key asked, the text of
+    /// the file's own value (`null` without one) and, in `defaults`, the
+    /// value in force once that line is out; `source-<key>` and
+    /// [`SENSOR_STATE_KEY`] are answered from the levels and the served
+    /// file, never from the file.
+    fn get_sensor(&self, text: Option<&str>, keys: Option<&Json>) -> Result<Json, Failure> {
+        let doc = document(text)?;
+        let keys = keys
+            .and_then(Json::as_array)
+            .ok_or_else(|| Failure::new("internal", "keys is not a list"))?;
+        let base = SensorDescription::from_yaml(Path::new("ov08x40.yaml"), SENSOR_YAML)
+            .map_err(|error| Failure::new("internal", error.to_string()))?;
+        let general = sensor_layer(self.folders.shipped.as_deref());
+        let computer = sensor_layer(Some(self.folders.machine.as_path()));
+        let user = tuning::read_user(
+            Path::new(&tuning::file_name(SENSOR)),
+            text.unwrap_or_default(),
+        );
+        let with_user = Levels {
+            general: general.as_ref(),
+            computer: computer.as_ref(),
+            user: Some(&user),
+            ..Levels::default()
+        };
+        let without_user = Levels {
+            user: None,
+            ..with_user
+        };
+        let mut values = Map::new();
+        let mut defaults = Map::new();
+        for key in keys {
+            let key = key
+                .as_str()
+                .ok_or_else(|| Failure::new("key.invalid", "a key is not text"))?;
+            if key == SENSOR_STATE_KEY {
+                let sensor = self.sensor().unwrap_or_else(|| "none".to_owned());
+                values.insert(key.to_owned(), json!(sensor));
+            } else if let Some(wanted) = key.strip_prefix(SOURCE_PREFIX) {
+                values.insert(key.to_owned(), json!(source_word(with_user.winner(wanted))));
+            } else {
+                let own = doc
+                    .get(key)
+                    .and_then(Item::as_value)
+                    .map_or(Json::Null, |value| json!(literal(value)));
+                values.insert(key.to_owned(), own);
+                if let Some(in_force) = without_user.in_force(key, &base) {
+                    defaults.insert(key.to_owned(), json!(in_force));
+                }
+            }
+        }
+        Ok(json!({ "values": values, "defaults": defaults }))
+    }
+
     /// The choices of `key`: for `preset`, `none` then every preset of the
     /// three folders, each from the highest that holds it, in level then
     /// name order; no choice for any other key.
@@ -537,7 +695,7 @@ fn hello() -> Json {
         "protocol": PROTOCOL,
         "name": FORMAT,
         "version": env!("CARGO_PKG_VERSION"),
-        "formats": [FORMAT],
+        "formats": [FORMAT, SENSOR_FORMAT],
         "ops": ["accepts", "get", "list", "apply", "choices"],
         "preservesComments": true,
     })
@@ -657,6 +815,160 @@ fn apply(text: Option<&str>, edits: Option<&Json>) -> Result<Json, Failure> {
             format!("{}: {}", key.name(), key.allowed()),
         )
         .on(key.name()));
+    }
+    Ok(json!({ "bytes": base64_encode(written.as_bytes()) }))
+}
+
+/// The sensor file of `dir` (`<dir>/sensors/ov08x40.toml`) as a level: an
+/// empty one for a missing file, none for no folder.
+fn sensor_layer(dir: Option<&Path>) -> Option<TuningLayer> {
+    dir.map(|dir| tuning::read_file(&dir.join(tuning::DIR).join(tuning::file_name(SENSOR))))
+}
+
+/// The word of the level that wins a key, as a `source-<key>` answers it
+/// ([`SOURCE_WORDS`]).
+const fn source_word(level: Option<Level>) -> &'static str {
+    match level {
+        Some(Level::Base | Level::General | Level::Module) => "package",
+        Some(Level::Computer) => "computer",
+        Some(Level::User) => "user",
+        None => "none",
+    }
+}
+
+/// A sensor file's value as the page edits it: one line of text, each
+/// number as the file spells it, separated by `, `. Comments and spaces of
+/// the value are not part of it.
+fn literal(value: &Toml) -> String {
+    let bare = |value: &Toml| {
+        let mut value = value.clone();
+        *value.decor_mut() = Decor::default();
+        value.to_string()
+    };
+    match value {
+        Toml::Array(items) => items.iter().map(bare).collect::<Vec<_>>().join(", "),
+        other => bare(other),
+    }
+}
+
+/// Whether `token` is a plain decimal number as TOML spells one: an
+/// optional `-`, digits with no useless leading zero, an optional fraction.
+fn is_plain_number(token: &str) -> bool {
+    let digits = token.strip_prefix('-').unwrap_or(token);
+    let (whole, fraction) = match digits.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (digits, None),
+    };
+    let whole_ok = whole == "0"
+        || (!whole.starts_with('0')
+            && !whole.is_empty()
+            && whole.bytes().all(|b| b.is_ascii_digit()));
+    whole_ok
+        && fraction.is_none_or(|fraction| {
+            !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// The TOML value of the page's text: a number, or numbers separated by
+/// `, ` (an array). `None` for any other text, so that what `get` reads
+/// back is exactly what was set. Whether the numbers suit the key is the
+/// reader's to say.
+fn sensor_value(text: &str) -> Option<Toml> {
+    let tokens: Vec<&str> = text.split(", ").collect();
+    if tokens.len() > MAX_NUMBERS || !tokens.iter().all(|token| is_plain_number(token)) {
+        return None;
+    }
+    let source = match tokens.as_slice() {
+        [one] => (*one).to_owned(),
+        many => format!("[{}]", many.join(", ")),
+    };
+    let doc = format!("v = {source}\n").parse::<DocumentMut>().ok()?;
+    doc.get("v")?.as_value().cloned()
+}
+
+/// The sensor calibration page's `list`: the file's own keys, then the keys
+/// of a fixed name it does not hold.
+fn list_sensor(text: Option<&str>) -> Result<Json, Failure> {
+    let doc = document(text)?;
+    let mut keys: Vec<&str> = doc
+        .iter()
+        .filter(|(_, item)| item.is_value())
+        .map(|(key, _)| key)
+        .collect();
+    for key in SENSOR_KEYS {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Ok(json!({ "keys": keys }))
+}
+
+/// The sensor calibration page's `apply`: each edit sets one key of the
+/// sensor files to the page's text ([`sensor_value`]) or takes it out, and
+/// the result is judged by the reader the daemon uses, with the size the
+/// relay sends at most: a value it would ignore, or a file it would not
+/// take, is refused.
+fn apply_sensor(text: Option<&str>, edits: Option<&Json>) -> Result<Json, Failure> {
+    let mut doc = document(text)?;
+    let edits = edits
+        .and_then(Json::as_array)
+        .ok_or_else(|| Failure::new("internal", "edits is not a list"))?;
+    let mut set: Vec<&str> = Vec::new();
+    for edit in edits {
+        let name = edit
+            .get("key")
+            .and_then(Json::as_str)
+            .ok_or_else(|| Failure::new("key.invalid", "an edit has no key"))?;
+        if !tuning::knows(name) {
+            return Err(Failure::new("key.unknown", "the camera reads no such key").on(name));
+        }
+        if edit.get("delete").and_then(Json::as_bool) == Some(true) {
+            doc.remove(name);
+            set.retain(|key| *key != name);
+            continue;
+        }
+        let value = edit
+            .get("value")
+            .ok_or_else(|| Failure::new("internal", "an edit has neither value nor delete"))?;
+        let mut new = value.as_str().and_then(sensor_value).ok_or_else(|| {
+            Failure::new("value.invalid", "Values out of range, not saved").on(name)
+        })?;
+        // An existing key keeps its place, the comments above it and the
+        // spaces and comment after its value: only the value is replaced.
+        let old_decor = doc
+            .get(name)
+            .and_then(Item::as_value)
+            .map(|old| old.decor().clone());
+        match old_decor {
+            Some(decor) => {
+                *new.decor_mut() = decor;
+                if let Some(item) = doc.get_mut(name) {
+                    *item = Item::Value(new);
+                }
+            }
+            None => {
+                *new.decor_mut() = Decor::default();
+                doc.insert(name, Item::Value(new));
+            }
+        }
+        set.push(name);
+    }
+    let written = doc.to_string();
+    if written.len() > tuning::USER_MAX_BYTES {
+        return Err(Failure::new("value.invalid", "File too long, not saved"));
+    }
+    let layer = tuning::read_user(Path::new(&tuning::file_name(SENSOR)), &written);
+    if layer.ignored_whole() {
+        // The camera would ignore the whole file (too long or not TOML,
+        // both already ruled out above, so this is a guard): the page says
+        // only that the file is not saved.
+        return Err(Failure::new(
+            "format.unparsable",
+            "File too long, not saved",
+        ));
+    }
+    if let Some(name) = set.into_iter().find(|name| !layer.names(name)) {
+        return Err(Failure::new("value.invalid", "Values out of range, not saved").on(name));
     }
     Ok(json!({ "bytes": base64_encode(written.as_bytes()) }))
 }
@@ -2231,6 +2543,514 @@ mod tests {
         let (written, read) = settings_save(Some(&saved), edits);
         assert_eq!(read["values"]["brightness"], json!(1.25));
         assert_eq!(file_keys(&written), key_set(&[]));
+    }
+
+    // The sensor calibration format (`hyprnux-camera-sensor-toml`).
+
+    fn sensor_got(provider: &mut Provider, text: Option<&str>, keys: Json) -> Json {
+        provider.answer(&request(
+            6,
+            "get",
+            json!({ "format": SENSOR_FORMAT, "options": {}, "bytes": bytes_of(text), "keys": keys }),
+        ))["result"]
+            .clone()
+    }
+
+    fn sensor_apply(text: Option<&str>, edits: Json) -> Json {
+        provider().answer(&request(
+            7,
+            "apply",
+            json!({ "format": SENSOR_FORMAT, "options": {}, "bytes": bytes_of(text), "edits": edits }),
+        ))
+    }
+
+    /// The file an apply of the sensor format wrote.
+    fn sensor_applied(text: Option<&str>, edits: Json) -> String {
+        let answer = sensor_apply(text, edits);
+        let bytes = answer["result"]["bytes"].as_str().expect("an apply result");
+        String::from_utf8(base64_decode(bytes).unwrap()).unwrap()
+    }
+
+    /// `(code, key)` of the error an apply of the sensor format answered.
+    fn sensor_refused(text: Option<&str>, edits: Json) -> (String, Option<String>) {
+        let answer = sensor_apply(text, edits);
+        let error = &answer["error"];
+        (
+            error["code"].as_str().expect("an error answer").to_owned(),
+            error["key"].as_str().map(str::to_owned),
+        )
+    }
+
+    fn sensor_values(text: &str, keys: Json) -> Json {
+        sensor_got(&mut provider(), Some(text), keys)["values"].clone()
+    }
+
+    /// The keys `list` gives for a sensor file's text.
+    fn sensor_keys(text: Option<&str>) -> Vec<String> {
+        let answer = provider().answer(&request(
+            8,
+            "list",
+            json!({ "format": SENSOR_FORMAT, "options": {}, "bytes": bytes_of(text) }),
+        ));
+        answer["result"]["keys"]
+            .as_array()
+            .expect("a list result")
+            .iter()
+            .map(|key| key.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// A user's sensor file, as a person writes one.
+    const SENSOR_COMMENTED: &str =
+        "# My calibration.\n\nnoise-k = 3.5   # measured\n# Dark room.\nblack-level = [60, 61, 62, 63]\n";
+
+    #[test]
+    fn the_sensor_format_is_announced_beside_the_camera_one_and_others_are_refused() {
+        let hello = answer(&request(1, "hello", json!({ "protocols": [1] })));
+        let expected = json!({ "result": {
+            "formats": [FORMAT, SENSOR_FORMAT],
+            "ops": ["accepts", "get", "list", "apply", "choices"],
+        } });
+        assert!(contains(&hello, &expected), "{hello}");
+        let other = provider().answer(&request(
+            2,
+            "get",
+            json!({ "format": "other-toml", "bytes": null, "keys": [] }),
+        ));
+        assert_eq!(other["error"]["code"], json!("format.unsupported"));
+        // Each format has its own keys: the camera's reader knows no `noise-k`.
+        let sensor = sensor_got(&mut provider(), None, json!(["noise-k"]));
+        assert_eq!(sensor["values"]["noise-k"], Json::Null);
+        assert_eq!(sensor["defaults"]["noise-k"], json!("2.93"));
+        let camera = got(&mut provider(), None, json!(["noise-k"]));
+        assert_eq!(camera["defaults"].get("noise-k"), None);
+        // Text that is not TOML is not accepted; a file that is, is. No choice.
+        let accepts = |text: &str| {
+            provider().answer(&request(
+                3,
+                "accepts",
+                json!({ "format": SENSOR_FORMAT, "options": {}, "bytes": bytes_of(Some(text)) }),
+            ))["result"]["ok"]
+                .clone()
+        };
+        assert_eq!(accepts("noise-k = 3.5\n"), json!(true));
+        assert_eq!(accepts("noise-k = [\n"), json!(false));
+        let choices = provider().answer(&request(
+            4,
+            "choices",
+            json!({ "format": SENSOR_FORMAT, "options": {}, "bytes": null, "key": "preset" }),
+        ));
+        assert_eq!(choices["result"], json!({ "choices": [] }));
+    }
+
+    /// `get` says the file's own text of a key, the value in force without
+    /// that line, and the level that gives the value now: the user's, then the
+    /// computer's, then the package's; `none` where no level gives one.
+    #[test]
+    fn the_sensor_get_gives_the_values_with_their_sources() {
+        let computer = folder(
+            "sensor-levels",
+            &[(
+                "sensors/ov08x40.toml",
+                "noise-k = 4.5\nblack-level = [60, 61, 62, 63]\n",
+            )],
+        );
+        let user = "# mine\nccm-2700 = [1, 0, 0, 0, 1, 0, 0, 0, 1]   # flat\nnoise-k = 3.5\n\
+                    shading-strength = 0.5\n";
+        let keys = json!([
+            "ccm-2700",
+            "ccm-2900",
+            "noise-k",
+            "noise-read",
+            "black-level",
+            "shading-strength",
+            "shading-red",
+            "locus-2850",
+            "source-ccm-2700",
+            "source-ccm-2900",
+            "source-noise-k",
+            "source-noise-read",
+            "source-black-level",
+            "source-shading-strength",
+            "source-shading-red",
+            "source-locus-2850",
+        ]);
+        let read = sensor_got(&mut provider_over(&computer), Some(user), keys);
+        // The file's own values, as one line, without the comment after them.
+        assert_eq!(
+            read["values"],
+            json!({
+                "ccm-2700": "1, 0, 0, 0, 1, 0, 0, 0, 1",
+                "ccm-2900": null,
+                "noise-k": "3.5",
+                "noise-read": null,
+                "black-level": null,
+                "shading-strength": "0.5",
+                "shading-red": null,
+                "locus-2850": null,
+                "source-ccm-2700": "user",
+                "source-ccm-2900": "package",
+                "source-noise-k": "user",
+                "source-noise-read": "package",
+                "source-black-level": "computer",
+                "source-shading-strength": "user",
+                "source-shading-red": "none",
+                "source-locus-2850": "none",
+            })
+        );
+        // What each key takes once its line is out: the level below's value;
+        // nothing where no level has one, and nothing for a source key.
+        assert_eq!(
+            read["defaults"],
+            json!({
+                "ccm-2700": "1.3536, -0.2567, -0.0969, -0.1974, 1.3102, -0.1128, -0.1205, -0.6913, 1.8117",
+                "ccm-2900": "1.363, -0.2748, -0.0882, -0.1792, 1.3188, -0.1396, -0.0829, -0.6268, 1.7096",
+                "noise-k": "4.5",
+                "noise-read": "13.81",
+                "black-level": "60, 61, 62, 63",
+            })
+        );
+        // Every `source-` answer is a word of the table the page names.
+        for (key, word) in read["values"].as_object().unwrap() {
+            if key.starts_with(SOURCE_PREFIX) {
+                let word = word.as_str().unwrap();
+                assert!(SOURCE_WORDS.contains(&word), "{key} answered {word:?}");
+            }
+        }
+        // A value the camera's reader ignores gives its level up to the one
+        // below, though the file still holds it.
+        let ignored = sensor_got(
+            &mut provider(),
+            Some("noise-k = 0\n"),
+            json!(["noise-k", "source-noise-k"]),
+        );
+        assert_eq!(ignored["values"]["noise-k"], json!("0"));
+        assert_eq!(ignored["values"]["source-noise-k"], json!("package"));
+        // No file at all: the package's values, the sensor file's own where
+        // the package's file has none.
+        let none = sensor_got(
+            &mut provider(),
+            None,
+            json!([
+                "noise-k",
+                "source-noise-k",
+                "source-ccm-7200",
+                "source-ccm-3000"
+            ]),
+        );
+        assert_eq!(none["values"]["noise-k"], Json::Null);
+        assert_eq!(none["values"]["source-noise-k"], json!("package"));
+        assert_eq!(none["values"]["source-ccm-7200"], json!("package"));
+        assert_eq!(none["values"]["source-ccm-3000"], json!("none"));
+    }
+
+    #[test]
+    fn the_sensor_state_key_names_the_sensor_served_while_its_daemon_runs() {
+        let machine = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/no-computer-folder"
+        ));
+        let state = |provider: &mut Provider| {
+            sensor_got(provider, None, json!([SENSOR_STATE_KEY]))["values"][SENSOR_STATE_KEY]
+                .clone()
+        };
+        let text = served_text(true, Some("ov08x40"));
+        let (mut live, dir) = served_over("sensor-state", &machine, &text);
+        assert_eq!(state(&mut live), json!("ov08x40"));
+        // Asked at each request: another camera may be served since.
+        std::fs::write(dir.join("served"), served_text(true, Some("ov02e10"))).unwrap();
+        assert_eq!(state(&mut live), json!("ov02e10"));
+        // No camera served, or a sensor the daemon did not read: none.
+        std::fs::write(dir.join("served"), served_text(false, Some("ov08x40"))).unwrap();
+        assert_eq!(state(&mut live), json!("none"));
+        std::fs::write(dir.join("served"), served_text(true, None)).unwrap();
+        assert_eq!(state(&mut live), json!("none"));
+        // A daemon that is gone, and no served file to look in.
+        std::fs::write(dir.join("served"), &text).unwrap();
+        let gone = folder("sensor-state-gone", &[("1/x", "")]);
+        let mut dead = live.clone().with_served(dir.join("served"), gone);
+        assert_eq!(state(&mut dead), json!("none"));
+        assert_eq!(state(&mut provider()), json!("none"));
+        // It is no line of the file, and `list` does not name it.
+        let keys = sensor_keys(Some("noise-k = 3.5\n"));
+        assert!(!keys.iter().any(|key| key == SENSOR_STATE_KEY), "{keys:?}");
+        assert!(!keys.iter().any(|key| key.starts_with(SOURCE_PREFIX)));
+        // The camera's own format does not answer it.
+        let camera = got(&mut live, None, json!([SENSOR_STATE_KEY]));
+        assert_eq!(camera["values"][SENSOR_STATE_KEY], Json::Null);
+    }
+
+    #[test]
+    fn the_sensor_list_names_the_files_keys_then_the_fixed_ones_once_each() {
+        // A temperature the page does not show, and one it does.
+        let file = "ccm-3000 = [1, 0, 0, 0, 1, 0, 0, 0, 1]\nnoise-k = 3.5\n[table]\nx = 1\n";
+        let keys = sensor_keys(Some(file));
+        assert_eq!(keys[..2], ["ccm-3000", "noise-k"]);
+        // `noise-k` once, the table is no value, the rest are the fixed names.
+        assert_eq!(keys.len(), 1 + SENSOR_KEYS.len(), "{keys:?}");
+        let distinct: BTreeSet<&String> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len());
+        for key in SENSOR_KEYS {
+            assert!(keys.iter().any(|listed| listed == key), "{key}");
+            assert!(tuning::knows(key), "{key} is a key of the sensor files");
+        }
+        // No file: the fixed names alone.
+        assert_eq!(sensor_keys(None).len(), SENSOR_KEYS.len());
+    }
+
+    /// One save changes one key: the others, the comments and the order stay,
+    /// and the key reads back as the text that was set.
+    #[test]
+    fn a_sensor_save_sets_one_key_and_keeps_every_other_byte() {
+        let written = sensor_applied(
+            Some(SENSOR_COMMENTED),
+            json!([{ "key": "noise-read", "value": "12.5" }]),
+        );
+        assert_eq!(written, format!("{SENSOR_COMMENTED}noise-read = 12.5\n"));
+        // An existing value keeps its own spaces and trailing comment.
+        let written = sensor_applied(
+            Some(SENSOR_COMMENTED),
+            json!([{ "key": "noise-k", "value": "4" }]),
+        );
+        assert_eq!(
+            written,
+            SENSOR_COMMENTED.replace("noise-k = 3.5", "noise-k = 4")
+        );
+        // Numbers in a row, as one text.
+        let written = sensor_applied(
+            Some(SENSOR_COMMENTED),
+            json!([{ "key": "black-level", "value": "64, 64, 64, 64" }]),
+        );
+        assert_eq!(
+            written,
+            SENSOR_COMMENTED.replace("[60, 61, 62, 63]", "[64, 64, 64, 64]")
+        );
+        // On no file at all, a matrix is one line.
+        let matrix = "1.35, -0.25, -0.1, -0.2, 1.3, -0.1, -0.12, -0.69, 1.81";
+        let written = sensor_applied(None, json!([{ "key": "ccm-2700", "value": matrix }]));
+        assert_eq!(
+            written,
+            "ccm-2700 = [1.35, -0.25, -0.1, -0.2, 1.3, -0.1, -0.12, -0.69, 1.81]\n"
+        );
+        // The round-trip laws on one save: the key reads back, every other
+        // key of the file reads as it did.
+        let keys = json!(sensor_keys(Some(SENSOR_COMMENTED)));
+        let before = sensor_values(SENSOR_COMMENTED, keys.clone());
+        let set = "1.35, -0.25, -0.1, -0.2, 1.3, -0.1, -0.12, -0.69, 1.81";
+        let written = sensor_applied(
+            Some(SENSOR_COMMENTED),
+            json!([{ "key": "ccm-4600", "value": set }]),
+        );
+        let mut after = sensor_values(&written, keys);
+        assert_eq!(after["ccm-4600"], json!(set));
+        // Nothing else moved: with the key put back to what it was, the same.
+        after["ccm-4600"] = Json::Null;
+        assert_eq!(before, after);
+    }
+
+    /// What `get` reads back is exactly the text that was set, in each shape
+    /// the page writes.
+    #[test]
+    fn a_sensor_value_reads_back_as_the_text_that_was_set() {
+        for (key, text) in [
+            ("noise-k", "2.930"),
+            ("noise-k", "3"),
+            ("noise-read", "13.81"),
+            ("black-level", "64, 65, 66, 67"),
+            ("shading-red", "0.5, 0, 0"),
+            ("shading-green", "-0.25, 0.1, -0"),
+            ("shading-centre", "0.25, -0.5"),
+            ("shading-strength", "0.5"),
+            ("locus-2850", "0.7, 0.4"),
+            ("ccm-fallback-kelvin", "4000"),
+            ("ccm-5900", "1, 0, 0, 0, 1, 0, 0, 0, 1"),
+        ] {
+            let written = sensor_applied(
+                Some(SENSOR_COMMENTED),
+                json!([{ "key": key, "value": text }]),
+            );
+            let read = sensor_values(&written, json!([key]));
+            assert_eq!(read[key], json!(text), "{key}");
+        }
+    }
+
+    /// Taking a key out (the reset of a section takes several): the key reads
+    /// `null`, the other lines stay, a key not there changes nothing.
+    #[test]
+    fn a_sensor_key_is_taken_out_and_the_others_stay() {
+        let written = sensor_applied(
+            Some(SENSOR_COMMENTED),
+            json!([{ "key": "black-level", "delete": true }]),
+        );
+        assert!(written.contains("noise-k = 3.5   # measured"), "{written}");
+        assert!(!written.contains("black-level"), "{written}");
+        let read = sensor_values(&written, json!(["noise-k", "black-level"]));
+        assert_eq!(read, json!({ "noise-k": "3.5", "black-level": null }));
+        // Several keys in one batch, as a section's reset does.
+        let written = sensor_applied(
+            Some(SENSOR_COMMENTED),
+            json!([
+                { "key": "noise-k", "delete": true },
+                { "key": "noise-read", "delete": true },
+                { "key": "black-level", "delete": true },
+            ]),
+        );
+        let read = sensor_values(&written, json!(["noise-k", "noise-read", "black-level"]));
+        assert_eq!(
+            read,
+            json!({ "noise-k": null, "noise-read": null, "black-level": null })
+        );
+        // A key the file does not hold: the same bytes.
+        let same = sensor_applied(
+            Some(SENSOR_COMMENTED),
+            json!([{ "key": "noise-read", "delete": true }]),
+        );
+        assert_eq!(same, SENSOR_COMMENTED);
+        // A key set then taken out in one batch is not there.
+        let written = sensor_applied(
+            None,
+            json!([
+                { "key": "noise-k", "value": "3.5" },
+                { "key": "noise-k", "delete": true },
+            ]),
+        );
+        assert_eq!(
+            sensor_values(&written, json!(["noise-k"]))["noise-k"],
+            Json::Null
+        );
+    }
+
+    /// A value the daemon's reader would ignore is refused, whatever the
+    /// bound: the page has none of its own.
+    #[test]
+    fn a_sensor_value_out_of_range_is_refused_and_nothing_is_written() {
+        let bad = |key: &str, text: &str| {
+            sensor_refused(
+                Some(SENSOR_COMMENTED),
+                json!([{ "key": key, "value": text }]),
+            )
+        };
+        for (key, text) in [
+            // Out of the reader's range, too few numbers, a row not summing to 1.
+            ("noise-k", "0"),
+            ("black-level", "64, 64, 64"),
+            ("black-level", "64.5, 64, 64, 64"),
+            ("black-level", "99999, 64, 64, 64"),
+            ("ccm-2700", "1, 0, 0, 0, 1, 0, 0, 0, 2"),
+            ("shading-centre", "2, 0"),
+            ("locus-2850", "0.001, 0.4"),
+            ("ccm-fallback-kelvin", "50"),
+            // A number where numbers are expected, and the other way round.
+            ("ccm-2700", "1"),
+            ("noise-k", "1, 2"),
+        ] {
+            assert_eq!(
+                bad(key, text),
+                ("value.invalid".to_owned(), Some(key.to_owned())),
+                "{key} = {text}"
+            );
+        }
+        // Text that is no plain number list never reaches the file.
+        for text in [
+            "",
+            "abc",
+            "1,2",
+            "1;2",
+            "[1, 2]",
+            "1 , 2",
+            " 1",
+            "1 ",
+            "1,  2",
+            "1e3",
+            "0x10",
+            "01",
+            "1.",
+            ".5",
+            "+1",
+            "1_0",
+            "--1",
+            "1.5.2",
+            "\"1\"",
+            "1\n",
+            "1, 2, 3, 4, 5, 6, 7, 8, 9, 10",
+        ] {
+            assert_eq!(
+                bad("noise-k", text),
+                ("value.invalid".to_owned(), Some("noise-k".to_owned())),
+                "{text:?}"
+            );
+        }
+        // Not text at all.
+        let numeric = sensor_refused(None, json!([{ "key": "noise-k", "value": 3.5 }]));
+        assert_eq!(numeric.0, "value.invalid");
+        // A key the files do not have.
+        for key in [
+            "bogus",
+            "ccm-90",
+            "ccm-10001",
+            "state-sensor",
+            "source-noise-k",
+        ] {
+            assert_eq!(
+                sensor_refused(None, json!([{ "key": key, "value": "1" }])),
+                ("key.unknown".to_owned(), Some(key.to_owned())),
+                "{key}"
+            );
+        }
+        // One bad edit refuses the batch: the good one before it is not written.
+        let batch = sensor_apply(
+            None,
+            json!([
+                { "key": "noise-read", "value": "12.5" },
+                { "key": "noise-k", "value": "0" },
+            ]),
+        );
+        assert_eq!(batch["error"]["code"], json!("value.invalid"));
+        assert!(batch.get("result").is_none(), "{batch}");
+    }
+
+    /// The relay sends the daemon at most 4096 bytes: a save that would pass
+    /// it is refused, one that reaches it exactly is not.
+    #[test]
+    fn a_sensor_file_over_the_relays_limit_is_not_saved() {
+        let line = "noise-k = 3.5\n";
+        let filler = |bytes: usize| format!("{}\n", "#".repeat(bytes - 1));
+        let edit = json!([{ "key": "noise-k", "value": "3.5" }]);
+        let at_limit = filler(tuning::USER_MAX_BYTES - line.len());
+        let written = sensor_applied(Some(&at_limit), edit.clone());
+        assert_eq!(written.len(), tuning::USER_MAX_BYTES);
+        // (A file of comments only keeps them after the keys.)
+        assert!(written.contains(line), "{}", written.len());
+        let over = filler(tuning::USER_MAX_BYTES - line.len() + 1);
+        let refused = sensor_refused(Some(&over), edit);
+        assert_eq!(refused.0, "value.invalid");
+        // The limit is the protocol's, not a number of this provider's.
+        assert_eq!(tuning::USER_MAX_BYTES, 4096);
+    }
+
+    /// The sensor format never learns the camera's folder: its `configDir`
+    /// is the sensors' folder.
+    #[test]
+    fn the_sensor_format_never_learns_a_config_dir() {
+        let mut provider = provider();
+        provider.answer(&request(
+            9,
+            "get",
+            json!({
+                "format": SENSOR_FORMAT, "options": {}, "bytes": null,
+                "keys": ["noise-k"], "configDir": "/home/someone/.config/hyprnux/camera/sensors",
+            }),
+        ));
+        assert!(provider.folders.user.is_none());
+        provider.answer(&request(
+            10,
+            "get",
+            json!({
+                "format": FORMAT, "options": {}, "bytes": null,
+                "keys": ["brightness"], "configDir": "/home/someone/.config/hyprnux/camera",
+            }),
+        ));
+        assert!(provider.folders.user.is_some());
     }
 
     #[test]

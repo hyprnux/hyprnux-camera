@@ -38,7 +38,7 @@ pub fn starting_file(
         out,
         "# {name}: a starting sensors/{name}.toml, the values in use now.\n\
          # Put it in /etc/hyprnux/camera/sensors/ (every user), or keep the\n\
-         # keys you change in ~/.config/hyprnux/camera/sensors/ (1024 bytes\n\
+         # keys you change in ~/.config/hyprnux/camera/sensors/ (4096 bytes\n\
          # at most). Check: hyprnux-camera-stack-tool settings --check FILE"
     );
     let black = sensor.black_level();

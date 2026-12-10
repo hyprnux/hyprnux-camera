@@ -54,7 +54,8 @@ pub const MAGIC: u32 = u32::from_le_bytes(*b"HXCS");
 /// Header: magic u32, type u16, flags u16, body length u32, request id u32.
 pub const HEADER_BYTES: usize = 16;
 /// The largest body of any message (4096 in 1.0; 1.1 adds the user's
-/// preset and sensor texts to OpenStream and SetOptions).
+/// preset and sensor texts to OpenStream and SetOptions, which then reach
+/// 7316 bytes with every text at its longest: a test adds it up).
 pub const MAX_BODY_BYTES: usize = 8192;
 /// The largest datagram: a receive buffer of this size detects anything
 /// longer through MSG_TRUNC.
