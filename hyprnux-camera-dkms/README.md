@@ -45,7 +45,10 @@ droplet installs the service next to the drivers. `linux-headers` is one,
 as for `hyprnux-camera-ir-dkms`: pacman's DKMS hook builds only for a
 kernel whose headers are installed, and ends in success when it builds
 nothing. These are the headers of Arch's `linux`; a machine that boots
-`linux-zen` or `linux-lts` needs that kernel's headers as well.
+another kernel needs that kernel's headers as well. The recipe lists
+`linux-lts-headers` as an optional dependency only, for a machine that boots
+`linux-lts`, so that it does not put LTS headers on a machine without that
+kernel; `linux-zen` and the others, `linux-zen-headers` and so on.
 
 ## Why the drivers are a package of their own
 
@@ -99,14 +102,18 @@ date, then `.N` for a second release on the same day
 `0005`), and `/usr/src/hyprnux-camera-7.3.4.20261115.2/` reads as
 `hyprnux-camera`, version `7.3.4.20261115.2`. Each new release must sort
 above the previous one (`vercmp`). `package()` writes `pkgver` into
-`dkms.conf` and checks that it is there.
+`dkms.conf` and checks that it is there; it writes the kernel bound the same
+way, from `kernel-series` (see « Kernel series »).
 
 ## The layout: one folder per driver
 
 ```
 hyprnux-camera-dkms/
   PKGBUILD
-  dkms.conf            PACKAGE_VERSION="@PKGVER@", set by package()
+  dkms.conf            PACKAGE_VERSION="@PKGVER@" and
+                       BUILD_EXCLUSIVE_KERNEL="@KERNEL_SERIES_RE@", set by package()
+  kernel-series        the kernel series built for, one per line
+  hyprnux-camera-dkms.install
   Kbuild               obj-m += ov08x40/ intel_cvs/
   drivers/
     ov08x40/
@@ -515,25 +522,47 @@ folder give the same value.
 ## Kernel series
 
 `0006` and `0007` let the sources compile against the pad operations of
-Linux 7.4 (a `LINUX_VERSION_CODE` guard), but the bound below stays: that
-path is read from the 7.4-rc5 header and not yet built against Arch's 7.4
-headers.
+Linux 7.4 (a `LINUX_VERSION_CODE` guard).
 
-`hyprnux-camera-dkms.install` says at each install and update when no
-installed kernel is of series 7.3 (it only reads `/usr/lib/modules`), so a
+The series the drivers are built for are listed in the file `kernel-series`,
+one `MAJOR.MINOR` per line (blank lines and `#` lines are ignored): today
+`6.18`, `7.3` and `7.4`. It is the only place that holds them. A series
+enters the list only once this package has been built successfully against a
+kernel of that series (6.18.67-1-lts, 7.3.8-arch1-1 and 7.4.0-rc6, the last
+one compiled only, not loaded); a kernel of a series not in the list is not
+built for. `dkms.conf` carries the marker
+`BUILD_EXCLUSIVE_KERNEL="@KERNEL_SERIES_RE@"`, and `package()` replaces it, in
+the same step as `@PKGVER@`, with the expression made from the list (for the
+three series above, `^(6\.18|7\.3|7\.4)\.`, which DKMS matches to the kernel
+version with bash's `=~`). `package()` fails, with a message, when the list
+is missing, empty or has a line that is not of the form `MAJOR.MINOR`.
+
+`hyprnux-camera-dkms.install` keeps no copy of the expression: it reads it at
+install time in the installed `/usr/src/hyprnux-camera-<pkgver>/dkms.conf`.
+At each install and update it says, in one line each, when no installed
+kernel is of a listed series, and for each installed kernel of a listed
+series that has no headers (no `build/include` in its modules folder), with
+the headers package to install, named after the kernel's
+`/usr/lib/modules/<kernel>/pkgbase` (`linux-lts-headers` for `linux-lts`). It
+only reads, and when it cannot read the expression it says nothing, so a
 kernel update that leaves the kernel's own drivers in place is not a
-surprise.
+surprise. During a transaction that also updates a kernel, the headers and
+the kernel do not arrive at the same moment, so the line about headers is
+held back as soon as a modules folder has its headers but not its kernel
+(`build/include` without `vmlinuz`); DKMS's own hook, which runs after the
+transaction, reports missing headers itself. A known limit: the line is held
+back as well when headers stay installed for a kernel that is not.
 
 `dkms.conf` sets `AUTOINSTALL="yes"`, so DKMS rebuilds every driver for each
-new kernel, and `BUILD_EXCLUSIVE_KERNEL="^7\.3\."`, so only for 7.3.x
-kernels. The sources are 7.3.4's: built for 7.4 they could fail against that
-kernel's media or IPU bridge API, or replace newer drivers with these older
-copies. On a kernel of another series DKMS builds nothing (`dkms build` exits
-with 77 and says the BUILD_EXCLUSIVE directives do not match), and the
-kernel's own drivers load, with the broken binned mode and the LED off,
-until this package is redone for that series: `_kver`, `pkgver`, the
-sources and their sha256, the patches rebased, `_patched_sha256sums` and
-`BUILD_EXCLUSIVE_KERNEL`.
+new kernel of a listed series. The sources are 7.3.4's: built for a series
+nobody has checked they could fail against that kernel's media or IPU bridge
+API, or replace newer drivers with these older copies. On a kernel of
+another series DKMS builds nothing (`dkms build` exits with 77 and says the
+BUILD_EXCLUSIVE directives do not match), and the kernel's own drivers load,
+with the broken binned mode and the LED off, until that series is added to
+the list, after a build against it. A series whose API changed needs the
+sources redone first: `_kver`, `pkgver`, the sources and their sha256, the
+patches rebased, `_patched_sha256sums`.
 
 The bound is one for the whole package, not one per driver: every driver
 comes from the same kernel tag, and pacman's DKMS hook reads
@@ -568,10 +597,12 @@ kernel's own modules back; after pacman installs this one, the hook runs
 `dkms install hyprnux-camera/<pkgver>`. Loaded modules are not touched: the
 new ones load at the next boot, or with the reload below.
 
-pacman's DKMS hook builds every driver for every installed 7.3.x kernel that
-has its headers (`linux-headers`, a dependency; for a kernel without its
-headers it builds nothing, and says so only when that kernel is installed
-in the same transaction, so the kernel's own drivers stay). It installs
+pacman's DKMS hook builds every driver for every installed kernel of a series
+in `kernel-series` that has its headers (`linux-headers`, a dependency;
+`linux-lts-headers` and the other kernels' headers are optional: for a kernel
+without its headers it builds nothing, and says so only when that kernel is
+installed in the same transaction, so the kernel's own drivers stay; the
+`.install` says it for the kernels already installed). It installs
 them as `/usr/lib/modules/<kernel>/updates/dkms/ov08x40.ko.zst` and
 `intel_cvs.ko.zst`, and keeps the kernel's own modules in
 `/var/lib/dkms/hyprnux-camera/original_module/` (`dkms status` says

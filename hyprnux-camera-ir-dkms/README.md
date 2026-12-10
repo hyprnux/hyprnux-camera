@@ -20,8 +20,10 @@ rebuilt by DKMS from one source tree, one folder per driver, laid out like
 The source tree under `/usr/src/hyprnux-camera-ir-<pkgver>/`: `dkms.conf`,
 `Kbuild`, `hm1092/Kbuild`, `hm1092/hm1092.c`. Nothing else: no file in
 `/etc`, no module option, no change to the module search order. pacman's
-DKMS hook then builds `hm1092` for each installed kernel that has its
-headers (`linux-headers`, a dependency) and installs it as
+DKMS hook then builds `hm1092` for each installed kernel of a series listed in
+`kernel-series` that has its headers (`linux-headers`, a dependency;
+`linux-lts-headers` is an optional dependency, for a machine that boots
+`linux-lts`) and installs it as
 `/usr/lib/modules/<kernel>/updates/dkms/hm1092.ko.zst`, then runs depmod.
 
 The DKMS name is `hyprnux-camera-ir`, the version the package's pkgver (no
@@ -186,16 +188,39 @@ concerned:
 
 ## Kernel series
 
-`dkms.conf` sets `BUILD_EXCLUSIVE_KERNEL="^7\.3\."`: the driver was built
-and checked against 7.3.4 only. On another kernel series DKMS builds
-nothing and the infrared camera is absent until this package is checked
-against that series (build, `srcversion`, one stream) and the bound moved.
+The series the driver is built for are listed in the file `kernel-series`,
+one `MAJOR.MINOR` per line (blank lines and `#` lines are ignored): today
+`6.18`, `7.3` and `7.4`. It is the only place that holds them. A series
+enters the list only once this package has been built successfully against a
+kernel of that series (6.18.67-1-lts, 7.3.8-arch1-1 and 7.4.0-rc6, the last
+one compiled only, not loaded); the stream itself was checked against 7.3.4
+only. `dkms.conf` carries the marker
+`BUILD_EXCLUSIVE_KERNEL="@KERNEL_SERIES_RE@"`, and `package()` replaces it, in
+the same step as `@PKGVER@`, with the expression made from the list (for the
+three series above, `^(6\.18|7\.3|7\.4)\.`, which DKMS matches to the kernel
+version with bash's `=~`). `package()` fails, with a message, when the list
+is missing, empty or has a line that is not of the form `MAJOR.MINOR`. On a
+kernel of another series DKMS builds nothing and the infrared camera is
+absent until that series is added to the list, after a build against it
+(and, for the stream, `srcversion` and one capture).
 
-`hyprnux-camera-ir-dkms.install` says so at each install and update, but
-only when no installed kernel is of series 7.3 (it reads
-`/usr/lib/modules` and prints; it runs no command and writes nothing). A
-kernel update that leaves the infrared camera off is then not a surprise,
-and nothing is said while a 7.3 kernel is still installed.
+`hyprnux-camera-ir-dkms.install` keeps no copy of the expression: it reads it
+at install time in the installed
+`/usr/src/hyprnux-camera-ir-<pkgver>/dkms.conf`. At each install and update
+it says, in one line each, when no installed kernel is of a listed series,
+and for each installed kernel of a listed series that has no headers (no
+`build/include` in its modules folder), with the headers package to install,
+named after the kernel's `/usr/lib/modules/<kernel>/pkgbase`
+(`linux-lts-headers` for `linux-lts`). It reads and prints; it runs no
+command, writes nothing, and says nothing when it cannot read the
+expression. A kernel update that leaves the infrared camera off is then not
+a surprise, and nothing is said about the series while a listed kernel is
+still installed. During a transaction that also updates a kernel, the headers
+and the kernel do not arrive at the same moment, so the line about headers is
+held back as soon as a modules folder has its headers but not its kernel
+(`build/include` without `vmlinuz`); DKMS's own hook, which runs after the
+transaction, reports missing headers itself. A known limit: the line is held
+back as well when headers stay installed for a kernel that is not.
 
 ## When to remove it
 
@@ -203,4 +228,5 @@ When Linux has its own HM1092 driver (the posted driver merged upstream,
 or another one for `HIMX1092`) that streams upright and reaches the IPU6
 capture node: remove this package (`sudo pacman -R hyprnux-camera-ir-dkms`,
 DKMS removes the module) on the first Hyprnux kernel that has it. Until
-then, each new kernel series needs this package checked again.
+then, each new kernel series needs this package built against it before it
+enters `kernel-series`.

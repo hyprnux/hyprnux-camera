@@ -1,0 +1,7 @@
+# Kernel series the drivers of this package may be built for, one per line,
+# as MAJOR.MINOR (blank lines and # lines are ignored). A series enters this
+# list only once the package has been built successfully against a kernel of
+# that series. A kernel of a series not listed here is not built for.
+6.18
+7.3
+7.4

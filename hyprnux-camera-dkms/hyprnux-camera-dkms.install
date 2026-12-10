@@ -1,32 +1,104 @@
-# hyprnux-camera-dkms: dkms.conf builds the drivers for 7.3.x kernels only
-# (BUILD_EXCLUSIVE_KERNEL, README « Kernel series »). pacman's DKMS hook
-# skips any other kernel without a word, so the camera drivers go missing
-# after a kernel update with no reason given. This says it at each install
-# and update when no installed kernel is of that series, in plain words:
-# one sentence, French if LANG starts with fr, English otherwise. It only
-# reads /usr/lib/modules: no command, no write.
+# hyprnux-camera-dkms: dkms.conf builds the drivers only for the kernel series
+# of the package's kernel-series list (BUILD_EXCLUSIVE_KERNEL, README
+# « Kernel series »). pacman's DKMS hook skips any other kernel, and any
+# kernel whose headers are missing, without a word, so the camera drivers go
+# missing after a kernel update with no reason given. This says it at each
+# install and update, in plain words, one sentence each, French if LANG
+# starts with fr, English otherwise:
+# - when no installed kernel is of a listed series;
+# - for each installed kernel of a listed series that has no headers, with
+#   the headers package to install when the kernel says its name.
+# It only reads /usr/lib/modules and the installed dkms.conf: no command, no
+# write. The series expression is read from that dkms.conf, where package()
+# put it, so that no copy of it lives here. When it cannot be read, nothing
+# is said: this file never prints a shell error and never fails.
+#
+# During a transaction that also updates a kernel, its headers and the kernel
+# itself do not arrive at the same moment: pacman installs the dependencies of
+# this package (linux-headers) before it, and the kernel package after it. So
+# the line about headers is held back as soon as a modules folder has its
+# headers (build/include) but not its kernel (vmlinuz): kernels and headers
+# are not at the same step, and DKMS's own hook, which runs after the
+# transaction, reports missing headers itself. Known limit: the line is held
+# back as well when headers stay installed for a kernel that is not.
 
-# Keep in step with BUILD_EXCLUSIVE_KERNEL in dkms.conf.
-_kernel_series_re='^7\.3\.'
+# Sets _kernel_series_re from the installed dkms.conf; fails when it cannot.
+# pacman gives the version as <epoch>:<pkgver>-<pkgrel> (1:1.0.1-2), while
+# /usr/src/<name>-<version> has the pkgver alone.
+_kernel_series_load() {
+    local version=${1:-} conf line rc=0
+    local pattern='^BUILD_EXCLUSIVE_KERNEL="(.+)"$'
+    version=${version#*:}
+    version=${version%-*}
+    conf=/usr/src/hyprnux-camera-$version/dkms.conf
+    _kernel_series_re=
+    [[ -n $version && -r $conf ]] || return 1
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line =~ $pattern ]]; then
+            _kernel_series_re=${BASH_REMATCH[1]}
+            break
+        fi
+    done < "$conf"
+    # Not read, or the marker package() replaces is still there.
+    [[ -n $_kernel_series_re && $_kernel_series_re != *@* ]] || return 1
+    # An expression bash cannot compile gives 2, not 0 or 1.
+    { [[ x =~ $_kernel_series_re ]] || rc=$?; } 2>/dev/null
+    [[ $rc -ne 2 ]] || return 1
+    return 0
+}
 
 _kernel_series_note() {
-    local dir release
+    local dir release base pkg rc accepted=0 out_of_step=0
+    local name_pattern='^[a-z0-9@._+][a-z0-9@._+-]*$'
+    _kernel_series_load "${1:-}" || return 0
+    # Headers without their kernel: a kernel update is under way, or headers
+    # are installed for a kernel that is not. Say nothing about headers then.
+    for dir in /usr/lib/modules/*/; do
+        [[ -d ${dir}build/include && ! -e ${dir}vmlinuz ]] && out_of_step=1
+    done
     for dir in /usr/lib/modules/*/; do
         [[ -e ${dir}vmlinuz ]] || continue
         release=${dir%/}
         release=${release##*/}
-        [[ $release =~ $_kernel_series_re ]] && return 0
+        rc=0
+        [[ $release =~ $_kernel_series_re ]] || rc=$?
+        [[ $rc -eq 0 ]] || continue
+        accepted=1
+        [[ -d ${dir}build/include || $out_of_step -eq 1 ]] && continue
+        # The kernel's package base (linux-lts): its headers are <base>-headers.
+        base=
+        [[ -r ${dir}pkgbase ]] && { read -r base < "${dir}pkgbase" || true; }
+        pkg=
+        [[ $base =~ $name_pattern ]] && pkg=$base-headers
+        case "${LANG:-}" in
+            fr*)
+                if [[ -n $pkg ]]; then
+                    echo "Pas de pilotes de caméra pour le noyau $release"$'\302\240'": ses en-têtes manquent. Installez $pkg pour que DKMS les construise."
+                else
+                    echo "Pas de pilotes de caméra pour le noyau $release"$'\302\240'": ses en-têtes manquent. Installez le paquet d'en-têtes de ce noyau pour que DKMS les construise."
+                fi
+                ;;
+            *)
+                if [[ -n $pkg ]]; then
+                    echo "No camera drivers for kernel $release: its headers are missing. Install $pkg so that DKMS builds them."
+                else
+                    echo "No camera drivers for kernel $release: its headers are missing. Install the headers package of that kernel so that DKMS builds them."
+                fi
+                ;;
+        esac
     done
+    [[ $accepted -eq 0 ]] || return 0
     case "${LANG:-}" in
         fr*) echo "Le correctif de la caméra n'est pas encore prêt pour cette version du système"$'\302\240'": la caméra peut ne pas marcher. Hyprnux le corrigera dans une prochaine mise à jour." ;;
         *) echo "The camera fix is not ready for this system version yet, so the camera may not work. Hyprnux will fix it in a coming update." ;;
     esac
+    return 0
 }
 
 post_install() {
-    _kernel_series_note
+    _kernel_series_note "${1:-}"
 }
 
 post_upgrade() {
-    _kernel_series_note
+    _kernel_series_note "${1:-}"
 }
