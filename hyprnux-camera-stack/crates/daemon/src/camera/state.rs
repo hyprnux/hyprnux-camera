@@ -397,6 +397,28 @@ mod tests {
         assert!(!keep_phantom(&empty, false));
     }
 
+    /// A camera the driver guard refused serves nothing and the file says
+    /// `stock-driver`; the reason is the guard's, not a graph's.
+    #[test]
+    fn a_camera_the_guard_refused_serves_nothing_and_says_stock_driver() {
+        let state = state_of(
+            None,
+            Reason::StockDriver,
+            None,
+            Defaults::Common,
+            Known::default(),
+            7,
+        );
+        assert!(!state.serves);
+        assert_eq!(state.sensor, None);
+        assert_eq!(Reason::StockDriver.word(), "stock-driver");
+        assert!(state.render().contains("reason=stock-driver\n"));
+        let back = ServedState::parse(state.render().as_bytes()).unwrap();
+        assert_eq!(back.reason, Reason::StockDriver);
+        // No graph refusal stands for it: the guard alone gives the reason.
+        assert_ne!(reason_of(&GraphError::Busy), Reason::StockDriver);
+    }
+
     #[test]
     fn the_shipped_list_measures_the_ov08x40() {
         let shipped = list(include_str!("../../../../data/measured-sensors.toml"));

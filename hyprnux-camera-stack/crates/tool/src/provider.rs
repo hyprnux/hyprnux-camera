@@ -104,6 +104,7 @@ pub const STATE_VALUES: [(&str, &[&str]); 6] = [
             "unread",
             "link-off",
             "unknown-part",
+            "stock-driver",
             "busy",
             "no-daemon",
             "unknown",

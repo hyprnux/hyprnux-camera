@@ -152,9 +152,12 @@ pid=1234
   graph holds no colour sensor); `unread` (the graph, or the files that walk
   it, could not be read, or nothing has been read yet); `link-off` (the
   sensor's data link is off); `unknown-part` (a part of the graph the stack
-  has no file for); `busy` (another process holds the graph). `serves` and
-  `reason` are independent: the OV08X40 can be listed while the reason is
-  `unread`.
+  has no file for); `busy` (another process holds the graph);
+  `stock-driver` (the sensor sits behind a bridge whose drivers must be the
+  DKMS build and the modules loaded are the kernel's own, or cannot be told
+  apart: nothing is listed, since the camera light would not turn on).
+  `serves` and `reason` are independent: the OV08X40 can be listed while the
+  reason is `unread`.
 - `sensor`: the sensor read in the graph. Absent when nothing is listed, and
   for a camera listed without a read.
 - `colour`: `file` when a calibration file exists for the camera listed,
@@ -191,6 +194,51 @@ The daemon writes the file once it listens, replaces it whole each time what
 it says changes, and removes it when its main loop ends. A daemon that is
 killed leaves it, and the next one replaces it at start. When the file
 cannot be written, the daemon goes on and says so in the journal.
+
+### The driver guard
+
+Behind the Intel CVS bridge, the kernel's own `intel_cvs` and `ov08x40`
+modules mean the camera light would not turn on. The fixed drivers come from the DKMS
+package of this project, built for the running kernel series. The daemon
+therefore refuses to list, or to stream from, a sensor served through that
+bridge unless the modules are the DKMS build. The bridge file names them
+(`dkms:` in `data/bridges/`); for the OV08X40 that is `intel_cvs` and
+`ov08x40`, for another sensor behind the bridge `intel_cvs` alone.
+
+A bridge file holds a sensor in two cases, and asks the same modules in
+both:
+
+- the camera graph shows the bridge: the path goes through the entity the
+  file names;
+- the sensor is named in the file's `dkms` and the bridge's driver is
+  loaded (`/sys/module/<driver>` exists), whether the graph shows the bridge
+  or not: a sensor straight on the receiver, or behind an entity no file
+  names, as when the kernel's driver names the bridge another way or fails
+  to register it. A machine that has not loaded the bridge's driver has not
+  the chip, and nothing is asked of it. A sensor the file does not name is
+  asked nothing without the bridge.
+
+A module passes when `/sys/module/<module>/taint` can be read and holds `O`
+(out-of-tree), **and** `/usr/lib/modules/<release>/updates/dkms/` holds
+`<module>.ko`, `.ko.zst`, `.ko.xz` or `.ko.gz` for the running kernel
+(`/proc/sys/kernel/osrelease`). A module that is not loaded, has no taint, or
+has no DKMS file for this kernel is refused, and so is any read that fails,
+including the read of whether the driver is loaded: the guard asks for proof
+and treats doubt as a refusal. The check runs when the graph is read, again
+just before a stream starts, and before the OV08X40 is listed without a read
+of the graph (the phantom camera, only on a machine whose `intel_cvs` is
+loaded). Nothing, no option, setting or variable, turns it off.
+
+What you see: no camera is listed, `served` says `reason=stock-driver`, the
+journal says which module is not the DKMS build and that the camera light
+would not turn on, and the Camera page shows « Camera blocked: its light
+would not turn on. » with « Update the system, then restart. ». The line is
+`<sensor> behind <bridge entity>: refused, <module> is not the DKMS build
+(<why>); ...` when the graph shows the bridge, and `<sensor>: refused,
+<driver> is loaded and <module> is not the DKMS build (<why>); ...` when it
+does not. To get out, update the system so that the DKMS package builds for
+the running kernel, then restart: the daemon reads the graph again at the
+next request.
 
 ## Folders it uses
 
@@ -249,8 +297,9 @@ active while the page does not know (no camera served, an older daemon).
 
 The page also says what the camera served is, in a line at the head of the
 section it concerns: « Preview » says when the camera is not handled by
-Hyprnux, when the camera service is not running and when another app holds
-the camera; « Image » says when the starting values are the sensor's own;
+Hyprnux, when it is blocked because its drivers are the kernel's own (with
+the advice to update the system and restart), when the camera service is not
+running and when another app holds the camera; « Image » says when the starting values are the sensor's own;
 « Colour tuning » says when the colours are not calibrated; « Exposure » and
 « Noise » say when a manual gain or a digital level is brought to the
 sensor's limit. The provider reads these from the daemon's `served` file at

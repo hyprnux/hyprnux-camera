@@ -912,3 +912,42 @@ fn a_build_without_the_fake_has_no_sys_root_or_served_file_flags() {
         }
     }
 }
+
+/// `--fake-stock-drivers` makes the fake answer with the kernel's own
+/// drivers; without it the fake answers with DKMS's.
+#[cfg(feature = "fake-camera")]
+#[test]
+fn the_stock_drivers_switch_is_off_unless_given_to_a_fake_pipeline() {
+    let options = crate::parse(served_args("fake:steady", &[])).unwrap();
+    assert!(!options.fake_stock_drivers);
+    let options = crate::parse(served_args("fake:steady", &["--fake-stock-drivers"])).unwrap();
+    assert!(options.fake_stock_drivers);
+    for pipeline in ["ipu6", "virtual"] {
+        match crate::parse(served_args(pipeline, &["--fake-stock-drivers"])) {
+            Err(crate::Usage(line)) => {
+                assert!(line.contains("--fake-stock-drivers"), "{line}");
+                assert!(line.contains("fake:<scenario> only"), "{line}");
+            }
+            Ok(_) => panic!("--fake-stock-drivers accepted with {pipeline}"),
+        }
+    }
+}
+
+/// A build without `fake-camera` (the package's) has no such switch: the
+/// flag is refused, with a value or without, and no driver is ever said to
+/// be anything but what the machine's own tree says.
+#[cfg(not(feature = "fake-camera"))]
+#[test]
+fn a_build_without_the_fake_has_no_stock_drivers_switch() {
+    for extra in [
+        &["--fake-stock-drivers"][..],
+        &["--fake-stock-drivers", "x"],
+    ] {
+        for pipeline in ["ipu6", "virtual"] {
+            assert!(
+                crate::parse(served_args(pipeline, extra)).is_err(),
+                "{extra:?} accepted with {pipeline}"
+            );
+        }
+    }
+}

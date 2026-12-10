@@ -1131,6 +1131,51 @@ impl TryFrom<RawAllow> for Allow {
 
 deserialize_checked!(Allow, RawAllow);
 
+/// The most modules a bridge file may name as DKMS builds.
+pub const MAX_DKMS_MODULES: usize = 8;
+
+/// The kernel modules a bridge file says must be the DKMS build: at most
+/// [`MAX_DKMS_MODULES`], each a [`Name`], none twice (`-` and `_` name the
+/// same module).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DkmsModules(Vec<Name>);
+
+impl<'de> Deserialize<'de> for DkmsModules {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<DkmsModules, D::Error> {
+        checked_seq::<D, Name, DkmsModules>(d)
+    }
+}
+
+impl TryFrom<Vec<Name>> for DkmsModules {
+    type Error = String;
+    fn try_from(modules: Vec<Name>) -> Result<Self, String> {
+        if modules.len() > MAX_DKMS_MODULES {
+            return Err(format!(
+                "at most {MAX_DKMS_MODULES} modules, {} given",
+                modules.len()
+            ));
+        }
+        for (i, module) in modules.iter().enumerate() {
+            if modules[..i]
+                .iter()
+                .any(|m| same_module(m.as_str(), module.as_str()))
+            {
+                return Err(format!("module {module} appears twice"));
+            }
+        }
+        Ok(DkmsModules(modules))
+    }
+}
+
+/// Whether two names are one kernel module: the kernel treats `-` and `_`
+/// alike in a module's name.
+pub fn same_module(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| x == y || (matches!(x, b'-' | b'_') && matches!(y, b'-' | b'_')))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBridgeFile {
@@ -1138,6 +1183,8 @@ struct RawBridgeFile {
     #[serde(rename = "schema")]
     _schema: BridgeSchema,
     bridge: RawBridgeHeader,
+    #[serde(default)]
+    dkms: DkmsModules,
     allow: Vec<Allow>,
 }
 
@@ -1148,6 +1195,7 @@ pub struct BridgeDescription {
     name: Name,
     driver: Name,
     entity: EntityName,
+    dkms: DkmsModules,
     allow: Vec<Allow>,
 }
 
@@ -1180,8 +1228,37 @@ impl BridgeDescription {
             name: raw.bridge.name,
             driver: raw.bridge.driver,
             entity: raw.bridge.entity,
+            dkms: raw.dkms,
             allow: raw.allow,
         })
+    }
+
+    /// The kernel modules the file says must be the DKMS build (`dkms`):
+    /// empty when it names none.
+    pub fn dkms(&self) -> &[Name] {
+        &self.dkms.0
+    }
+
+    /// The modules that must be the DKMS build for `sensor` to be served
+    /// through this bridge: those of [`Self::dkms`] that are the bridge's own
+    /// driver or the sensor's. A bridge that names none requires none.
+    pub fn dkms_required(&self, sensor: &str) -> Vec<&Name> {
+        self.dkms
+            .0
+            .iter()
+            .filter(|module| {
+                same_module(module.as_str(), self.driver.as_str())
+                    || same_module(module.as_str(), sensor)
+            })
+            .collect()
+    }
+
+    /// Whether `sensor` is one of the modules [`Self::dkms`] names.
+    pub fn dkms_names(&self, sensor: &str) -> bool {
+        self.dkms
+            .0
+            .iter()
+            .any(|module| same_module(module.as_str(), sensor))
     }
 
     pub fn name(&self) -> &Name {
@@ -1196,6 +1273,12 @@ impl BridgeDescription {
     /// The bridge's entity name in the media graph.
     pub fn entity(&self) -> &EntityName {
         &self.entity
+    }
+
+    /// Whether the file lists `sensor` among those the bridge passes, at
+    /// any size.
+    pub fn lists(&self, sensor: &str) -> bool {
+        self.allow.iter().any(|a| a.sensor.as_str() == sensor)
     }
 
     /// Whether the bridge passes `size` from `sensor`.

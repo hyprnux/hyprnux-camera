@@ -959,3 +959,32 @@ fn p16_ten_bits_are_preferred_to_eight() {
         println!("P16: {codes:?}: modes at {depths:?} bits");
     }
 }
+
+/// The `ov08x40-direct` bench: the OV08X40 its shipped file names, on CSI2 4
+/// with no bridge in the path; the start goes through with the file's
+/// description and the whole mode.
+#[test]
+fn p17_the_ov08x40_straight_on_the_receiver_has_no_bridge_and_its_file() {
+    let catalog = catalog();
+    let mut kernel = fake(
+        FakeGraph::ipu6_bench(&[bench("ov08x40-direct")]),
+        Script::default(),
+    );
+    let run = start(&mut kernel, &catalog, full(), false);
+    let (path, started) = run.result.unwrap();
+    assert_eq!(
+        names(&path),
+        [
+            "ov08x40 22-0036",
+            "",
+            "Intel IPU6 CSI2 4",
+            "Intel IPU6 ISYS Capture 32"
+        ]
+    );
+    assert!(path.bridge.is_none() && path.probed.is_none());
+    assert_eq!(path.sensor_file, "ov08x40");
+    let f = started.format;
+    assert_eq!((f.width, f.height), (3856, 2176));
+    gazed_untouched(&kernel);
+    println!("P17: the OV08X40 with no bridge streams from its file");
+}

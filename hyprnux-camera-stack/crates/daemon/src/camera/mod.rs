@@ -48,6 +48,7 @@ mod defects;
 mod describe;
 pub(crate) mod files;
 mod frame;
+mod guard;
 #[cfg(feature = "fault-injection")]
 pub mod inject;
 pub mod lanes;
@@ -418,6 +419,9 @@ enum Unserved {
     /// The graph was read; `ov08x40`: the OV08X40 is in it, which proves
     /// its driver is bound.
     Read { why: Why, ov08x40: bool },
+    /// The sensor was read and the driver guard refused it ([`guard`]): no
+    /// camera, and no phantom in its place.
+    Blocked(Why),
 }
 
 /// The camera daemon over kernel `K`.
@@ -985,7 +989,9 @@ where
     /// rate. Nothing is served before the first read. A read that
     /// gives no camera serves the phantom OV08X40 when that sensor is in
     /// the measured list and its driver is bound ([`state::keep_phantom`]),
-    /// and nothing otherwise ([`Self::keep_or_drop`]). One journal line says
+    /// and nothing otherwise ([`Self::keep_or_drop`]); a sensor behind a
+    /// bridge whose drivers are not the DKMS build is no camera and no
+    /// phantom either ([`guard`]). One journal line says
     /// what came of it, and the `served` file says it too. Telling the
     /// clients is [`Self::announce`], after the reply in progress.
     fn discover(&mut self) {
@@ -1014,6 +1020,35 @@ where
         self.publish_state();
     }
 
+    /// A camera the driver guard refused: nothing is listed, the reason is
+    /// the guard's, and the journal says why. The phantom is not served in
+    /// its place.
+    fn blocked(&mut self, why: Why) {
+        note!("{}", why.text);
+        self.reason = why.reason;
+        self.served = None;
+    }
+
+    /// Whether the phantom OV08X40 may be listed: the driver guard holds it
+    /// to every bridge file that names the sensor in its `dkms` and whose
+    /// driver is loaded, in the compiled-in files and, when they load, in
+    /// the data folder's. The graph is often unread because the data
+    /// folder's files do not load: the compiled-in ones still say which
+    /// drivers the sensor needs. A machine that has not loaded the bridge's
+    /// driver keeps its phantom.
+    fn phantom_guard(&self) -> Result<(), Why> {
+        let built_in = guard::built_in()?;
+        let data = self.options.data.catalog();
+        let mut catalogs = vec![&built_in];
+        catalogs.extend(data.as_ref().ok());
+        guard::check_phantom(
+            |modules| self.kernel.check_dkms(modules),
+            |module| self.kernel.module_loaded(module),
+            &catalogs,
+            served::CAMERA_ID,
+        )
+    }
+
     /// A read that gave no camera. The phantom OV08X40 is served only if
     /// its driver is bound and the sensor is measured: a graph read that
     /// holds the OV08X40 proves the driver, a graph read that does not
@@ -1024,6 +1059,10 @@ where
     fn keep_or_drop(&mut self, unserved: Unserved) {
         let (why, bound) = match unserved {
             Unserved::Read { why, ov08x40 } => (why, ov08x40),
+            Unserved::Blocked(why) => {
+                self.blocked(why);
+                return;
+            }
             Unserved::Unread(why) => {
                 let bound = self
                     .options
@@ -1039,6 +1078,10 @@ where
             Vec::new()
         };
         let phantom = if state::keep_phantom(&measured, bound) {
+            if let Err(refused) = self.phantom_guard() {
+                self.blocked(refused);
+                return;
+            }
             Served::ov08x40()
                 .map_err(|error| note!("the phantom camera: {error}"))
                 .ok()
@@ -1160,6 +1203,23 @@ where
         };
         // The refusal is typed here, before it becomes a sentence.
         let path = surveyed.map_err(|error| read(Why::from(&error)))?;
+        // The driver guard: a sensor behind a bridge whose drivers are not
+        // the DKMS build (or, the bridge's driver being loaded, a sensor the
+        // graph shows with no bridge) is not served, and its driver's
+        // description is not kept either.
+        let bridge_file = path
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.file.as_deref());
+        let built_in = guard::built_in().map_err(Unserved::Unread)?;
+        guard::check_served(
+            |modules| self.kernel.check_dkms(modules),
+            |module| self.kernel.module_loaded(module),
+            &[&catalog, &built_in],
+            &path.sensor_file,
+            bridge_file,
+        )
+        .map_err(Unserved::Blocked)?;
         for line in &path.notes {
             note!("{line}");
         }
@@ -1406,6 +1466,43 @@ where
             LanePolicy::Ladder => CaptureLane::L0a,
             LanePolicy::L1 => CaptureLane::L1,
         };
+        // The driver guard, once more at the last point before the graph is
+        // configured: the graph is walked again under the lock (nothing is
+        // opened or set but a driver-described sensor's own query), and a
+        // sensor behind a bridge whose drivers are not the DKMS build starts
+        // nothing. The next ask reads the camera again.
+        {
+            let mut topology = Topology::default();
+            let mut trace = Trace::new();
+            self.kernel
+                .topology(&media, &mut topology)
+                .map_err(|error| internal(error.to_string()))?;
+            let path = graph::find(
+                &mut self.kernel,
+                &topology,
+                &info,
+                &catalog,
+                &platform,
+                &mut trace,
+            )
+            .map_err(|error| internal(format!("the graph: {error}")))?;
+            let bridge_file = path
+                .bridge
+                .as_ref()
+                .and_then(|bridge| bridge.file.as_deref());
+            let built_in = guard::built_in().map_err(|why| internal(why.text))?;
+            let checked = guard::check_served(
+                |modules| self.kernel.check_dkms(modules),
+                |module| self.kernel.module_loaded(module),
+                &[&catalog, &built_in],
+                &path.sensor_file,
+                bridge_file,
+            );
+            if let Err(why) = checked {
+                self.discovered = false;
+                return Err(start_refused(RefuseReason::UnknownCamera, why.text));
+            }
+        }
         let mut topology = Topology::default();
         let mut trace = Trace::new();
         let mut packed = true;

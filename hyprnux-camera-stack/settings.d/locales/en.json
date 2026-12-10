@@ -33,6 +33,8 @@
       "noDaemon": "The camera service is not running.",
       "unavailable": "Settings unavailable for this camera.",
       "busy": "Another app is already using the camera.",
+      "stockDriver": "Camera blocked: its light would not turn on.",
+      "adviceUpdate": "Update the system, then restart.",
       "sensorDefaults": "Starting values specific to this sensor.",
       "colourFree": "Colors are not calibrated, adjust by eye."
     },

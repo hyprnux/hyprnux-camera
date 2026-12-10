@@ -79,6 +79,98 @@ fn shipped_bridge_passes_the_one_mode() {
     assert_eq!(catalog.modes_through("ov08x40", "intel-cvs").count(), 0);
 }
 
+/// The shipped bridge names the two modules whose DKMS build it needs, and
+/// asks for the bridge's own driver and the sensor served, no more.
+#[test]
+fn shipped_bridge_names_the_modules_that_must_be_the_dkms_build() {
+    let b = BridgeDescription::from_yaml(Path::new(BRIDGE_FILE), BRIDGE.as_bytes()).unwrap();
+    let words = |names: Vec<&hyprnux_camera_stack_sensor::units::Name>| {
+        names
+            .iter()
+            .map(|n| n.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let listed: Vec<&str> = b.dkms().iter().map(|n| n.as_str()).collect();
+    assert_eq!(listed, ["intel_cvs", "ov08x40"]);
+    assert_eq!(words(b.dkms_required("ov08x40")), ["intel_cvs", "ov08x40"]);
+    // Another sensor behind the bridge: the bridge's driver alone.
+    assert_eq!(words(b.dkms_required("ov02e10")), ["intel_cvs"]);
+    assert!(b.lists("ov08x40"));
+    assert!(!b.lists("ov02e10"));
+}
+
+/// `dkms` is optional (empty, so nothing is required), takes the kernel's
+/// own spelling of a name either way, and refuses what is not a short list
+/// of module names.
+#[test]
+fn the_dkms_key_is_optional_and_a_bad_one_is_refused_with_its_path() {
+    let plain = BRIDGE.replacen("dkms: [intel_cvs, ov08x40]\n", "", 1);
+    assert!(!plain.contains("\ndkms:"));
+    let b = BridgeDescription::from_yaml(Path::new(BRIDGE_FILE), plain.as_bytes()).unwrap();
+    assert!(b.dkms().is_empty());
+    assert!(b.dkms_required("ov08x40").is_empty());
+    let empty = BRIDGE.replacen("dkms: [intel_cvs, ov08x40]", "dkms: []", 1);
+    let b = BridgeDescription::from_yaml(Path::new(BRIDGE_FILE), empty.as_bytes()).unwrap();
+    assert!(b.dkms().is_empty());
+    // `-` and `_` name one module: the bridge's driver is found either way.
+    let dashed = BRIDGE.replacen("dkms: [intel_cvs, ov08x40]", "dkms: [intel-cvs]", 1);
+    let b = BridgeDescription::from_yaml(Path::new(BRIDGE_FILE), dashed.as_bytes()).unwrap();
+    assert_eq!(b.dkms_required("ov02e10").len(), 1);
+    let nine = format!(
+        "dkms: [{}]",
+        ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"].join(", ")
+    );
+    let eight = nine.replace(", m9", "");
+    let ok = BRIDGE.replacen("dkms: [intel_cvs, ov08x40]", &eight, 1);
+    assert_eq!(
+        BridgeDescription::from_yaml(Path::new(BRIDGE_FILE), ok.as_bytes())
+            .unwrap()
+            .dkms()
+            .len(),
+        8
+    );
+    let bad: &[&str] = &[
+        &nine,
+        "dkms: [Intel_cvs]",
+        "dkms: [\"intel cvs\"]",
+        "dkms: [\"../intel_cvs\"]",
+        "dkms: [\"\"]",
+        "dkms: [-intel]",
+        "dkms: [intel_cvs, intel-cvs]",
+        "dkms: [intel_cvs, intel_cvs]",
+        "dkms: intel_cvs",
+        "dkms: [[intel_cvs]]",
+    ];
+    let mut misses = Vec::new();
+    for to in bad {
+        let text = BRIDGE.replacen("dkms: [intel_cvs, ov08x40]", to, 1);
+        match BridgeDescription::from_yaml(Path::new(BRIDGE_FILE), text.as_bytes()) {
+            Ok(_) => misses.push(format!("{to}: accepted")),
+            Err(err) if !err.to_string().contains("dkms") => {
+                misses.push(format!("{to}: no path: {err}"));
+            }
+            Err(err) if err.line().is_none() => {
+                misses.push(format!("{to}: no line: {err}"));
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(misses.is_empty(), "{misses:#?}");
+    // The key twice is refused.
+    let twice = BRIDGE.replacen("allow:", "dkms: [intel_cvs]\nallow:", 1);
+    assert!(BridgeDescription::from_yaml(Path::new(BRIDGE_FILE), twice.as_bytes()).is_err());
+}
+
+#[test]
+fn a_dash_and_an_underscore_are_one_module_name() {
+    use hyprnux_camera_stack_sensor::description::same_module;
+    assert!(same_module("intel_cvs", "intel-cvs"));
+    assert!(same_module("intel_cvs", "intel_cvs"));
+    assert!(!same_module("intel_cvs", "intel_cv"));
+    assert!(!same_module("intel_cvs", "intelxcvs"));
+    assert!(!same_module("ab", "ba"));
+}
+
 /// One invalid edit: the text replaced, the field path the error must name
 /// (empty: none checked), and the text whose line the error must give.
 struct Edit {

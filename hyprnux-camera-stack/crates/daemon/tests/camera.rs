@@ -143,13 +143,13 @@ mod fake {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    use hyprnux_camera_stack_proto::testing::FakeRelay;
+    use hyprnux_camera_stack_proto::testing::{FakeError, FakeRelay};
     #[cfg(feature = "fault-injection")]
     use hyprnux_camera_stack_proto::StopReason;
     use hyprnux_camera_stack_proto::{
         AddBuffers, BufferCount, CameraChange, CameraId, Connection, Fraction, FrameRateRange,
-        FrameReady, LayoutKind, MemoryKind, Message, OpenStream, PixelFormat, Role, Size,
-        SlotBuffer, SlotId, SocketPath, StreamOpened, StreamOptions, UserPreset,
+        FrameReady, LayoutKind, MemoryKind, Message, OpenStream, PixelFormat, RefuseReason, Role,
+        Size, SlotBuffer, SlotId, SocketPath, StreamOpened, StreamOptions, UserPreset,
     };
     use hyprnux_camera_stack_sensor::served_state::{Defaults, Reason, ServedState};
     use hyprnux_camera_stack_uapi::{
@@ -4067,6 +4067,151 @@ mod fake {
         assert!(!state.serves, "{state:?}");
         assert_eq!(state.reason, Reason::Unread);
         assert!(state.colour.is_none(), "{state:?}");
+    }
+
+    /// The OV08X40 behind the CVS while the drivers are the kernel's own
+    /// (`--fake-stock-drivers`): no camera is listed, no stream can be
+    /// opened (so no image is served), the file says `stock-driver` and the
+    /// journal says why. Without the switch the same daemon lists the
+    /// camera and says `ok`.
+    #[test]
+    fn the_kernel_s_own_drivers_behind_the_cvs_serve_no_camera_and_say_stock_driver() {
+        let args = ["--fake-stock-drivers", "--data-dir", SHIPPED_DATA];
+        let daemon = start("c307-a", &args);
+        let mut relay = connect(&daemon);
+        let cameras = relay.list_cameras().unwrap();
+        let state = served_state(&daemon);
+        let line = daemon.expect_line(&[
+            "ov08x40 behind Intel CVS: refused, intel_cvs is not the DKMS build",
+            "the camera light would not turn on. Update the system, then restart.",
+        ]);
+        assert!(cameras.as_slice().is_empty(), "{line}");
+        assert!(!state.serves, "{state:?}");
+        assert_eq!(state.reason, Reason::StockDriver);
+        assert_eq!(sensor_of(&state), None);
+        assert!(state.colour.is_none(), "{state:?}");
+        assert!(state.render().contains("reason=stock-driver\n"));
+        let opened = relay.open_stream(open(1280, 720));
+        assert!(
+            matches!(opened, Err(FakeError::Refused(RefuseReason::UnknownCamera))),
+            "a stream opened on a camera the guard refused"
+        );
+        // Asked again, it is read again and refused again.
+        assert!(relay.list_cameras().unwrap().as_slice().is_empty());
+        assert_eq!(served_state(&daemon).reason, Reason::StockDriver);
+
+        let args = ["--data-dir", SHIPPED_DATA];
+        let daemon = start("c307-b", &args);
+        let cameras = connect(&daemon).list_cameras().unwrap();
+        let state = served_state(&daemon);
+        assert_eq!(ids_of(cameras.as_slice()), ["ov08x40"]);
+        assert!(state.serves, "{state:?}");
+        assert_eq!(state.reason, Reason::Ok);
+    }
+
+    /// A sensor straight on a CSI2 receiver has no bridge: the switch asks
+    /// nothing of it and it is listed.
+    #[test]
+    fn a_sensor_behind_no_bridge_is_served_with_the_kernel_s_own_drivers() {
+        let args = [
+            "--fake-stock-drivers",
+            "--fake-sensor",
+            "ov02e10",
+            "--fake-pitch",
+            "2432",
+            "--data-dir",
+            SHIPPED_DATA,
+        ];
+        let daemon = start("c307-c", &args);
+        let cameras = connect(&daemon).list_cameras().unwrap();
+        let state = served_state(&daemon);
+        assert_eq!(ids_of(cameras.as_slice()), ["ov02e10"]);
+        assert_eq!(state.reason, Reason::Ok);
+    }
+
+    /// The OV08X40 straight on CSI2 4 with no CVS in the graph (the
+    /// `ov08x40-direct` bench: the kernel's driver named the bridge another
+    /// way, or failed to register it), the CVS's driver loaded (the fake
+    /// says every module is) and the drivers the kernel's own
+    /// (`--fake-stock-drivers`): no camera is listed, no stream opens, the
+    /// file says `stock-driver` and the journal names the loaded driver and
+    /// no bridge. Without the switch the same bench is served as any
+    /// camera.
+    #[test]
+    fn the_ov08x40_straight_on_the_receiver_with_the_kernel_s_own_drivers_is_refused() {
+        let args = [
+            "--fake-stock-drivers",
+            "--fake-sensor",
+            "ov08x40-direct",
+            "--fake-pitch",
+            "4864",
+            "--data-dir",
+            SHIPPED_DATA,
+        ];
+        let daemon = start("c307-e", &args);
+        let mut relay = connect(&daemon);
+        let cameras = relay.list_cameras().unwrap();
+        let state = served_state(&daemon);
+        let line = daemon.expect_line(&[
+            "ov08x40: refused, intel_cvs is loaded and intel_cvs is not the DKMS build",
+            "the camera light would not turn on. Update the system, then restart.",
+        ]);
+        assert!(!line.contains("behind"), "{line}");
+        assert!(cameras.as_slice().is_empty(), "{line}");
+        assert!(!state.serves, "{state:?}");
+        assert_eq!(state.reason, Reason::StockDriver);
+        assert_eq!(sensor_of(&state), None);
+        assert!(state.colour.is_none(), "{state:?}");
+        let opened = relay.open_stream(open(1280, 720));
+        assert!(
+            matches!(opened, Err(FakeError::Refused(RefuseReason::UnknownCamera))),
+            "a stream opened on a camera the guard refused"
+        );
+
+        let args = [
+            "--fake-sensor",
+            "ov08x40-direct",
+            "--fake-pitch",
+            "4864",
+            "--data-dir",
+            SHIPPED_DATA,
+        ];
+        let daemon = start("c307-f", &args);
+        let cameras = connect(&daemon).list_cameras().unwrap();
+        let state = served_state(&daemon);
+        assert_eq!(ids_of(cameras.as_slice()), ["ov08x40"]);
+        assert!(state.serves, "{state:?}");
+        assert_eq!(state.reason, Reason::Ok);
+        assert_eq!(sensor_of(&state), Some("ov08x40"));
+    }
+
+    /// The phantom OV08X40 (the graph unread, the driver bound) is not
+    /// listed when the guard would refuse the OV08X40: the files that say
+    /// which drivers it needs are the compiled-in ones, since the data
+    /// folder here does not load.
+    #[test]
+    fn the_phantom_is_not_listed_when_the_guard_refuses_the_ov08x40() {
+        let data = broken_data("c307-d");
+        let sys = sys_tree("c307-d-sys", true);
+        let args = [
+            "--fake-stock-drivers",
+            "--data-dir",
+            arg(&data),
+            "--sys-root",
+            arg(&sys),
+        ];
+        let daemon = start("c307-d", &args);
+        let mut relay = connect(&daemon);
+        let cameras = relay.list_cameras().unwrap();
+        let state = served_state(&daemon);
+        daemon.expect_line(&[
+            "ov08x40: refused, intel_cvs is loaded and intel_cvs is not the DKMS build",
+            "the camera light would not turn on. Update the system, then restart.",
+        ]);
+        assert!(cameras.as_slice().is_empty());
+        assert!(!state.serves, "{state:?}");
+        assert_eq!(state.reason, Reason::StockDriver);
+        assert_eq!(sensor_of(&state), None);
     }
 
     /// A camera that appears is told to every client that may

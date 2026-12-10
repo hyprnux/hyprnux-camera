@@ -3,7 +3,17 @@
 # sensor mode, so only it is listed. The driver name is the loaded module's
 # [measured]. The entity name is a FIXTURE until the media graph is read on
 # the machine: replace it before the first stream.
+#
+# `dkms` names the modules whose DKMS build must be the one loaded when a
+# sensor is served through this bridge. With the kernel's own `intel_cvs`
+# and `ov08x40` the camera light would not turn on. The daemon asks about
+# the bridge's driver and the sensor (those of the list) in two cases: the
+# graph shows the bridge, or the sensor is named here and the bridge's
+# driver is loaded, the graph showing the bridge or not (a driver that
+# names it another way, or fails to register it). A machine that has not
+# loaded the driver is not asked.
 schema: hyprnux-camera-bridge/1
 bridge: {name: intel-cvs, driver: intel_cvs, entity: "Intel CVS"}
+dkms: [intel_cvs, ov08x40]
 allow:
   - {sensor: ov08x40, sizes: [{w: 3856, h: 2176}]}

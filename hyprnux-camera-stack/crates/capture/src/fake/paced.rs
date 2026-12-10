@@ -176,11 +176,15 @@ pub struct PacedConfig {
     /// ([`FakeGraph::from_media_ctl`]), for what the daemon lists on it;
     /// the bench is then left out.
     pub recorded: Option<String>,
+    /// The fake says the drivers behind the CVS bridge are the kernel's own,
+    /// not the DKMS build (the daemon then serves no camera); `false`: it
+    /// says they are DKMS's.
+    pub stock_drivers: bool,
 }
 
 impl PacedConfig {
-    /// `scenario` with today's sensor name, seed 1, udmabuf tried and
-    /// unpadded lines.
+    /// `scenario` with today's sensor name, seed 1, udmabuf tried, unpadded
+    /// lines and DKMS drivers.
     pub fn new(scenario: Scenario) -> PacedConfig {
         PacedConfig {
             scenario,
@@ -190,6 +194,7 @@ impl PacedConfig {
             packed_pitch: None,
             bench: Vec::new(),
             recorded: None,
+            stock_drivers: false,
         }
     }
 }

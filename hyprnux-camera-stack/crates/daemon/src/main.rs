@@ -8,7 +8,7 @@
 //!     [--save-raw DIR [--save-raw-after N] [--save-raw-count K]]
 //!     [--slow-gpu MS[,FIRST_MS]] [--fake-pitch BYTES]
 //!     [--fake-sensor PRESET[,PRESET] | --fake-graph FILE]
-//!     [--sys-root DIR] [--served-file FILE]
+//!     [--sys-root DIR] [--served-file FILE] [--fake-stock-drivers]
 //!                                  (fake:<scenario> in a fake-camera build only)
 //!     [--inject-device-loss FRAME[:submit|completion]]...
 //!                                  (fake:<scenario> in a fault-injection build only)
@@ -16,8 +16,9 @@
 //!
 //! `--fake-pitch` pads the fake camera's packed lines to BYTES per line, as
 //! the IPU6 pads the sensor's 4820 bytes to 4864. `--fake-sensor` puts the
-//! bench's sensors (`unknown`, `mono`, `ov02e10`) straight on the fake
-//! IPU6's CSI2 receivers in place of the OV08X40 behind the CVS.
+//! bench's sensors (`unknown`, `mono`, `ov02e10`, `ov08x40-direct`)
+//! straight on the fake IPU6's CSI2 receivers in place of the OV08X40
+//! behind the CVS.
 //! `--fake-graph` gives the fake a machine's graph as `media-ctl -p`
 //! printed it (FILE is read once, nothing else is opened).
 //!
@@ -26,6 +27,10 @@
 //! the `completion` (the default): the stream must recover from it. It
 //! repeats, in order. A build with the `fault-injection` feature only has it,
 //! and it works with `--pipeline fake:<scenario>` only.
+//!
+//! `--fake-stock-drivers` makes the fake camera answer that the drivers behind
+//! the CVS bridge are the kernel's own, not the DKMS build, as a machine whose
+//! kernel DKMS did not build for would: the daemon must then serve no camera.
 //!
 //! `--sys-root` gives a fake pipeline the tree its bound drivers are looked
 //! up in, in place of `/sys` (without it a fake pipeline has no driver
@@ -53,6 +58,7 @@ macro_rules! note {
 mod camera;
 mod client;
 mod daemon;
+mod modules;
 mod pattern;
 mod pipeline;
 mod stream;
@@ -114,6 +120,10 @@ struct Options {
     /// `--served-file`: where the `served` file is kept.
     #[cfg(feature = "fake-camera")]
     served_file: Option<PathBuf>,
+    /// `--fake-stock-drivers`: the fake answers that the drivers are the
+    /// kernel's own.
+    #[cfg(feature = "fake-camera")]
+    fake_stock_drivers: bool,
 }
 
 /// `--fake-sensor`'s presets, comma-separated.
@@ -146,6 +156,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
     let mut fake_graph = None;
     #[cfg(feature = "fake-camera")]
     let (mut sys_root, mut served_file) = (None, None);
+    #[cfg(feature = "fake-camera")]
+    let mut fake_stock_drivers = false;
     #[cfg(feature = "fault-injection")]
     let mut inject_device_loss = Vec::new();
     while let Some(arg) = args.next() {
@@ -156,6 +168,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
             }
             "--check-exact" => {
                 check_exact = true;
+                continue;
+            }
+            #[cfg(feature = "fake-camera")]
+            "--fake-stock-drivers" => {
+                fake_stock_drivers = true;
                 continue;
             }
             _ => {}
@@ -226,6 +243,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
         ("--fake-graph", fake_graph.is_some()),
         ("--sys-root", sys_root.is_some()),
         ("--served-file", served_file.is_some()),
+        ("--fake-stock-drivers", fake_stock_drivers),
     ] {
         if set && !matches!(pipeline, PipelineChoice::Fake(_)) {
             return Err(Usage(format!(
@@ -269,6 +287,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
         sys_root,
         #[cfg(feature = "fake-camera")]
         served_file,
+        #[cfg(feature = "fake-camera")]
+        fake_stock_drivers,
     })
 }
 
@@ -413,6 +433,7 @@ fn run_fake(options: &Options, scenario: &str, owner: u32, camera: CameraOptions
         packed_pitch: options.fake_pitch,
         bench: options.fake_sensors.clone(),
         recorded: options.fake_graph.clone(),
+        stock_drivers: options.fake_stock_drivers,
         ..PacedConfig::new(scenario)
     })?;
     let listener = listen(&options.socket)?;

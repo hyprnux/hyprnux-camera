@@ -677,8 +677,8 @@ fn every_text_is_in_both_catalogs() {
     page_texts(&page, &mut names);
     assert!(names.len() > 100, "{} texts", names.len());
     let short = short_texts(&page);
-    // 4 reasons, 6 fixed values, 6 options of the status line, 7 results.
-    assert!(short.len() >= 23, "{} short texts", short.len());
+    // 4 reasons, 7 fixed values, 7 options of the status line, 7 results.
+    assert!(short.len() >= 25, "{} short texts", short.len());
     for (language, source) in [("en", LOCALE_EN), ("fr", LOCALE_FR)] {
         let catalog: Json = serde_json::from_str(source).unwrap();
         for name in &names {
@@ -1598,7 +1598,9 @@ fn every_state_value_a_condition_names_is_one_the_provider_gives() {
 /// Each reason the daemon writes (and the two the provider adds) has its
 /// notice, or none on purpose: `ok` and `unknown` show nothing; the four a
 /// camera is not handled for show « not handled » and « settings
-/// unavailable »; no daemon and a busy graph show one line each. A word with
+/// unavailable »; a camera blocked by the driver guard shows « camera
+/// blocked » and the advice to update; no daemon and a busy graph show one
+/// line each. A word with
 /// no label would show raw, so the status line has an option for each word
 /// it shows.
 #[test]
@@ -1612,10 +1614,11 @@ fn every_reason_of_the_daemon_has_its_notice_or_none() {
         .collect();
     assert_eq!(
         status.len(),
-        2,
-        "the status line and « settings unavailable »"
+        3,
+        "the status line, « settings unavailable » and the advice to update"
     );
     let unavailable = notice(&page, "$camera.status.unavailable");
+    let advice = notice(&page, "$camera.status.adviceUpdate");
     let mut words: Vec<&str> = Reason::ALL.iter().map(|reason| reason.word()).collect();
     words.extend(["no-daemon", "unknown"]);
     let set = provider::STATE_VALUES[0].1;
@@ -1650,6 +1653,12 @@ fn every_reason_of_the_daemon_has_its_notice_or_none() {
             not_handled,
             "{word}"
         );
+        // The advice to update shows for the blocked camera and no other.
+        assert_eq!(
+            state_holds(&advice["condition"], &values),
+            word == "stock-driver",
+            "{word}"
+        );
     }
     // The labels: « not handled » for the four, one each for the other two.
     let label_of = |word: &str| -> String {
@@ -1670,6 +1679,19 @@ fn every_reason_of_the_daemon_has_its_notice_or_none() {
     }
     assert_eq!(label_of("no-daemon"), "$camera.status.noDaemon");
     assert_eq!(label_of("busy"), "$camera.status.busy");
+    assert_eq!(label_of("stock-driver"), "$camera.status.stockDriver");
+    // The two texts are in both catalogs, short and without a no-break space.
+    for (language, catalog) in catalogs() {
+        for key in ["$camera.status.stockDriver", "$camera.status.adviceUpdate"] {
+            let shown = text(&catalog, key).unwrap_or_else(|| panic!("{language}: no {key}"));
+            assert!(
+                shown.split_whitespace().count() <= SHORT_WORDS,
+                "{language} {key}"
+            );
+            assert!(shown.chars().count() <= SHORT_CHARS, "{language} {key}");
+            assert!(!shown.contains(['\u{a0}', '\u{202f}']), "{language} {key}");
+        }
+    }
 }
 
 /// The other notices show where they apply and nowhere else: the sensor's own
@@ -1783,7 +1805,8 @@ fn the_notices_show_only_where_they_apply() {
     let controls = preview["controls"].as_array().unwrap();
     assert_eq!(controls[0]["key"], "state-reason");
     assert_eq!(controls[1]["value"], "$camera.status.unavailable");
-    assert_eq!(controls[2]["type"], "action");
+    assert_eq!(controls[2]["value"], "$camera.status.adviceUpdate");
+    assert_eq!(controls[3]["type"], "action");
 }
 
 /// « Free colors »: a section of its own right after « Color tuning », with

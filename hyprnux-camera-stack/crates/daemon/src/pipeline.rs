@@ -15,6 +15,8 @@ use hyprnux_camera_stack_sensor::measured::{self, MeasuredSensor};
 use hyprnux_camera_stack_sensor::platform::PlatformDescription;
 use hyprnux_camera_stack_sensor::Catalog;
 
+use crate::modules::{DriverRefusal, ModuleRoots};
+
 /// What `--pipeline` names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PipelineChoice {
@@ -308,6 +310,16 @@ pub trait CameraKernel: Kernel {
     /// The platform description of the receiver behind `info`.
     fn platform(&self, catalog: &Catalog, info: &MediaInfo) -> Result<PlatformDescription, String>;
 
+    /// Whether each of `modules` (kernel modules) is the DKMS build, not the
+    /// kernel's own: the first that is not is the refusal. No default: a
+    /// kernel says what it loaded, or it is not a camera pipeline.
+    fn check_dkms(&self, modules: &[&str]) -> Result<(), DriverRefusal>;
+
+    /// Whether `module` is loaded on this machine, graph or no graph; a
+    /// kernel that cannot say refuses. No default, as for
+    /// [`Self::check_dkms`].
+    fn module_loaded(&self, module: &str) -> Result<bool, DriverRefusal>;
+
     /// The simulator's frame in capture buffer `slot` and the controls it
     /// really had (the paced fake's truth; `None` on a real camera).
     fn truth_of(&self, _slot: usize) -> Option<(u64, ControlState)> {
@@ -405,6 +417,15 @@ impl CameraKernel for Uapi {
             .cloned()
             .ok_or_else(|| format!("no platform file for PCI {vendor:04x}:{device:04x}"))
     }
+
+    /// The machine's own `/sys/module`, kernel release and modules folder.
+    fn check_dkms(&self, modules: &[&str]) -> Result<(), DriverRefusal> {
+        ModuleRoots::system().check_dkms(modules)
+    }
+
+    fn module_loaded(&self, module: &str) -> Result<bool, DriverRefusal> {
+        ModuleRoots::system().is_loaded(module)
+    }
 }
 
 #[cfg(feature = "fake-camera")]
@@ -419,6 +440,7 @@ mod fake {
     use hyprnux_camera_stack_sensor::Catalog;
 
     use super::{CameraKernel, KernelCounts};
+    use crate::modules::DriverRefusal;
 
     /// The paced fake answers on one media node, an IPU6 at PCI 8086:7d19.
     impl CameraKernel for Paced {
@@ -457,6 +479,25 @@ mod fake {
                 .platform_for_pci(0x8086, 0x7d19)
                 .cloned()
                 .ok_or_else(|| "no platform file for PCI 8086:7d19".to_owned())
+        }
+
+        /// The DKMS build, unless the fake was asked for the kernel's own
+        /// drivers (`--fake-stock-drivers`).
+        fn check_dkms(&self, modules: &[&str]) -> Result<(), DriverRefusal> {
+            match modules.first() {
+                Some(module) if self.config().stock_drivers => Err(DriverRefusal::new(
+                    module,
+                    "the fake camera was asked for the kernel's own drivers",
+                )),
+                _ => Ok(()),
+            }
+        }
+
+        /// Every module is loaded: with the DKMS build nothing changes,
+        /// and with `--fake-stock-drivers` a sensor the graph shows with
+        /// no bridge is refused too.
+        fn module_loaded(&self, _module: &str) -> Result<bool, DriverRefusal> {
+            Ok(true)
         }
 
         fn truth_of(&self, slot: usize) -> Option<(u64, ControlState)> {

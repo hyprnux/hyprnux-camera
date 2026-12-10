@@ -6,7 +6,8 @@
 //!
 //! [`FakeGraph::ipu6_bench`] builds the IPU6 receivers and capture nodes,
 //! the infrared hm1092 (gazed's, never opened) and the bench's sensors,
-//! without the CVS and the OV08X40. [`BenchSensor::preset`] names the
+//! without the CVS and the OV08X40 (but for the `ov08x40-direct` sensor,
+//! the OV08X40 with no CVS). [`BenchSensor::preset`] names the
 //! sensors the daemon's `--fake-sensor` flag takes.
 
 use hyprnux_camera_stack_sensor::description::{BusCode, Cfa};
@@ -73,13 +74,14 @@ pub struct BenchSensor {
 
 impl BenchSensor {
     /// The sensors the daemon's `--fake-sensor` takes, by name.
-    pub const PRESETS: [&'static str; 6] = [
+    pub const PRESETS: [&'static str; 7] = [
         "unknown",
         "mono",
         "ov02e10",
         "unknown8",
         "bare",
         "ov02e10-busy",
+        "ov08x40-direct",
     ];
 
     /// `name`'s sensor:
@@ -100,7 +102,14 @@ impl BenchSensor {
     ///   orientation front, on CSI2 5;
     /// - `ov02e10-busy`: the `ov02e10` whose driver answers EBUSY to every
     ///   query of EXPOSURE and EIO to every query of ANALOGUE_GAIN, and
-    ///   takes their writes (N2: passing errors, not absent controls).
+    ///   takes their writes (N2: passing errors, not absent controls);
+    /// - `ov08x40-direct`: the OV08X40 (`ov08x40 22-0036`, its shipped file
+    ///   names it) with no bridge between it and CSI2 4, as when the kernel
+    ///   registers the CVS under another name or not at all: SGRBG10 at
+    ///   3856x2176 only, crop (2, 0, 3852, 2176), HTS 672 at 48 MHz (14 us a
+    ///   line), 2500 to 32767 lines, exposure margin 4, analogue 128..1984,
+    ///   digital 1024..4095 default 2560, orientation front. The link is
+    ///   enabled and immutable, as every bench sensor's.
     pub fn preset(name: &str) -> Option<BenchSensor> {
         if name == "ov02e10-busy" {
             return Self::preset("ov02e10").map(|sensor| BenchSensor {
@@ -216,6 +225,27 @@ impl BenchSensor {
                 rotation: Some(0),
                 flips: (false, false),
                 missing: vec![CID_EXPOSURE, CID_VBLANK],
+                busy: Vec::new(),
+            }),
+            "ov08x40-direct" => Some(BenchSensor {
+                entity: "ov08x40 22-0036".into(),
+                csi2: 4,
+                through: None,
+                codes: vec![BusCode::Sgrbg10],
+                order_follows_flips: false,
+                sizes: vec![(3856, 2176)],
+                crop: Some((2, 0, 3852, 2176)),
+                // Lines of 14 us (HTS 672 at 48 MHz), 2500 a frame: 35 ms.
+                pixel_rate: 48_000_000,
+                line_length: 672,
+                frame_length: (2500, 2500, 32767),
+                exposure: (4, 4),
+                analogue: (128, 1984, 1, 128),
+                digital: Some((1024, 4095, 1, 2560)),
+                orientation: Some(FRONT),
+                rotation: Some(0),
+                flips: (false, false),
+                missing: Vec::new(),
                 busy: Vec::new(),
             }),
             _ => None,

@@ -33,6 +33,8 @@
       "noDaemon": "Le service caméra n’est pas lancé.",
       "unavailable": "Réglages indisponibles pour cette caméra.",
       "busy": "Une autre appli utilise déjà la caméra.",
+      "stockDriver": "Caméra bloquée : son voyant ne s’allumerait pas.",
+      "adviceUpdate": "Mettez le système à jour, puis redémarrez.",
       "sensorDefaults": "Valeurs de départ propres à ce capteur.",
       "colourFree": "Couleurs non calibrées, réglez à l’œil."
     },

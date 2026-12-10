@@ -21,8 +21,11 @@
 //!   `no-camera` (no colour sensor in the graph), `unread` (the graph or the
 //!   files that walk it could not be read), `link-off` (the sensor's data
 //!   link is off), `unknown-part` (a part of the graph the stack has no file
-//!   for) or `busy` (another process holds the graph). `serves` and `reason`
-//!   are independent: a camera can be listed while the graph is unread;
+//!   for), `busy` (another process holds the graph) or `stock-driver` (the
+//!   sensor sits behind a bridge whose drivers must be the DKMS build and
+//!   the modules loaded are the kernel's own: nothing is served, since the
+//!   camera light would not turn on). `serves` and `reason` are independent:
+//!   a camera can be listed while the graph is unread;
 //! - `sensor`: the sensor read in the graph. Absent when nothing is served,
 //!   and for a camera listed without the graph having been read;
 //! - `colour`: `file` when a calibration file exists for the camera listed,
@@ -122,17 +125,22 @@ pub enum Reason {
     UnknownPart,
     /// Another process holds the graph's lock.
     Busy,
+    /// The sensor sits behind a bridge whose drivers must be the DKMS
+    /// build, and the modules loaded are the kernel's own (or cannot be
+    /// told): the camera light would stay off, so nothing is served.
+    StockDriver,
 }
 
 impl Reason {
     /// Every reason.
-    pub const ALL: [Reason; 6] = [
+    pub const ALL: [Reason; 7] = [
         Reason::Ok,
         Reason::NoCamera,
         Reason::Unread,
         Reason::LinkOff,
         Reason::UnknownPart,
         Reason::Busy,
+        Reason::StockDriver,
     ];
 
     /// The word the file spells it with.
@@ -144,6 +152,7 @@ impl Reason {
             Reason::LinkOff => "link-off",
             Reason::UnknownPart => "unknown-part",
             Reason::Busy => "busy",
+            Reason::StockDriver => "stock-driver",
         }
     }
 

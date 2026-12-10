@@ -116,6 +116,11 @@ impl Catalog {
         self.bridges.iter().find(|b| b.name().as_str() == name)
     }
 
+    /// Every bridge file loaded.
+    pub fn bridges(&self) -> &[BridgeDescription] {
+        &self.bridges
+    }
+
     /// The bridge whose media-graph entity is named `entity`.
     pub fn bridge_for_entity(&self, entity: &str) -> Option<&BridgeDescription> {
         self.bridges.iter().find(|b| b.entity().as_str() == entity)
