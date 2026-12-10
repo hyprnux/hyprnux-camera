@@ -1470,7 +1470,9 @@ where
         // configured: the graph is walked again under the lock (nothing is
         // opened or set but a driver-described sensor's own query), and a
         // sensor behind a bridge whose drivers are not the DKMS build starts
-        // nothing. The next ask reads the camera again.
+        // nothing. The camera is no longer served and the `served` file says
+        // why at once, as after a refused survey; the next ask reads the
+        // camera again.
         {
             let mut topology = Topology::default();
             let mut trace = Trace::new();
@@ -1496,8 +1498,10 @@ where
                 bridge,
             );
             if let Err(why) = checked {
+                let text = why.text.clone();
+                self.blocked(why);
                 self.discovered = false;
-                return Err(start_refused(RefuseReason::UnknownCamera, why.text));
+                return Err(start_refused(RefuseReason::UnknownCamera, text));
             }
         }
         let mut topology = Topology::default();

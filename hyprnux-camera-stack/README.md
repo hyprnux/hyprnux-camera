@@ -221,13 +221,17 @@ both:
 A module passes when `/sys/module/<module>/taint` can be read and holds `O`
 (out-of-tree), **and** `/usr/lib/modules/<release>/updates/dkms/` holds
 `<module>.ko`, `.ko.zst`, `.ko.xz` or `.ko.gz` for the running kernel
-(`/proc/sys/kernel/osrelease`). A module that is not loaded, has no taint, or
-has no DKMS file for this kernel is refused, and so is any read that fails,
-including the read of whether the driver is loaded: the guard asks for proof
-and treats doubt as a refusal. The check runs when the graph is read, again
-just before a stream starts, and before the OV08X40 is listed without a read
-of the graph (the phantom camera, only on a machine whose `intel_cvs` is
-loaded). Nothing, no option, setting or variable, turns it off.
+(`/proc/sys/kernel/osrelease`). If `/usr/lib/modules/<release>` is gone (a
+system update replaced the kernel and removed the tree of the one still
+running, so the loaded modules are the ones from before the update), the `O`
+taint alone is enough: a kernel's own module never holds it. A module that is
+not loaded, has no taint, or has no DKMS file for this kernel is refused, and
+so is any read that fails, including the read of whether the driver is
+loaded: the guard asks for proof and treats doubt as a refusal. The check
+runs when the graph is read, again just before a stream starts, and before
+the OV08X40 is listed without a read of the graph (the phantom camera, only
+on a machine whose `intel_cvs` is loaded). Nothing, no option, setting or
+variable, turns it off.
 
 What you see: no camera is listed, `served` says `reason=stock-driver`, the
 journal says which module is not the DKMS build and that the camera light

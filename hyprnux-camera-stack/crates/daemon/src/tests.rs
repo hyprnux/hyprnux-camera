@@ -951,3 +951,50 @@ fn a_build_without_the_fake_has_no_stock_drivers_switch() {
         }
     }
 }
+
+/// `--fake-stock-drivers-when FILE` makes the fake answer with the kernel's
+/// own drivers once FILE exists; without it the switch is not set.
+#[cfg(feature = "fake-camera")]
+#[test]
+fn the_stock_drivers_when_switch_is_off_unless_given_to_a_fake_pipeline() {
+    let options = crate::parse(served_args("fake:steady", &[])).unwrap();
+    assert_eq!(options.fake_stock_drivers_when, None);
+    let given = served_args(
+        "fake:steady",
+        &["--fake-stock-drivers-when", "/run/tree/stock"],
+    );
+    let options = crate::parse(given).unwrap();
+    assert_eq!(
+        options.fake_stock_drivers_when.as_deref(),
+        Some(Path::new("/run/tree/stock"))
+    );
+    assert!(!options.fake_stock_drivers);
+    for pipeline in ["ipu6", "virtual"] {
+        let given = served_args(pipeline, &["--fake-stock-drivers-when", "/run/tree/stock"]);
+        match crate::parse(given) {
+            Err(crate::Usage(line)) => {
+                assert!(line.contains("--fake-stock-drivers-when"), "{line}");
+                assert!(line.contains("fake:<scenario> only"), "{line}");
+            }
+            Ok(_) => panic!("--fake-stock-drivers-when accepted with {pipeline}"),
+        }
+    }
+    // A switch that takes a file does not take none.
+    assert!(crate::parse(served_args("fake:steady", &["--fake-stock-drivers-when"])).is_err());
+}
+
+/// A build without `fake-camera` (the package's) has no such switch either.
+#[cfg(not(feature = "fake-camera"))]
+#[test]
+fn a_build_without_the_fake_has_no_stock_drivers_when_switch() {
+    for pipeline in ["ipu6", "virtual"] {
+        assert!(
+            crate::parse(served_args(
+                pipeline,
+                &["--fake-stock-drivers-when", "/run/stock"]
+            ))
+            .is_err(),
+            "--fake-stock-drivers-when accepted with {pipeline}"
+        );
+    }
+}

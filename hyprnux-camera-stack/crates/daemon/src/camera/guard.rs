@@ -91,8 +91,9 @@ fn refused_unknown(sensor: &str, bridge: &BridgeDescription, refusal: &DriverRef
     )
 }
 
-/// One bridge file held to `sensor`: when the path `crossed` it, or when it
-/// is present (the sensor is named in its `dkms` and its driver is loaded),
+/// One bridge file held to `sensor`: when the path `crossed` the entity the
+/// file names, or when the bridge is present (the sensor is named in the
+/// file's `dkms` and the bridge's driver is loaded),
 /// the modules it asks for are all DKMS builds according to `check`.
 fn check_bridge(
     check: &impl Fn(&[&str]) -> Result<(), DriverRefusal>,
@@ -392,8 +393,9 @@ mod tests {
     }
 
     /// The sensor `dkms` names, the graph showing no bridge (straight on the
-    /// receiver, or behind an entity no file names: the path has no file
-    /// either way), the bridge's driver loaded: both modules are asked.
+    /// receiver, or behind an entity no file names: the path crosses no
+    /// entity a file names either way), the bridge's driver loaded: both
+    /// modules are asked.
     #[test]
     fn a_dkms_sensor_with_no_bridge_in_the_path_and_the_driver_loaded_needs_both_modules() {
         let shipped = catalog_of(BRIDGE);

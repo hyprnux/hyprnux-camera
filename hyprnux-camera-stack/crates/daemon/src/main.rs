@@ -8,7 +8,8 @@
 //!     [--save-raw DIR [--save-raw-after N] [--save-raw-count K]]
 //!     [--slow-gpu MS[,FIRST_MS]] [--fake-pitch BYTES]
 //!     [--fake-sensor PRESET[,PRESET] | --fake-graph FILE]
-//!     [--sys-root DIR] [--served-file FILE] [--fake-stock-drivers]
+//!     [--sys-root DIR] [--served-file FILE]
+//!     [--fake-stock-drivers | --fake-stock-drivers-when FILE]
 //!                                  (fake:<scenario> in a fake-camera build only)
 //!     [--inject-device-loss FRAME[:submit|completion]]...
 //!                                  (fake:<scenario> in a fault-injection build only)
@@ -31,6 +32,9 @@
 //! `--fake-stock-drivers` makes the fake camera answer that the drivers behind
 //! the CVS bridge are the kernel's own, not the DKMS build, as a machine whose
 //! kernel DKMS did not build for would: the daemon must then serve no camera.
+//! `--fake-stock-drivers-when FILE` makes it answer so only once FILE exists
+//! (looked up at each question), and with the DKMS build until then: the
+//! drivers change while the daemon runs. Giving both is giving the first.
 //!
 //! `--sys-root` gives a fake pipeline the tree its bound drivers are looked
 //! up in, in place of `/sys` (without it a fake pipeline has no driver
@@ -124,6 +128,9 @@ struct Options {
     /// kernel's own.
     #[cfg(feature = "fake-camera")]
     fake_stock_drivers: bool,
+    /// `--fake-stock-drivers-when`: the fake answers so once this file exists.
+    #[cfg(feature = "fake-camera")]
+    fake_stock_drivers_when: Option<PathBuf>,
 }
 
 /// `--fake-sensor`'s presets, comma-separated.
@@ -158,6 +165,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
     let (mut sys_root, mut served_file) = (None, None);
     #[cfg(feature = "fake-camera")]
     let mut fake_stock_drivers = false;
+    #[cfg(feature = "fake-camera")]
+    let mut fake_stock_drivers_when = None;
     #[cfg(feature = "fault-injection")]
     let mut inject_device_loss = Vec::new();
     while let Some(arg) = args.next() {
@@ -231,6 +240,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
             "--sys-root" => sys_root = Some(PathBuf::from(value)),
             #[cfg(feature = "fake-camera")]
             "--served-file" => served_file = Some(PathBuf::from(value)),
+            #[cfg(feature = "fake-camera")]
+            "--fake-stock-drivers-when" => fake_stock_drivers_when = Some(PathBuf::from(value)),
             _ => return Err(Usage(format!("unknown argument {arg:?}"))),
         }
     }
@@ -244,6 +255,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
         ("--sys-root", sys_root.is_some()),
         ("--served-file", served_file.is_some()),
         ("--fake-stock-drivers", fake_stock_drivers),
+        (
+            "--fake-stock-drivers-when",
+            fake_stock_drivers_when.is_some(),
+        ),
     ] {
         if set && !matches!(pipeline, PipelineChoice::Fake(_)) {
             return Err(Usage(format!(
@@ -289,6 +304,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Usage> {
         served_file,
         #[cfg(feature = "fake-camera")]
         fake_stock_drivers,
+        #[cfg(feature = "fake-camera")]
+        fake_stock_drivers_when,
     })
 }
 
@@ -434,6 +451,7 @@ fn run_fake(options: &Options, scenario: &str, owner: u32, camera: CameraOptions
         bench: options.fake_sensors.clone(),
         recorded: options.fake_graph.clone(),
         stock_drivers: options.fake_stock_drivers,
+        stock_drivers_when: options.fake_stock_drivers_when.clone(),
         ..PacedConfig::new(scenario)
     })?;
     let listener = listen(&options.socket)?;

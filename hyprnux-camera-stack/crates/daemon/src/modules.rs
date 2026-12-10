@@ -13,7 +13,14 @@
 //!   built outside the kernel's tree: the kernel's own modules are not;
 //! - `<modules>/<release>/updates/dkms/` holds `<module>.ko`, `.ko.zst`,
 //!   `.ko.xz` or `.ko.gz`, `<release>` being the running kernel's release:
-//!   DKMS installed its build for this kernel, not for another one.
+//!   DKMS installed its build for this kernel, not for another one. When
+//!   `<modules>/<release>` itself is absent (a system update replaced the
+//!   kernel and removed the tree of the one still running, so the modules in
+//!   memory are the ones loaded before the update), the `O` taint alone
+//!   decides: a kernel's own module never holds it, and loading a module
+//!   from outside the tree takes the modules' root. A `<modules>` that is not
+//!   a folder, a `<modules>/<release>` that is not a folder and any other
+//!   error reading them are refusals.
 //!
 //! The pair is not a proof of which file was loaded (a module built outside
 //! the tree by another means also holds `O`), but a kernel's own module never
@@ -155,7 +162,22 @@ impl ModuleRoots {
             ));
         }
         let release = self.release()?;
-        let folder = self.kernel_modules.join(&release).join(DKMS_FOLDER);
+        match std::fs::metadata(&self.kernel_modules) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(format!("{} is not a folder", self.kernel_modules.display())),
+            Err(error) => return Err(format!("{}: {error}", self.kernel_modules.display())),
+        }
+        let tree = self.kernel_modules.join(&release);
+        match std::fs::metadata(&tree) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(format!("{} is not a folder", tree.display())),
+            // The system update that replaced the kernel removed the tree of
+            // the one still running: the modules in memory are the ones DKMS
+            // built, and the O taint above is what says so.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("{}: {error}", tree.display())),
+        }
+        let folder = tree.join(DKMS_FOLDER);
         let entries = match std::fs::read_dir(&folder) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -381,6 +403,8 @@ mod tests {
             load(&root, module, "OE\n");
             install(&root, "7.3.5-arch1-1", &format!("{module}.ko.zst"));
         }
+        // The running kernel's tree is there, without a DKMS folder.
+        std::fs::create_dir_all(root.join("lib/modules").join(RELEASE)).unwrap();
         let text = why(roots.check_dkms(&["intel_cvs", "ov08x40"]));
         assert!(
             text.contains("no DKMS build for kernel 7.3.6-arch1-2"),
@@ -391,6 +415,60 @@ mod tests {
         let text = why(roots.check_dkms(&["intel_cvs"]));
         assert!(text.contains("intel_cvs.ko is not in"), "{text}");
         assert_eq!(roots.check_dkms(&["ov08x40"]), Ok(()));
+    }
+
+    #[test]
+    fn a_running_kernel_whose_tree_is_gone_is_taken_on_its_taint() {
+        // A system update replaced the kernel and removed the tree of the
+        // one still running: the modules in memory are the DKMS ones.
+        let (root, roots) = empty("modules-tree-gone");
+        for module in ["intel_cvs", "ov08x40"] {
+            load(&root, module, "OE\n");
+        }
+        // The modules' root is there, with another kernel's tree only.
+        install(&root, "7.3.7-arch1-1", "intel_cvs.ko.zst");
+        assert_eq!(roots.check_dkms(&["intel_cvs", "ov08x40"]), Ok(()));
+        // Nothing under the modules' root at all, but the root itself.
+        let (root, roots) = empty("modules-tree-gone-empty");
+        load(&root, "intel_cvs", "O\n");
+        std::fs::create_dir_all(root.join("lib/modules")).unwrap();
+        assert_eq!(roots.check_dkms(&["intel_cvs"]), Ok(()));
+    }
+
+    #[test]
+    fn a_kernels_own_module_is_refused_whether_its_tree_is_there_or_not() {
+        let (root, roots) = empty("modules-tree-gone-stock");
+        load(&root, "intel_cvs", "\n");
+        load(&root, "ov08x40", "E\n");
+        std::fs::create_dir_all(root.join("lib/modules")).unwrap();
+        for module in ["intel_cvs", "ov08x40"] {
+            let text = why(roots.check_dkms(&[module]));
+            assert!(text.contains("without O"), "{module}: {text}");
+        }
+        // The tree of the running kernel is there, with the file in it.
+        install(&root, RELEASE, "intel_cvs.ko.zst");
+        let text = why(roots.check_dkms(&["intel_cvs"]));
+        assert!(text.contains("without O"), "{text}");
+    }
+
+    #[test]
+    fn a_tree_that_is_a_file_or_a_root_that_is_absent_is_refused() {
+        let (root, roots) = empty("modules-tree-junk");
+        load(&root, "intel_cvs", "OE\n");
+        // No modules' root at all.
+        let text = why(roots.check_dkms(&["intel_cvs"]));
+        assert!(text.contains("lib/modules"), "{text}");
+        // The modules' root is a file.
+        write(&root.join("lib/modules"), "x");
+        let text = why(roots.check_dkms(&["intel_cvs"]));
+        assert!(text.contains("lib/modules is not a folder"), "{text}");
+        // The running kernel's tree is a file.
+        let (root, roots) = empty("modules-tree-file");
+        load(&root, "intel_cvs", "OE\n");
+        write(&root.join("lib/modules").join(RELEASE), "x");
+        let text = why(roots.check_dkms(&["intel_cvs"]));
+        assert!(text.contains("is not a folder"), "{text}");
+        assert!(text.contains(RELEASE), "{text}");
     }
 
     #[test]

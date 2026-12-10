@@ -4109,6 +4109,65 @@ mod fake {
         assert_eq!(state.reason, Reason::Ok);
     }
 
+    /// The drivers change after the camera was listed: the fake says DKMS
+    /// until a file exists (`--fake-stock-drivers-when`), the camera is
+    /// listed, the file is created, and the guard that stands at the start
+    /// of the stream refuses it. The `served` file then says `stock-driver`
+    /// at once, the journal says why, and the next list gives no camera.
+    /// The start goes as far as the GPU before the guard asks again, so the
+    /// test takes the GPU's turn.
+    #[test]
+    fn the_kernel_s_own_drivers_found_at_the_start_refuse_the_stream_and_say_stock_driver() {
+        let Some(_gpu) = intel_only() else {
+            return;
+        };
+        let device = udmabuf_device();
+        let when = super::run_dir().join("c307-g.stock");
+        let _ = std::fs::remove_file(&when);
+        let args = [
+            "--fake-stock-drivers-when",
+            arg(&when),
+            "--data-dir",
+            SHIPPED_DATA,
+        ];
+        let daemon = start("c307-g", &args);
+        let mut relay = connect(&daemon);
+        let cameras = relay.list_cameras().unwrap();
+        let listed = served_state(&daemon);
+        assert_eq!(ids_of(cameras.as_slice()), ["ov08x40"]);
+        assert!(listed.serves, "{listed:?}");
+        assert_eq!(listed.reason, Reason::Ok);
+
+        // The kernel's own drivers are loaded from now on.
+        std::fs::write(&when, "").unwrap();
+        let opened = relay.open_stream(open(1280, 720)).unwrap();
+        let _ring = Ring::load(&mut relay, opened, &device);
+        let started = relay.start();
+        assert!(
+            matches!(
+                started,
+                Err(FakeError::Refused(RefuseReason::UnknownCamera))
+            ),
+            "a stream started on drivers the guard refuses: {started:?}"
+        );
+        let line = daemon.expect_line(&[
+            "ov08x40 behind Intel CVS: refused, intel_cvs is not the DKMS build",
+            "the camera light would not turn on. Update the system, then restart.",
+        ]);
+        // The file says it before anyone asks for the list again.
+        let state = served_state(&daemon);
+        assert!(!state.serves, "{line}: {state:?}");
+        assert_eq!(state.reason, Reason::StockDriver);
+        assert_eq!(sensor_of(&state), None);
+        assert!(state.render().contains("reason=stock-driver\n"));
+        relay.close().unwrap();
+
+        // Asked again, the camera is read again: none is listed.
+        assert!(relay.list_cameras().unwrap().as_slice().is_empty());
+        assert_eq!(served_state(&daemon).reason, Reason::StockDriver);
+        let _ = std::fs::remove_file(&when);
+    }
+
     /// A sensor straight on a CSI2 receiver has no bridge: the switch asks
     /// nothing of it and it is listed.
     #[test]

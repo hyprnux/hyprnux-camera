@@ -47,6 +47,7 @@
 //! `lamp` (reflectance 4). `gone` and `gpu-loss` are not built yet.
 
 use std::os::fd::BorrowedFd;
+use std::path::PathBuf;
 
 use hyprnux_camera_stack_sensor::description::Cfa;
 use hyprnux_camera_stack_sensor::ledger::ControlState;
@@ -180,6 +181,11 @@ pub struct PacedConfig {
     /// not the DKMS build (the daemon then serves no camera); `false`: it
     /// says they are DKMS's.
     pub stock_drivers: bool,
+    /// The fake says the drivers are the kernel's own once this file exists
+    /// (looked up at each question) and DKMS's until then, so that the
+    /// drivers change while the daemon runs; `None`: never. `stock_drivers`
+    /// set says it whatever the file.
+    pub stock_drivers_when: Option<PathBuf>,
 }
 
 impl PacedConfig {
@@ -195,6 +201,7 @@ impl PacedConfig {
             bench: Vec::new(),
             recorded: None,
             stock_drivers: false,
+            stock_drivers_when: None,
         }
     }
 }

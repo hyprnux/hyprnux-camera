@@ -482,10 +482,17 @@ mod fake {
         }
 
         /// The DKMS build, unless the fake was asked for the kernel's own
-        /// drivers (`--fake-stock-drivers`).
+        /// drivers (`--fake-stock-drivers`, or `--fake-stock-drivers-when`
+        /// and its file exists now).
         fn check_dkms(&self, modules: &[&str]) -> Result<(), DriverRefusal> {
+            let config = self.config();
+            let stock = config.stock_drivers
+                || config
+                    .stock_drivers_when
+                    .as_ref()
+                    .is_some_and(|file| file.exists());
             match modules.first() {
-                Some(module) if self.config().stock_drivers => Err(DriverRefusal::new(
+                Some(module) if stock => Err(DriverRefusal::new(
                     module,
                     "the fake camera was asked for the kernel's own drivers",
                 )),
