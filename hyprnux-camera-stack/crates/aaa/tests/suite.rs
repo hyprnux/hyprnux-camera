@@ -496,7 +496,7 @@ fn ae_stress() -> Line {
     Line {
         scenario: "AE stress: ×2, ×4 and ×16 light steps both ways every 60 frames, 3000 frames"
             .into(),
-        pass: "0 flash frames (the definition in §4)",
+        pass: "0 flash frames (a frame whose output level departs from its neighbours' mean by more than 0.04 EV while they agree within 0.015 EV)",
         measured: parts.join("; "),
         verdict: Some(ok),
     }

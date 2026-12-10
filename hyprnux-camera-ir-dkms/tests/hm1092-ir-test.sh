@@ -14,7 +14,7 @@ out=${1:?usage: hm1092-ir-test.sh <output folder>}
 mkdir -p -- "$out"
 
 {
-    printf '/* Copied from %s by hm1092-ir-test.sh. */\n' "${src##*/packages/}"
+    printf '/* Copied from %s by hm1092-ir-test.sh. */\n' "${src#"$here"/../}"
     grep -E '^#define HM1092_(IR_|CID_IR_)' "$src"
     awk '
         /^static [^(]*[ *]hm1092_ir_[a-z_]+\(/ { copy = 1 }

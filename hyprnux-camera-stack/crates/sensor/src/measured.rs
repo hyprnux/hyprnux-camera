@@ -252,11 +252,10 @@ const HEADER: &str = "\
 # Limit: WirePlumber's libcamera monitor is not turned off any more. It
 # loads whenever pipewire-libcamera is installed, and libcamera lists the
 # cameras before this rule applies (device.disabled acts after
-# enumeration, docs/design/camera-rust-stack.md in the source). What that
-# listing does to a running stream of the stack is not measured. Nor is the
-# name each sensor's libcamera device carries in these two properties on a
-# running WirePlumber: a wrong name disables nothing, and the sensor then
-# has two nodes.
+# enumeration). What that listing does to a running stream of the stack is
+# not measured. Nor is the name each sensor's libcamera device carries in
+# these two properties on a running WirePlumber: a wrong name disables
+# nothing, and the sensor then has two nodes.
 #
 # To undo: a file with the same name in /etc/wireplumber/wireplumber.conf.d/
 # (every user) or ~/.config/wireplumber/wireplumber.conf.d/ (one user)

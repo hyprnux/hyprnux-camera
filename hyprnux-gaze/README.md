@@ -145,7 +145,7 @@ the installed system.
 
 ## Tests
 
-`tests/run-tests.sh [--out DIR]` runs everything in a throwaway Arch container:
+The package's build test runs with its recipe, in a throwaway Arch container:
 
 1. It builds the package as a non-root user. `check()` runs Gaze's tests,
    except those that need the system bus or a TPM.

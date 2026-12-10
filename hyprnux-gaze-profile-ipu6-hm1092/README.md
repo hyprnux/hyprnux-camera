@@ -80,11 +80,11 @@ Camera team measurements on the laptop, 2026-11-16:
 
 ## Proof
 
-- `tests/run-tests.sh` builds hyprnux-gaze and this package against this
-  machine's packages and installs both with one `pacman -U`. It checks the
-  drop-in (root's, 0644), runs `systemctl enable --now gazed.service` in a
-  systemd container without a camera, and reads the seven values back with
-  `gaze config get`.
+- The package's build test runs with its recipe: it builds hyprnux-gaze and
+  this package against this machine's packages and installs both with one
+  `pacman -U`. It checks the drop-in (root's, 0644), runs
+  `systemctl enable --now gazed.service` in a systemd container without a
+  camera, and reads the seven values back with `gaze config get`.
 - hyprnux-gaze's own tests check the merge: lexical order, key by key, and
   skipping files that root does not own, that group or others can write, or
   that fail to parse. A save does not copy drop-in values into

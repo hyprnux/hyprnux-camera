@@ -627,41 +627,15 @@ const SHIPPED_SENSORS: [&str; 6] = [
     "hi556", "ov01a10", "ov02c10", "ov02e10", "ov08x40", "ov2740",
 ];
 
-/// The package's PKGBUILD: the one in the package's own folder, else the one
-/// in the recipes repository beside it. When neither is there, says so on
-/// stderr and gives `None`, and the checks that read it are skipped.
-fn recipe() -> Option<String> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for path in [
-        root.join("PKGBUILD"),
-        root.join("../../hyprnux-packages/hyprnux-camera-stack/PKGBUILD"),
-    ] {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            return Some(text);
-        }
-    }
-    eprintln!("skipped: hyprnux-camera-stack/PKGBUILD is not in this repository");
-    None
-}
-
-/// Every file of `data/sensor-defaults/` is installed by the PKGBUILD (its
-/// `_data` names each one, and names no file that is not there), is a
-/// sensor's defaults for a sensor shipped with a description (or the
-/// generic `unmeasured.toml`, which sets `matrix` alone), is read as
-/// the sensor level with no note and at least one key, and is under the
-/// reader's bound (so that the camera reads it whole).
+/// Every file of `data/sensor-defaults/` is a sensor's defaults for a sensor
+/// shipped with a description (or the generic `unmeasured.toml`, which sets
+/// `matrix` alone), is read as the sensor level with no note and at least
+/// one key, and is under the reader's bound (so that the camera reads it
+/// whole).
 #[test]
-fn every_shipped_sensor_defaults_file_is_installed_and_reads_clean() {
+fn every_shipped_sensor_defaults_file_reads_clean() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = root.join("data").join(config::SENSOR_DEFAULTS_DIR);
-    let pkgbuild = recipe();
-    let installed: Vec<&str> = pkgbuild
-        .as_deref()
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter_map(|line| line.strip_prefix("sensor-defaults/"))
-        .collect();
     let mut files: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -669,10 +643,6 @@ fn every_shipped_sensor_defaults_file_is_installed_and_reads_clean() {
     files.sort();
     assert!(!files.is_empty(), "no sensor-defaults file shipped");
     for file in &files {
-        assert!(
-            pkgbuild.is_none() || installed.contains(&file.as_str()),
-            "the PKGBUILD's _data does not install sensor-defaults/{file}"
-        );
         let name = file
             .strip_suffix(".toml")
             .unwrap_or_else(|| panic!("{file}: a sensor-defaults file ends in .toml"));
@@ -700,13 +670,6 @@ fn every_shipped_sensor_defaults_file_is_installed_and_reads_clean() {
         let by_name = config::read_sensor_defaults(&root.join("data"), name).unwrap();
         assert_eq!(by_name, layer, "{file}");
     }
-    // The other way: every line of `_data` that names one is a file here.
-    for line in &installed {
-        assert!(
-            files.iter().any(|file| file == line),
-            "the PKGBUILD installs sensor-defaults/{line}, which is not in data/"
-        );
-    }
     // No default for the sensors the shipped file already suits.
     assert_eq!(files, ["ov02e10.toml", "unmeasured.toml"]);
 }
@@ -726,8 +689,8 @@ const VALUE_KEYS: [&str; 8] = [
 
 /// Every sensor file of `data/sensors/` loads and validates whole, as the
 /// daemon reads it (one catalog), describes a colour sensor with Bayer
-/// modes only, and is installed by the PKGBUILD; the five drawn from their
-/// kernel drivers label each value with a driver line or an assumption.
+/// modes only; the five drawn from their kernel drivers label each value
+/// with a driver line or an assumption.
 #[test]
 fn every_shipped_sensor_file_loads_and_validates() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/sensors");
@@ -738,7 +701,6 @@ fn every_shipped_sensor_file_loads_and_validates() {
         .collect();
     names.sort();
     assert_eq!(names, SHIPPED_SENSORS);
-    let pkgbuild = recipe();
     let mut catalog = Catalog::new();
     for name in &names {
         let text = std::fs::read_to_string(dir.join(format!("{name}.yaml"))).unwrap();
@@ -754,12 +716,6 @@ fn every_shipped_sensor_file_loads_and_validates() {
             assert_ne!(m.cfa(), Cfa::Mono, "{name} {}", m.id().as_str());
             assert_eq!(m.bus_code().bits(), 10, "{name} {}", m.id().as_str());
         }
-        assert!(
-            pkgbuild.as_deref().is_none_or(|p| p
-                .lines()
-                .any(|l| l.trim() == format!("sensors/{name}.yaml"))),
-            "the PKGBUILD's _data does not install sensors/{name}.yaml"
-        );
         if *name == "ov08x40" {
             continue;
         }

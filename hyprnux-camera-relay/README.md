@@ -400,7 +400,7 @@ camera, a default name on a device that is no loopback, sub-devices), in
 number order; the bubblewrap command and its dry run; the start as before
 without bubblewrap, after a failed dry run, with nothing to hide and with
 `HYPRNUX_CAMERA_SHOW_ALL=1`; the exit code passed on; the menu entries and
-the drop-in naming the same folders as the PKGBUILD. The drop-in, run by
+the drop-in naming the same folders. The drop-in, run by
 Lua 5.5 on a fake base: the folders of the installed applications only, in
 order, and no error when the base's environment library fails or is
 missing.

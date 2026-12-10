@@ -58,9 +58,9 @@
 #   HYPRNUX_CAMERA_SHOW_ALL=1, without bubblewrap, when its dry run fails,
 #   or with nothing to hide, the application runs as is. The menu entries
 #   (desktop-file-validate when installed) and the Hyprland drop-in name the
-#   same folders, and the PKGBUILD installs them there. The drop-in, run by
-#   Lua 5.5 on a fake base, puts first the folders of the installed
-#   applications only, and never raises (skipped without Lua 5.5).
+#   same folders. The drop-in, run by Lua 5.5 on a fake base, puts first the
+#   folders of the installed applications only, and never raises (skipped
+#   without Lua 5.5).
 # - the units, the udev rule and the WirePlumber file: the lines the package
 #   depends on, the same device name everywhere, the WirePlumber file
 #   balanced and parsed by spa-json-dump when PipeWire is installed.
@@ -1608,25 +1608,6 @@ EOF
 else
     luatest="skipped (no Lua 5.5)"
 fi
-# The PKGBUILD installs them there: the one in the package's folder, else the
-# one in the recipes repository beside it.
-pkgfolder=$(readlink -f -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/..")
-pkgbuild=$pkgfolder/PKGBUILD
-[[ -r $pkgbuild ]] || pkgbuild=$pkgfolder/../../hyprnux-packages/hyprnux-camera-relay/PKGBUILD
-if [[ -r $pkgbuild ]]; then
-    for want in \
-        '"$pkgdir$lib/hide-raw-camera"' \
-        '"$pkgdir/usr/share/hyprnux/camera-relay/discord/applications/discord.desktop"' \
-        '"$pkgdir/usr/share/hyprnux/camera-relay/guvcview/applications/guvcview.desktop"' \
-        '"$pkgdir/usr/share/hyprnux/hyprland.d/60-hyprnux-camera-relay.lua"' \
-        "'bubblewrap'"; do
-        expect_text "$pkgbuild" "$want" "PKGBUILD"
-    done
-    pkg=checked
-else
-    echo "skipped: hyprnux-camera-relay/PKGBUILD is not in this repository" >&2
-    pkg="skipped (no PKGBUILD)"
-fi
 
 # Shell syntax of the three programs.
 for f in "$loopback" "$relay" "$hide"; do
@@ -1636,5 +1617,5 @@ done
 # No GStreamer program ran in any case.
 if [[ -e $registry ]]; then fail "a GStreamer registry was made: $registry"; else ok; fi
 
-echo "test-sans-camera: $pass passed, $bad failed, spa-json-dump $parse, desktop-file-validate $validate, Lua 5.5 drop-in $luatest, PKGBUILD $pkg; folder $work"
+echo "test-sans-camera: $pass passed, $bad failed, spa-json-dump $parse, desktop-file-validate $validate, Lua 5.5 drop-in $luatest; folder $work"
 (( bad == 0 ))
