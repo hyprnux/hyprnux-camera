@@ -9,7 +9,8 @@
 //! one of two cases, and the modules asked are the same in both:
 //!
 //! - **crossed**: the path the graph shows goes through the entity the file
-//!   names;
+//!   names, for any sensor: one the file lists, one it does not, one with a
+//!   file of its own or described from its driver only;
 //! - **present**: the sensor is one of the file's `dkms` names and the
 //!   bridge's driver is loaded on the machine, whether the graph shows the
 //!   bridge or not (a sensor straight on the receiver, or behind an entity
@@ -121,36 +122,29 @@ fn check_bridge(
     }
 }
 
-/// A sensor read in the graph: `sensor` is its description's name,
-/// `bridge_file` the bridge file the path went through (`None`: no bridge,
-/// or one no file names). Every bridge file of `catalogs` is held to it, as
-/// crossed when it is `bridge_file` and as present otherwise; a path that
-/// names a file no catalog holds is refused.
+/// A sensor read in the graph: `sensor` is its description's name (a sensor
+/// described from its driver, with no file, has its driver's name) and
+/// `entity` the name of the entity the path crosses between the sensor and
+/// the receiver (`None`: no bridge). Every bridge file of `catalogs` is held
+/// to it, as crossed when the file names that entity and as present
+/// otherwise. Whether the file lists the sensor in its `allow` list, or the
+/// sensor has a file of its own, makes no difference: the modes the bridge
+/// passes are not what the guard asks about, the drivers are.
 pub(super) fn check_served(
     check: impl Fn(&[&str]) -> Result<(), DriverRefusal>,
     loaded: impl Fn(&str) -> Result<bool, DriverRefusal>,
     catalogs: &[&Catalog],
     sensor: &str,
-    bridge_file: Option<&str>,
+    entity: Option<&str>,
 ) -> Result<(), Why> {
-    let mut known = bridge_file.is_none();
-    for bridge in catalogs.iter().copied().flat_map(Catalog::bridges) {
-        let crossed = bridge_file.is_some_and(|name| bridge.name().as_str() == name);
-        known |= crossed;
-        check_bridge(&check, &loaded, bridge, sensor, crossed)?;
-    }
-    if known {
-        return Ok(());
-    }
-    // The path names a file no catalog holds: nothing says which drivers it
-    // needs, so nothing is served through it.
-    let name = bridge_file.unwrap_or_default();
-    Err(Why::new(
-        Reason::StockDriver,
-        format!(
-            "{sensor} behind {name}: refused, no description of that bridge says which drivers it needs; {ADVICE}"
-        ),
-    ))
+    catalogs
+        .iter()
+        .copied()
+        .flat_map(Catalog::bridges)
+        .try_for_each(|bridge| {
+            let crossed = entity.is_some_and(|name| bridge.entity().as_str() == name);
+            check_bridge(&check, &loaded, bridge, sensor, crossed)
+        })
 }
 
 /// The phantom `sensor`, listed with no graph read: no path is known, so
@@ -251,7 +245,7 @@ mod tests {
             none_loaded,
             &[&shipped],
             "ov08x40",
-            Some("intel-cvs"),
+            Some("Intel CVS"),
         )
         .unwrap_err();
         // The bridge is in the graph: it is asked whether or not its driver
@@ -263,7 +257,7 @@ mod tests {
             why.text,
             "ov08x40 behind Intel CVS: refused, intel_cvs is not the DKMS build (taint \"\" without O); the camera light would not turn on. Update the system, then restart."
         );
-        let ok = check_served(dkms, all_loaded, &[&shipped], "ov08x40", Some("intel-cvs"));
+        let ok = check_served(dkms, all_loaded, &[&shipped], "ov08x40", Some("Intel CVS"));
         assert!(ok.is_ok());
     }
 
@@ -276,7 +270,7 @@ mod tests {
             all_loaded,
             &[&shipped],
             "ov02e10",
-            Some("intel-cvs"),
+            Some("Intel CVS"),
         )
         .unwrap_err();
         assert_eq!(*asked.borrow(), ["intel_cvs"]);
@@ -293,7 +287,7 @@ mod tests {
             all_loaded,
             &[&bare],
             "ov08x40",
-            Some("intel-cvs"),
+            Some("Intel CVS"),
         );
         assert!(crossed.is_ok());
         let present = check_served(stock(&asked), all_loaded, &[&bare], "ov08x40", None);
@@ -312,7 +306,7 @@ mod tests {
             all_loaded,
             &[&bare, &shipped],
             "ov08x40",
-            Some("intel-cvs"),
+            Some("Intel CVS"),
         )
         .unwrap_err();
         assert_eq!(why.reason, Reason::StockDriver);
@@ -321,20 +315,80 @@ mod tests {
         assert!(phantom.is_err());
     }
 
+    /// A sensor no bridge file lists, or that only its driver describes (its
+    /// name is then its driver's), behind the entity the file names: the
+    /// bridge's driver is asked, as for any sensor behind it.
     #[test]
-    fn a_bridge_file_no_catalog_holds_refuses() {
+    fn an_unknown_sensor_behind_the_cvs_needs_the_bridge_driver() {
         let shipped = catalog_of(BRIDGE);
-        let why =
-            check_served(dkms, none_loaded, &[&shipped], "ov08x40", Some("gone")).unwrap_err();
+        let asked = RefCell::new(Vec::new());
+        let why = check_served(
+            stock(&asked),
+            none_loaded,
+            &[&shipped],
+            "xx2100",
+            Some("Intel CVS"),
+        )
+        .unwrap_err();
+        assert_eq!(*asked.borrow(), ["intel_cvs"]);
         assert_eq!(why.reason, Reason::StockDriver);
-        assert!(
-            why.text.starts_with("ov08x40 behind gone: refused"),
-            "{}",
-            why.text
+        assert_eq!(
+            why.text,
+            "xx2100 behind Intel CVS: refused, intel_cvs is not the DKMS build (taint \"\" without O); the camera light would not turn on. Update the system, then restart."
+        );
+        let ok = check_served(dkms, none_loaded, &[&shipped], "xx2100", Some("Intel CVS"));
+        assert!(ok.is_ok());
+        // The OV08X40 described from its driver alone has its name: both
+        // modules are asked.
+        asked.borrow_mut().clear();
+        let ov08x40 = check_served(
+            stock(&asked),
+            none_loaded,
+            &[&shipped],
+            "ov08x40",
+            Some("Intel CVS"),
+        );
+        assert!(ov08x40.is_err());
+        assert_eq!(*asked.borrow(), ["intel_cvs", "ov08x40"]);
+    }
+
+    /// An entity no bridge file names is not crossed: a sensor no file names
+    /// is asked nothing, one a file names is asked as present, and with no
+    /// file at all nothing is asked.
+    #[test]
+    fn an_entity_no_file_names_is_not_a_bridge_the_guard_knows() {
+        let shipped = catalog_of(BRIDGE);
+        let asked = RefCell::new(Vec::new());
+        let unknown = check_served(
+            stock(&asked),
+            all_loaded,
+            &[&shipped],
+            "xx2100",
+            Some("Gone"),
+        );
+        assert!(unknown.is_ok());
+        assert!(asked.borrow().is_empty());
+        let why = check_served(
+            stock(&asked),
+            all_loaded,
+            &[&shipped],
+            "ov08x40",
+            Some("Gone"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            why.text,
+            "ov08x40: refused, intel_cvs is loaded and intel_cvs is not the DKMS build (taint \"\" without O); the camera light would not turn on. Update the system, then restart."
         );
         let none: [&Catalog; 0] = [];
-        let held = check_served(dkms, all_loaded, &none, "ov08x40", Some("intel-cvs"));
-        assert!(held.is_err());
+        let held = check_served(
+            stock(&asked),
+            all_loaded,
+            &none,
+            "ov08x40",
+            Some("Intel CVS"),
+        );
+        assert!(held.is_ok());
     }
 
     /// The sensor `dkms` names, the graph showing no bridge (straight on the
@@ -414,7 +468,7 @@ mod tests {
         // not refuse it.
         assert!(check_served(dkms, unreadable, &[&shipped], "ov02e10", None).is_ok());
         // Crossing the bridge needs no read at all.
-        let crossed = check_served(dkms, unreadable, &[&shipped], "ov08x40", Some("intel-cvs"));
+        let crossed = check_served(dkms, unreadable, &[&shipped], "ov08x40", Some("Intel CVS"));
         assert!(crossed.is_ok());
     }
 

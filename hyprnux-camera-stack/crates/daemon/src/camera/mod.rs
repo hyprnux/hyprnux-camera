@@ -1207,17 +1207,17 @@ where
         // the DKMS build (or, the bridge's driver being loaded, a sensor the
         // graph shows with no bridge) is not served, and its driver's
         // description is not kept either.
-        let bridge_file = path
-            .bridge
-            .as_ref()
-            .and_then(|bridge| bridge.file.as_deref());
+        // The bridge is the entity the graph shows, not the file the path
+        // took modes from: a sensor no bridge file lists passes through the
+        // same entity and needs the same drivers.
+        let bridge = path.bridge.as_ref().map(|b| b.node.name.as_str());
         let built_in = guard::built_in().map_err(Unserved::Unread)?;
         guard::check_served(
             |modules| self.kernel.check_dkms(modules),
             |module| self.kernel.module_loaded(module),
             &[&catalog, &built_in],
             &path.sensor_file,
-            bridge_file,
+            bridge,
         )
         .map_err(Unserved::Blocked)?;
         for line in &path.notes {
@@ -1486,17 +1486,14 @@ where
                 &mut trace,
             )
             .map_err(|error| internal(format!("the graph: {error}")))?;
-            let bridge_file = path
-                .bridge
-                .as_ref()
-                .and_then(|bridge| bridge.file.as_deref());
+            let bridge = path.bridge.as_ref().map(|b| b.node.name.as_str());
             let built_in = guard::built_in().map_err(|why| internal(why.text))?;
             let checked = guard::check_served(
                 |modules| self.kernel.check_dkms(modules),
                 |module| self.kernel.module_loaded(module),
                 &[&catalog, &built_in],
                 &path.sensor_file,
-                bridge_file,
+                bridge,
             );
             if let Err(why) = checked {
                 self.discovered = false;
