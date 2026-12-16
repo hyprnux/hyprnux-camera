@@ -86,11 +86,10 @@ swaps them for this one (see « Build, install, check »).
 | `/usr/lib/modules/<kernel>/updates/dkms/ov08x40.ko.zst`, `intel_cvs.ko.zst` | Built by pacman's DKMS hook, not shipped in the package |
 
 `dkms.conf` declares one DKMS package, `hyprnux-camera`, version `<pkgver>`,
-with two modules: `ov08x40` (built in `ov08x40/`, destination
-`/kernel/drivers/media/i2c`) and `intel_cvs` (built in `intel_cvs/`,
-destination `/kernel/drivers/media/i2c/cvs`). The destinations are where the
-kernel's own modules are: DKMS keeps those as the originals and puts them
-back when this package goes.
+with two modules: `ov08x40` (built in `ov08x40/`) and `intel_cvs` (built in
+`intel_cvs/`), both with destination `/updates/dkms`. depmod prefers that
+folder to the kernel's own copies, which stay in place and load again when
+this package goes.
 
 ### The DKMS name and version
 
@@ -665,7 +664,7 @@ once it is closed.
    kernel tag, and one `install` line each in `prepare()`, to
    `tree/<driver>/<kernel name>`.
 3. `<driver>/` in `Kbuild`; `BUILT_MODULE_NAME`, `BUILT_MODULE_LOCATION`
-   and `DEST_MODULE_LOCATION` (the kernel's own place) in `dkms.conf`.
+   and `DEST_MODULE_LOCATION` (`/updates/dkms`) in `dkms.conf`.
 4. The sum of each file its patches change in `_patched_sha256sums`.
 5. Here: the cause, every source with its URL, tag and sha256, the
    `srcversion` without patches (equal to the kernel's) and with them,
